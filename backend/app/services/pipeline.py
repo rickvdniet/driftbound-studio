@@ -111,6 +111,18 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
 
 # ---------------------------------------------------------------- job handlers
 
+def _latest_asset_path(db: Session, project_id: str, kind: str) -> Path | None:
+    a = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind).order_by(Asset.id.desc())).first()
+    return wsp.resolve(a.path) if a else None
+
+
+def _try_delete_file(rel_path: str):
+    """Best effort: a file still open elsewhere (Windows) is left in place instead of failing the job."""
+    try:
+        wsp.resolve(rel_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def _image_path(db, project) -> Path:
     aid = project.data.get("approved_image_asset_id")
     a = db.get(Asset, aid) if aid else None
@@ -196,8 +208,14 @@ def job_build_preview(ctx, project_id: str, payload: dict):
     d = wsp.project_dir(project_id)
     w, h, fps, loop_s = r["width"], r["height"], r["fps"], r["loop_seconds"]
     result, t0 = {}, time.time()
+    # Unique file names per build: Windows refuses to overwrite a file another program has open
+    # (a video player, Explorer preview, the browser), so never write over earlier outputs.
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    with session() as db:
+        master = _latest_asset_path(db, project_id, "visual_master")
+        mix = _latest_asset_path(db, project_id, "audio_mix")
     if "visual" in parts:
-        master = d / "animations" / "masters" / "master.mp4"
+        master = d / "animations" / "masters" / f"master_{stamp}.mp4"
         info = rnd.render_master(img, anim, master, w=w, h=h, fps=fps, loop_s=loop_s, workspace=wsp.ws(), encoder=encoder,
                                  crf=rs["crf"] - 2, preset=rs["preset"], progress=lambda f, m: ctx.progress(f * 0.7, m))
         ctx.progress(0.72, "checking loop boundary")
@@ -208,23 +226,22 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         cfg = dict(audio_cfg, master_gain_db=gain)
         stems = []
         for layer in cfg.get("layers", []):
-            out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}.wav"
+            out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}_{stamp}.wav"
             render_wav(cfg, seconds, out, only_layer=layer["id"])
             stems.append((layer["id"], out))
-        mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / "preview_mix.wav", 48000, profile, profile["true_peak_db"])
+        mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / f"preview_mix_{stamp}.wav", 48000, profile, profile["true_peak_db"])
         result["audio_loudness"] = ff.loudness(mix)
     ctx.progress(0.92, "muxing preview")
-    master = d / "animations" / "masters" / "master.mp4"
-    mix = d / "audio" / "mixes" / "preview_mix.wav"
-    if not master.exists() or not mix.exists():
+    if not master or not master.exists() or not mix or not mix.exists():
         raise StageError("Both a visual master and an audio mix are needed; build the missing part")
-    preview = rnd.mux_preview(master, mix, d / "previews" / "preview.mp4", seconds)
+    preview = rnd.mux_preview(master, mix, d / "previews" / f"preview_{stamp}.mp4", seconds)
     with session() as db:
         p = db.get(Project, project_id)
         for kind, role in (("visual_master", None), ("audio_mix", "preview"), ("audio_layer", "stem"), ("preview", None)):
             if (kind == "visual_master" and "visual" not in parts) or (kind in ("audio_mix", "audio_layer") and "audio" not in parts):
                 continue
             for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind)):
+                _try_delete_file(old.path)
                 db.delete(old)
         if "visual" in parts:
             wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
@@ -268,7 +285,9 @@ def job_render_final(ctx, project_id: str, payload: dict):
         if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"]):
             raise StageError("Audio gain is stale; rebuild the preview")
         audio_cfg = dict(p.data["audio"], master_gain_db=gain)
-        master = wsp.project_dir(project_id) / "animations" / "masters" / "master.mp4"
+        master = _latest_asset_path(db, project_id, "visual_master")
+        if not master or not master.exists():
+            raise StageError("Visual master missing; rebuild the preview")
         mbytes = master.stat().st_size
         est = int(mbytes * duration / r["loop_seconds"] + duration * rs["audio_bitrate_kbps"] * 125)
         if wsp.disk_free_bytes() < est * 1.2 + 2 * 1024 ** 3:

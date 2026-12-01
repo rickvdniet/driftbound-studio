@@ -94,7 +94,11 @@ def render_master(image_path: Path, anim: dict, out: Path, *, w: int, h: int, fp
             raise ff.FFmpegError(err[-1500:])
     except BaseException:
         proc.kill()
-        out.unlink(missing_ok=True)
+        proc.wait()
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     return {"frames": T, "seconds": time.time() - t0, "encoder": encoder}
 
@@ -164,6 +168,10 @@ def render_final(master: Path, audio_cfg: dict, duration_s: float, out: Path, *,
         tmp.replace(out)
     except BaseException:
         proc.kill()
-        tmp.unlink(missing_ok=True)
+        proc.wait()
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     return {"seconds": time.time() - t0}

@@ -318,7 +318,7 @@ def projects(db: Session = DB):
 def project(pid: str, db: Session = DB):
     p = project_or_404(db, pid)
     rs = settings_store.get(db, "render")
-    master = wsp.project_dir(pid) / "animations" / "masters" / "master.mp4"
+    master = pipeline._latest_asset_path(db, pid, "visual_master") or wsp.project_dir(pid) / "_none"
     dur = p.data["render"]["duration_hours"] * 3600
     est = (int(master.stat().st_size * dur / p.data["render"]["loop_seconds"] + dur * rs["audio_bitrate_kbps"] * 125)
            if master.exists() else None)
