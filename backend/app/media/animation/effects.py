@@ -90,7 +90,14 @@ class Particles(Effect):
         p, w, h = self.p, self.w, self.h
         self.kind = p.get("kind", "snow")
         n = int(p.get("count", 400))
-        self.span = h + 60
+        # Spawn and travel only within the mask's bounding box, so `count` = particles you actually see.
+        ys, xs = np.nonzero(self.mask > 0.05)
+        if len(xs):
+            self.bx0, self.bx1, self.by0, self.by1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+        else:
+            self.bx0, self.bx1, self.by0, self.by1 = 0, w, 0, h
+        self.span = (self.by1 - self.by0) + 60
+        self.wspan = (self.bx1 - self.bx0) + 80
         depth = self.rng.uniform(0, 1, n) ** 1.5  # many far, few near
         smin, smax = p.get("size", [1.0, 4.0])
         vmin, vmax = p.get("speed", [20, 80])
@@ -98,12 +105,12 @@ class Particles(Effect):
         speeds = vmin + (vmax - vmin) * depth
         self.k = np.array([self.cycles(v, self.span) for v in speeds])
         self.y0 = self.rng.uniform(0, self.span, n)
-        self.x0 = self.rng.uniform(-40, w + 40, n)
+        self.x0 = self.rng.uniform(self.bx0 - 40, self.bx1 + 40, n)
         self.sway_m = self.rng.integers(1, 6, n)
         self.sway_ph = self.rng.uniform(0, TAU, n)
         self.sway = float(p.get("sway", 6)) * (0.4 + depth)
         wind = float(p.get("wind", 0))
-        self.wind_k = np.round(wind * self.T / self.fps * depth / (w + 80))  # integer wraps horizontally
+        self.wind_k = np.round(wind * self.T / self.fps * depth / self.wspan)  # integer wraps horizontally
         self.alpha = (0.35 + 0.65 * depth) * float(p.get("opacity", 0.8))
         self.depth = depth
         self.flick_ph = self.rng.uniform(0, TAU, n)
@@ -116,9 +123,9 @@ class Particles(Effect):
     def positions(self, f):
         ph = f / self.T
         travel = (self.y0 + self.k * self.span * ph) % self.span
-        y = (travel if self.down else self.span - travel) - 30
-        x = (self.x0 + self.wind_k * (self.w + 80) * ph + self.sway * np.sin(TAU * self.sway_m * ph + self.sway_ph))
-        x = (x + 40) % (self.w + 80) - 40
+        y = self.by0 + (travel if self.down else self.span - travel) - 30
+        x = (self.x0 + self.wind_k * self.wspan * ph + self.sway * np.sin(TAU * self.sway_m * ph + self.sway_ph))
+        x = (x - self.bx0 + 40) % self.wspan + self.bx0 - 40
         return x, y
 
     def __call__(self, frame, f):
@@ -133,7 +140,7 @@ class Particles(Effect):
             a = self.alpha[sel] * self.intensity
             if self.kind == "embers":
                 a = a * (0.6 + 0.4 * np.sin(TAU * self.flick_k[sel] * ph + self.flick_ph[sel]))
-                a = a * np.clip(y[sel] / (self.h * 0.6), 0, 1)  # fade out while rising
+                a = a * np.clip((y[sel] - self.by0) / (self.span * 0.6), 0, 1)  # fade out while rising
             for xi, yi, si, ai in zip(x[sel], y[sel], self.size[sel], a):
                 if self.kind == "rain":
                     L = 6 + si * 10
