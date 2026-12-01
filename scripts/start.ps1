@@ -6,7 +6,11 @@ if (-not (Test-Path backend\.venv)) {
   py -3.12 -m venv backend\.venv
   backend\.venv\Scripts\pip install -q -e "backend[dev]"
 }
-if (-not (Test-Path frontend\dist)) { Push-Location frontend; npm install --no-audit --no-fund; npm run build; Pop-Location }
+# Always rebuild the dashboard (a few seconds) so `git pull` updates take effect
+Push-Location frontend
+if (-not (Test-Path node_modules)) { npm install --no-audit --no-fund }
+npm run build
+Pop-Location
 Set-Location backend
 $worker = Start-Process -PassThru -NoNewWindow .venv\Scripts\python.exe "-m app.workers.worker"
 try {

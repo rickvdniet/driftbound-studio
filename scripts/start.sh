@@ -7,7 +7,8 @@ if [ ! -d backend/.venv ]; then
   python3 -m venv backend/.venv
   backend/.venv/bin/pip install -q -e "backend[dev]"
 fi
-if [ ! -d frontend/dist ]; then (cd frontend && npm install --no-audit --no-fund && npm run build); fi
+# Always rebuild the dashboard (a few seconds) so `git pull` updates take effect
+(cd frontend && { [ -d node_modules ] || npm install --no-audit --no-fund; } && npm run build)
 cd backend
 .venv/bin/python -m app.workers.worker & WORKER=$!
 trap 'kill $WORKER 2>/dev/null' EXIT
