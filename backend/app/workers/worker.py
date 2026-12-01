@@ -42,10 +42,14 @@ def run_one(job_id: int) -> str:
         j.finished_at = datetime.now(timezone.utc)
         if status == "done":
             j.progress = 1.0
+            p = db.get(Project, pid) if pid else None
+            if p and (p.data.get("last_error") or {}).get("type") == typ:  # this stage now succeeded
+                p.data = {k: v for k, v in p.data.items() if k != "last_error"}
         if pid and error:
             p = db.get(Project, pid)
             if p:
-                p.data = {**p.data, "last_error": {"job": job_id, "type": typ, "error": error}}
+                p.data = {**p.data, "last_error": {"job": job_id, "type": typ, "error": error,
+                                                   "at": datetime.now(timezone.utc).isoformat()}}
                 if p.state in ("RENDERING", "BUILDING_MASTERS", "UPLOADING_PRIVATE", "GENERATING_OR_IMPORTING_IMAGES", "QUALITY_CHECK"):
                     from app.services import state_machine as sm
                     back = {"RENDERING": "PREVIEW_APPROVED", "QUALITY_CHECK": "PREVIEW_APPROVED", "BUILDING_MASTERS": "IMAGE_APPROVED",

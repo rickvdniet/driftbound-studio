@@ -30,7 +30,7 @@ export function ProjectWorkspace({ id }: { id: string }) {
       </div>
       {running && <Card title={`Job #${running.id}: ${running.type}`} actions={<Btn kind="danger" onClick={() => confirmThen(`Cancel job #${running.id} (${running.type})? Progress so far is lost.`, () => api.post(`/jobs/${running.id}/cancel`).then(reload))}>Cancel job</Btn>}>
         <Progress value={running.progress} label={running.message ?? running.status} /></Card>}
-      {d.last_error && !running && <Card title="Last error"><div className="text-sm text-rose-300">{d.last_error.type}: {d.last_error.error}</div>
+      {d.last_error && !running && <Card title={`Last error (job #${d.last_error.job}${d.last_error.at ? `, ${new Date(d.last_error.at).toLocaleString()}` : ""})`}><div className="text-sm text-rose-300">{d.last_error.type}: {d.last_error.error}</div>
         <div className="mt-2"><Btn onClick={() => api.post(`/jobs/${d.last_error.job}/retry`).then(reload)}>Retry that stage</Btn></div></Card>}
 
       <Brief brief={d.brief} />
