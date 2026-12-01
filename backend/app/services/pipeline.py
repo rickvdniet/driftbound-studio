@@ -223,7 +223,9 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         result.update(master=info, loop_check=loop)
     if "audio" in parts:
         ctx.progress(0.75, "rendering audio stems and preview mix")
-        cfg = dict(audio_cfg, master_gain_db=gain)
+        # Preview = the first N seconds of the final video: fade-in, but no fade-out
+        # (the final only fades out at its real end).
+        cfg = dict(audio_cfg, master_gain_db=gain, fade_out_s=0)
         stems = []
         for layer in cfg.get("layers", []):
             out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}_{stamp}.wav"
