@@ -40,7 +40,9 @@ def recover_stale() -> int:
         for j in db.scalars(select(Job).where(Job.status == "running")):
             hb = j.heartbeat_at.replace(tzinfo=timezone.utc) if j.heartbeat_at and j.heartbeat_at.tzinfo is None else j.heartbeat_at
             if hb is None or hb < cutoff:
-                if j.attempts < j.max_attempts:
+                if j.cancel_requested:  # user cancelled before the interruption: don't resume it
+                    j.status, j.error = "cancelled", "Cancelled by user"
+                elif j.attempts < j.max_attempts:
                     j.status, j.message = "queued", "Recovered after interruption; requeued"
                 else:
                     j.status, j.error = "failed", "Interrupted and out of attempts"

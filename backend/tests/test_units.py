@@ -74,6 +74,14 @@ def test_job_recovery_after_crash():
     with session() as db:
         assert db.get(Job, jid).status == "queued"
         db.get(Job, jid).status = "cancelled"
+    with session() as db:
+        j = enqueue(db, "noop", None)
+        j.status, j.attempts, j.cancel_requested = "running", 1, True
+        j.heartbeat_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        jid = j.id
+    recover_stale()
+    with session() as db:
+        assert db.get(Job, jid).status == "cancelled"  # a cancelled job is not resumed after a restart
 
 
 # ---------------------------------------------------------------- research
