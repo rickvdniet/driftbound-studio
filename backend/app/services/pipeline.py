@@ -23,9 +23,8 @@ from app.services import workspace as wsp
 from app.services.concepts import ConceptData, default_project_config
 
 
-# Sample-peak limiting leaves inter-sample peaks and AAC encoding overshoot; keep this much margin below
-# the profile's true-peak ceiling so sharp transients (fire crackles) stay under it.
-LIMITER_HEADROOM_DB = 1.5
+# The limiter controls true peak (4x oversampled); keep a small margin for AAC encoding overshoot.
+LIMITER_HEADROOM_DB = 0.5
 
 
 class StageError(Exception):

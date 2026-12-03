@@ -309,3 +309,28 @@ def test_imported_recording_is_auto_leveled(ws):
     wavfile.write(out, sr, np.concatenate(list(stream(cfg, 20, sr))))
     lev = ff.loudness(out)["integrated_lufs"]
     assert raw < REFERENCE_LUFS - 10 and abs(lev - REFERENCE_LUFS) < 3, (raw, lev)
+
+
+def test_true_peak_limiter_handles_pops_without_clipping(ws):
+    """Loud pops are turned down smoothly: true peak under the ceiling, no flat-topped (clipped) samples,
+    same length, and the result does not depend on chunking."""
+    from scipy.io import wavfile
+    from app.media.mixing.mixer import limited
+    from app.media.rendering import ffmpeg as ff
+    rng = np.random.default_rng(5)
+    sr, n = 48000, 48000 * 6
+    x = rng.standard_normal((n, 2)) * 0.02
+    for s in rng.integers(0, n - 500, 40):
+        x[s:s + 400] += (rng.standard_normal((400, 1)) * np.exp(-np.arange(400) / 40)[:, None]) * 3.0  # pops far over 0 dBFS
+    chunks = [x[i:i + sr] for i in range(0, n, sr)]
+    y = np.concatenate(list(limited(chunks, -2.5, sr)))
+    y2 = np.concatenate(list(limited([x[i:i + 7000] for i in range(0, n, 7000)], -2.5, sr)))
+    assert y.shape == x.shape
+    assert np.allclose(y, y2, atol=1e-6)  # chunk-size independent
+    p = ws / "lim.wav"
+    wavfile.write(p, sr, y.astype(np.float32))
+    tp = ff.loudness(p)["true_peak_db"]
+    assert tp <= -2.0, tp
+    c = 10 ** (-2.5 / 20)
+    flat = np.sum(np.isclose(np.abs(y), c, atol=1e-4))
+    assert flat < 20, flat  # not cut flat at the ceiling

@@ -10,7 +10,7 @@ import numpy as np
 from app.config.settings import get_settings
 from app.media.animation.effects import EFFECTS
 from app.media.animation.masks import build_mask
-from app.media.mixing.mixer import safety_limit, stream
+from app.media.mixing.mixer import limited, stream
 from app.media.rendering import ffmpeg as ff
 
 Progress = Callable[[float, str], None]
@@ -127,8 +127,8 @@ def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: 
 
 def audio_to_wav(audio_cfg, duration_s, out: Path, sr, profile, ceiling_db):
     from scipy.io import wavfile
-    data = np.concatenate(list(stream(audio_cfg, duration_s, sr, profile=profile)))
-    wavfile.write(out, sr, safety_limit(data, ceiling_db))
+    data = np.concatenate(list(limited(stream(audio_cfg, duration_s, sr, profile=profile), ceiling_db, sr)))
+    wavfile.write(out, sr, data)
     return out
 
 
@@ -156,8 +156,8 @@ def render_final(master: Path, audio_cfg: dict, duration_s: float, out: Path, *,
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     t0, done = time.time(), 0.0
     try:
-        for chunk in stream(audio_cfg, duration_s, sr, profile=profile):
-            proc.stdin.write(safety_limit(chunk, ceiling_db).astype(np.float32).tobytes())
+        for chunk in limited(stream(audio_cfg, duration_s, sr, profile=profile), ceiling_db, sr):
+            proc.stdin.write(chunk.astype(np.float32).tobytes())
             done += len(chunk) / sr
             if progress and int(done) % 30 == 0:
                 el = time.time() - t0

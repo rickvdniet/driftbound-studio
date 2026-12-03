@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+from scipy import signal
 from scipy.io import wavfile
 
 from app.config.settings import get_settings
@@ -10,7 +11,7 @@ from app.media.synthesis.generators import GENERATORS, Filter, Layer, SmoothRand
 
 CHUNK_S = 1.0
 REFERENCE_LUFS = -20.0  # imported recordings are leveled to this before their gain_db applies
-MIX_VERSION = 2  # bump when mixer output changes for the same config (invalidates cached master gain)  # fixed chunk size => preview and final are sample-identical over the overlap
+MIX_VERSION = 3  # bump when mixer output changes for the same config (invalidates cached master gain)  # fixed chunk size => preview and final are sample-identical over the overlap
 
 
 class FileLoopLayer(Layer):
@@ -123,3 +124,67 @@ def safety_limit(x: np.ndarray, ceiling_db: float) -> np.ndarray:
     y = x.copy()
     y[over] = np.sign(x[over]) * (knee + (c - knee) * np.tanh((a[over] - knee) / (c - knee)))
     return y
+
+
+class TruePeakLimiter:
+    """Streaming look-ahead true-peak limiter.
+
+    Peaks are estimated on a 4x oversampled signal (catches inter-sample peaks). The gain needed to keep each
+    sample under the ceiling is spread over a short look-ahead/release window (min filter, then a moving
+    average no wider than that window), so a pop is turned down smoothly instead of being cut flat. Output
+    has exactly the same length and timing as the input; state carries across chunks, so the result does
+    not depend on how the stream is chunked except at the very ends.
+    """
+
+    def __init__(self, ceiling_db: float, sr: int = 48000, lookahead_ms: float = 5.0):
+        self.c = 10 ** (ceiling_db / 20)
+        self.L = max(8, int(sr * lookahead_ms / 1000))
+        self.hold = 2 * self.L + 32  # samples kept back until their future context is known
+        self.prev = np.zeros((0, 2))
+        self.pend = np.zeros((0, 2))
+
+    def _gain(self, x: np.ndarray) -> np.ndarray:
+        from scipy.ndimage import minimum_filter1d, uniform_filter1d
+        over = signal.resample_poly(x, 4, 1, axis=0)
+        tp = np.abs(over[: len(x) * 4]).reshape(len(x), 4, 2).max(axis=(1, 2))
+        tp = np.maximum(tp, np.abs(x).max(axis=1))
+        g = np.minimum(1.0, self.c / np.maximum(tp, 1e-12))
+        g = minimum_filter1d(g, size=2 * self.L + 1, mode="nearest")
+        return np.minimum(uniform_filter1d(g, size=self.L | 1, mode="nearest"), 1.0)
+
+    def _run(self, x: np.ndarray, final: bool) -> np.ndarray:
+        a = len(self.prev)
+        b = len(x) if final else max(a, len(x) - self.hold)
+        if b <= a:
+            return np.zeros((0, 2))
+        g = self._gain(x)
+        out = x[a:b] * g[a:b, None]
+        self.prev = x[max(0, b - self.hold):b]
+        self.pend = x[b:]
+        return out
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        x = np.concatenate([self.prev, self.pend, chunk.astype(np.float64)])
+        return self._run(x, final=False).astype(np.float32)
+
+    def flush(self) -> np.ndarray:
+        if not len(self.pend):
+            return np.zeros((0, 2), np.float32)
+        pad = np.zeros((self.hold, 2))
+        x = np.concatenate([self.prev, self.pend, pad])
+        n = len(self.pend)
+        out = self._run(x, final=True)[:n]
+        self.pend = np.zeros((0, 2))
+        return out.astype(np.float32)
+
+
+def limited(chunks, ceiling_db: float, sr: int = 48000):
+    """Wrap a chunk stream with the true-peak limiter (yields the same total number of samples)."""
+    lim = TruePeakLimiter(ceiling_db, sr)
+    for c in chunks:
+        y = lim.process(c)
+        if len(y):
+            yield y
+    y = lim.flush()
+    if len(y):
+        yield y
