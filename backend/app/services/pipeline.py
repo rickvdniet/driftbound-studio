@@ -180,7 +180,7 @@ def job_generate_images(ctx, project_id: str, payload: dict):
 def _audio_gain(db, project: Project, sr: int, profile: dict, tmp: Path) -> float:
     """Measure the raw mix once (60 s, gain 0) and derive the master gain for the target loudness.
     Cached per audio-config hash so the approved preview and the final render use the same gain."""
-    h = sm.config_hash(project.data["audio"], MIX_VERSION)
+    h = sm.config_hash(project.data["audio"], MIX_VERSION, profile)  # profile: target loudness changes invalidate it
     cache = project.data.get("audio_gain") or {}
     if cache.get("hash") == h:
         return cache["gain_db"]
@@ -290,7 +290,7 @@ def job_render_final(ctx, project_id: str, payload: dict):
             raise StageError("Duration exceeds the YouTube limit")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         gain = (p.data.get("audio_gain") or {}).get("gain_db")
-        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"], MIX_VERSION):
+        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"], MIX_VERSION, profile):
             raise StageError("Audio gain is stale; rebuild the preview")
         audio_cfg = dict(p.data["audio"], master_gain_db=gain)
         master = _latest_asset_path(db, project_id, "visual_master")
