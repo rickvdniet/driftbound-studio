@@ -8,7 +8,9 @@ from scipy.io import wavfile
 from app.config.settings import get_settings
 from app.media.synthesis.generators import GENERATORS, Filter, Layer, SmoothRandom, sos
 
-CHUNK_S = 1.0  # fixed chunk size => preview and final are sample-identical over the overlap
+CHUNK_S = 1.0
+REFERENCE_LUFS = -20.0  # imported recordings are leveled to this before their gain_db applies
+MIX_VERSION = 2  # bump when mixer output changes for the same config (invalidates cached master gain)  # fixed chunk size => preview and final are sample-identical over the overlap
 
 
 class FileLoopLayer(Layer):
@@ -19,6 +21,14 @@ class FileLoopLayer(Layer):
         raw = subprocess.run([get_settings().ffmpeg, "-v", "error", "-i", str(path), "-t", "900", "-f", "f32le",
                               "-ac", "2", "-ar", str(self.sr), "-"], capture_output=True, check=True).stdout
         clip = np.frombuffer(raw, np.float32).reshape(-1, 2).astype(np.float64)
+        # Auto-level: recordings arrive at wildly different levels (a crackling fire can sit at -45 LUFS).
+        # Bring each one to REFERENCE_LUFS so a layer's gain_db means the same thing for every source.
+        norm = self.p.get("norm_db")
+        if norm is None:
+            from app.media.rendering import ffmpeg as ff
+            lufs = ff.loudness(path, duration=120)["integrated_lufs"]
+            norm = 0.0 if lufs is None else float(np.clip(REFERENCE_LUFS - lufs, -12, 40))
+        clip *= 10 ** (norm / 20)
         x = int(min(xf * self.sr, len(clip) // 3))
         if x > 0:
             t = np.linspace(0, np.pi / 2, x)[:, None]

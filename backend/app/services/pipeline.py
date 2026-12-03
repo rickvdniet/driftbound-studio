@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db import session
 from app.licensing.licenses import evaluate_asset
-from app.media.mixing.mixer import render_wav
+from app.media.mixing.mixer import MIX_VERSION, render_wav
 from app.media.rendering import ffmpeg as ff
 from app.media.rendering import render as rnd
 from app.models import Approval, Asset, Concept, CostEntry, MetadataRevision, Project, StateTransition, Upload
@@ -21,6 +21,11 @@ from app.services import budget, settings_store
 from app.services import state_machine as sm
 from app.services import workspace as wsp
 from app.services.concepts import ConceptData, default_project_config
+
+
+# Sample-peak limiting leaves inter-sample peaks and AAC encoding overshoot; keep this much margin below
+# the profile's true-peak ceiling so sharp transients (fire crackles) stay under it.
+LIMITER_HEADROOM_DB = 1.5
 
 
 class StageError(Exception):
@@ -175,7 +180,7 @@ def job_generate_images(ctx, project_id: str, payload: dict):
 def _audio_gain(db, project: Project, sr: int, profile: dict, tmp: Path) -> float:
     """Measure the raw mix once (60 s, gain 0) and derive the master gain for the target loudness.
     Cached per audio-config hash so the approved preview and the final render use the same gain."""
-    h = sm.config_hash(project.data["audio"])
+    h = sm.config_hash(project.data["audio"], MIX_VERSION)
     cache = project.data.get("audio_gain") or {}
     if cache.get("hash") == h:
         return cache["gain_db"]
@@ -231,7 +236,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
             out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}_{stamp}.wav"
             render_wav(cfg, seconds, out, only_layer=layer["id"])
             stems.append((layer["id"], out))
-        mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / f"preview_mix_{stamp}.wav", 48000, profile, profile["true_peak_db"])
+        mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / f"preview_mix_{stamp}.wav", 48000, profile,
+                              profile["true_peak_db"] - LIMITER_HEADROOM_DB)
         result["audio_loudness"] = ff.loudness(mix)
     ctx.progress(0.92, "muxing preview")
     if not master or not master.exists() or not mix or not mix.exists():
@@ -284,7 +290,7 @@ def job_render_final(ctx, project_id: str, payload: dict):
             raise StageError("Duration exceeds the YouTube limit")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         gain = (p.data.get("audio_gain") or {}).get("gain_db")
-        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"]):
+        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"], MIX_VERSION):
             raise StageError("Audio gain is stale; rebuild the preview")
         audio_cfg = dict(p.data["audio"], master_gain_db=gain)
         master = _latest_asset_path(db, project_id, "visual_master")
@@ -299,7 +305,7 @@ def job_render_final(ctx, project_id: str, payload: dict):
     d = wsp.project_dir(project_id)
     out = d / "exports" / f"{project_id}_{int(duration)}s.mp4"
     t0 = time.time()
-    rnd.render_final(master, audio_cfg, duration, out, profile=profile, ceiling_db=profile["true_peak_db"],
+    rnd.render_final(master, audio_cfg, duration, out, profile=profile, ceiling_db=profile["true_peak_db"] - LIMITER_HEADROOM_DB,
                      audio_kbps=rs["audio_bitrate_kbps"], progress=lambda f, m: ctx.progress(f * 0.8, m))
     render_s = time.time() - t0
     with session() as db:

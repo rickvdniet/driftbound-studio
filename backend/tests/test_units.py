@@ -287,3 +287,25 @@ def test_video_overlay_loops_seamlessly_and_imports(client, ws):
     assert res.json()["evaluation"]["ok"]
     fx = client.get(f"/api/projects/{pid}").json()["data"]["animation"]["effects"]
     assert fx[-1]["type"] == "video_overlay" and fx[-1]["mask"] == "flames"
+
+
+def test_imported_recording_is_auto_leveled(ws):
+    """A very quiet recording (sparse crackles) is brought to the reference level before its gain applies."""
+    from scipy.io import wavfile
+    from app.media.mixing.mixer import REFERENCE_LUFS
+    from app.media.rendering import ffmpeg as ff
+    rng = np.random.default_rng(3)
+    sr, n = 48000, 48000 * 30
+    x = rng.standard_normal(n) * 0.0005  # quiet noise floor
+    for s in rng.integers(0, n - 300, 400):  # sparse crackles
+        x[s:s + 200] += rng.standard_normal(200) * np.exp(-np.arange(200) / 30) * 0.05
+    p = ws / "quiet_fire.wav"
+    wavfile.write(p, sr, np.stack([x, x], 1).astype(np.float32))
+    raw = ff.loudness(p)["integrated_lufs"]
+    from app.media.mixing.mixer import stream
+    cfg = {"seed": 1, "fade_in_s": 0, "fade_out_s": 0,
+           "layers": [{"id": "rec", "type": "file", "gain_db": 0, "variation_db": 0, "params": {"path": str(p)}}]}
+    out = ws / "lev.wav"
+    wavfile.write(out, sr, np.concatenate(list(stream(cfg, 20, sr))))
+    lev = ff.loudness(out)["integrated_lufs"]
+    assert raw < REFERENCE_LUFS - 10 and abs(lev - REFERENCE_LUFS) < 3, (raw, lev)
