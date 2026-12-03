@@ -231,13 +231,29 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         # (the final only fades out at its real end).
         cfg = dict(audio_cfg, master_gain_db=gain, fade_out_s=0)
         stems = []
+        check_stems = []
         for layer in cfg.get("layers", []):
             out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}_{stamp}.wav"
-            render_wav(cfg, seconds, out, only_layer=layer["id"])
+            st = {}
+            render_wav(cfg, seconds, out, only_layer=layer["id"], stats=st)
             stems.append((layer["id"], out))
+            solo = any(l.get("solo") for l in cfg.get("layers", []))
+            if not layer.get("mute") and (layer.get("solo") or not solo):
+                check_stems.append((layer, out, st.get("scale", 1.0)))
         mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / f"preview_mix_{stamp}.wav", 48000, profile,
                               profile["true_peak_db"] - LIMITER_HEADROOM_DB)
         result["audio_loudness"] = ff.loudness(mix)
+        ctx.progress(0.88, "audio check")
+        from app.quality.audio_check import check as audio_check
+        rec_durations = {}
+        for layer, _, _ in check_stems:
+            if layer["type"] == "file":
+                try:
+                    rec_durations[layer["id"]] = float(ff.probe(Path(layer["params"]["path"]))["format"]["duration"])
+                except Exception:
+                    pass
+        result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4))
+        result["audio_check"]["built_at"] = datetime.now(timezone.utc).isoformat()
     ctx.progress(0.92, "muxing preview")
     if not master or not master.exists() or not mix or not mix.exists():
         raise StageError("Both a visual master and an audio mix are needed; build the missing part")
@@ -261,6 +277,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
             wsp.register(db, mix, kind="audio_mix", project_id=project_id, role="preview", provider="synth",
                          duration_s=seconds, meta={"loudness": result["audio_loudness"], "gain_db": gain, "seed": audio_cfg.get("seed")})
         wsp.register(db, preview, kind="preview", project_id=project_id, provider="driftbound", duration_s=seconds)
+        if "audio_check" in result:
+            _set(p, audio_check=result["audio_check"])
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
         budget.record_local_render(db, project_id, time.time() - t0, "preview build")
         sm.transition(db, p, "PREVIEW_READY", note="Representative 60 s preview ready")

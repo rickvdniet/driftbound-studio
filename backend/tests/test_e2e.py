@@ -59,6 +59,9 @@ def test_zero_cost_workflow(client, ws):
     assert proj["state"] == "PREVIEW_READY", proj["data"].get("last_error")
     assert proj["data"]["loop_check"]["seamless"]
     assert len([a for a in proj["assets"] if a["kind"] == "audio_layer"]) >= 3
+    ac = proj["data"]["audio_check"]
+    assert ac["verdict"] in ("ready", "check", "fix") and ac["metrics"]["integrated_lufs"] is not None
+    assert len(ac["layers"]) >= 3 and not [i for i in ac["items"] if i["level"] == "error"], ac["items"]
 
     # 9. approve preview; 10. render 60 s
     assert client.post(f"/api/projects/{pid}/preview/approve").status_code == 200

@@ -334,3 +334,27 @@ def test_true_peak_limiter_handles_pops_without_clipping(ws):
     c = 10 ** (-2.5 / 20)
     flat = np.sum(np.isclose(np.abs(y), c, atol=1e-4))
     assert flat < 20, flat  # not cut flat at the ceiling
+
+
+def test_audio_check_flags_drowned_main_and_short_recording(ws):
+    """A background noise louder than the main recording is an error; a short recording is a warning;
+    a clean, well-leveled mix with a long recording is 'ready'."""
+    from scipy.io import wavfile
+    from app.quality.audio_check import check
+    sr = 48000
+    t = np.arange(sr * 20) / sr
+    rng = np.random.default_rng(1)
+    def w(name, x):
+        p = ws / name
+        wavfile.write(p, sr, np.stack([x, x], 1).astype(np.float32))
+        return p
+    main = 0.08 * np.sin(2 * np.pi * 300 * t) * (1 + 0.1 * rng.standard_normal(len(t)))
+    loud_bg = 0.2 * rng.standard_normal(len(t))
+    mix = w("mixA.wav", main + loud_bg)
+    prof = {"target_lufs": -20.0, "true_peak_db": -2.0}
+    r = check(mix, [({"id": "rec", "type": "file"}, w("s1.wav", main), 1.0),
+                    ({"id": "air", "type": "noise"}, w("s2.wav", loud_bg), 1.0)], prof, {"rec": 120}, fade_in_s=0)
+    assert r["verdict"] == "fix"
+    assert any("LOUDER" in (i["detail"] or "") for i in r["items"])
+    assert any(i["level"] == "warn" and "rec" in i["check"] for i in r["items"])
+    assert next(l for l in r["layers"] if l["id"] == "rec").get("main")

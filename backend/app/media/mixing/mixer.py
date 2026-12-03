@@ -106,11 +106,16 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
         yield y.astype(np.float32)
 
 
-def render_wav(audio_cfg: dict, duration_s: float, out: Path, sr=48000, only_layer=None, profile=None) -> Path:
+def render_wav(audio_cfg: dict, duration_s: float, out: Path, sr=48000, only_layer=None, profile=None,
+               stats: dict | None = None) -> Path:
     data = np.concatenate(list(stream(audio_cfg, duration_s, sr, only_layer, profile)))
     peak = float(np.abs(data).max()) if len(data) else 0.0
+    scale = 1.0
     if only_layer and peak > 0.98:  # stems are for listening only; keep them unclipped
-        data *= 0.98 / peak
+        scale = 0.98 / peak
+        data *= scale
+    if stats is not None:
+        stats["scale"] = scale
     wavfile.write(out, sr, data)
     return out
 
