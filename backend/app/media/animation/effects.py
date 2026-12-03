@@ -329,7 +329,79 @@ class WindowDroplets(Effect):
         return out + slide[..., None] * self.intensity
 
 
+class VideoOverlay(Effect):
+    """Real footage (e.g. a fire clip) blended into a masked region of the artwork.
+
+    The clip is decoded once at the project fps and scaled to *cover* the mask's bounding box (never
+    stretched). It loops seamlessly: we pick a loop period P that divides the master length T and
+    crossfade the clip's tail into its head, so frame T wraps to frame 0 without a jump.
+    params: _abs_path (set by the renderer), blend (screen|add|normal), opacity, suppress (0..1, dims
+    the painted original under the clip), black_point (lifts the clip's dark background away),
+    brightness, crossfade_s, rect [x0,y0,x1,y1] (normalized; default = mask bounding box)
+    """
+
+    def setup(self):
+        import subprocess
+
+        from app.config.settings import get_settings
+        p, w, h = self.p, self.w, self.h
+        if p.get("rect"):
+            x0, y0, x1, y1 = p["rect"]
+            x0, x1, y0, y1 = int(x0 * w), int(x1 * w), int(y0 * h), int(y1 * h)
+        else:
+            ys, xs = np.nonzero(self.mask > 0.05)
+            if not len(xs):
+                raise ValueError("video_overlay needs a mask (or a rect) to place the clip")
+            x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+        rw, rh = max(2, (x1 - x0) // 2 * 2), max(2, (y1 - y0) // 2 * 2)
+        self.box = (x0, y0, x0 + rw, y0 + rh)
+        X = max(1, int(float(p.get("crossfade_s", 1.0)) * self.fps))
+        max_s = min(30.0, self.T / self.fps + X / self.fps + 1)
+        cmd = [get_settings().ffmpeg, "-v", "error", "-i", p["_abs_path"], "-t", f"{max_s:.2f}", "-an",
+               "-vf", f"fps={self.fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}",
+               "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        raw = subprocess.run(cmd, capture_output=True, timeout=600)
+        if raw.returncode != 0:
+            raise ValueError(f"cannot decode clip: {raw.stderr.decode(errors='ignore')[-300:]}")
+        frames = np.frombuffer(raw.stdout, np.uint8).reshape(-1, rh, rw, 3)
+        L = len(frames)
+        if L < 2 * X + 2:
+            raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
+        # loop period P: a divisor of T, as long as the clip allows (P + X <= L)
+        reps = int(np.ceil(self.T / (L - X)))
+        while self.T % reps:
+            reps += 1
+        P = self.T // reps
+        a = ((np.arange(X) + 0.5) / X)[:, None, None, None]
+        loop = frames[:P].astype(np.float32) / 255
+        loop[:X] = loop[:X] * a + frames[P:P + X].astype(np.float32) / 255 * (1 - a)
+        bp = float(p.get("black_point", 0.06))
+        loop = np.clip((loop - bp) / (1 - bp), 0, 1) * float(p.get("brightness", 1.0))
+        self.loop = loop.astype(np.float32)
+        self.P = P
+        self.m = self.mask[y0:y0 + rh, x0:x0 + rw][..., None]
+        self.opacity = float(p.get("opacity", 1.0)) * self.intensity
+        self.suppress = float(p.get("suppress", 0.5))
+        self.blend = p.get("blend", "screen")
+
+    def __call__(self, frame, f):
+        x0, y0, x1, y1 = self.box
+        clip = self.loop[f % self.P] * self.opacity
+        region = frame[y0:y1, x0:x1]
+        base = region * (1 - self.suppress * self.m)
+        if self.blend == "add":
+            mixed = base + clip
+        elif self.blend == "normal":
+            mixed = base * (1 - self.opacity) + clip
+        else:  # screen: black in the clip leaves the scene untouched
+            mixed = 1 - (1 - base) * (1 - clip)
+        out = frame.copy()
+        out[y0:y1, x0:x1] = region * (1 - self.m) + mixed * self.m
+        return out
+
+
 EFFECTS = {
+    "video_overlay": VideoOverlay,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets,
 }

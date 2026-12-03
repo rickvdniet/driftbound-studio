@@ -351,7 +351,7 @@ def generate_thumbnails(db: Session, p: Project, brand: dict):
 def generate_metadata(db: Session, p: Project, use_llm=True):
     brand = settings_store.get(db, "brand")
     assets = list(db.scalars(select(Asset).where(Asset.project_id == p.id)))
-    attributions = [t for t in (evaluate_asset(a).get("attribution_text") for a in assets if a.kind == "audio_licensed") if t]
+    attributions = [t for t in (evaluate_asset(a).get("attribution_text") for a in assets if a.kind in ("audio_licensed", "video_clip")) if t]
     disc = md.disclosure_recommendation([a for a in assets if a.kind == "image" and a.role == "approved"])
     m = md.template_metadata(p.data["brief"], _final_hours(db, p), brand, attributions, disc)
     m.category_id = settings_store.get(db, "publishing")["default_category_id"]

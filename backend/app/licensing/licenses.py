@@ -11,6 +11,8 @@ KNOWN = {
     "pixabay-content-license": {"commercial": True, "attribution": False,
                                 "note": "Check the current Pixabay Content License; some uses (e.g. standalone redistribution) are restricted"},
     "user-owned": {"commercial": True, "attribution": False},
+    "pexels-license": {"commercial": True, "attribution": False,
+                       "note": "Pexels License: free commercial use; don't sell unaltered copies. Check the current terms"},
     "generated-local": {"commercial": True, "attribution": False},
 }
 

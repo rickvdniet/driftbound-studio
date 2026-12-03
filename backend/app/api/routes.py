@@ -374,6 +374,45 @@ async def import_image(pid: str, file: UploadFile = File(...), license: str = Fo
         err(e)
 
 
+@api.post("/projects/{pid}/video/import")
+async def import_video(pid: str, file: UploadFile = File(...), license: str = Form(...), mask: str = Form("flames"),
+                       db: Session = DB):
+    """Licensed real footage (e.g. a fire clip) → asset with provenance + a video_overlay effect on a mask."""
+    from app.licensing.licenses import evaluate
+    p = project_or_404(db, pid)
+    lic = json.loads(license)
+    ev = evaluate(lic)
+    d = wsp.project_dir(pid) / "animations" / "originals"
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / wsp.safe_filename(file.filename or "clip.mp4")
+    data = await file.read(1_000_000_001)
+    if len(data) > 1_000_000_000:
+        raise HTTPException(413, "clip too large (max 1 GB); use a short clip of 10–30 s")
+    out.write_bytes(data)
+    try:
+        from app.media.rendering import ffmpeg as ff
+        info = ff.probe(out)
+        v = next(s for s in info["streams"] if s["codec_type"] == "video")
+        dur = float(info["format"]["duration"])
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, "Not a readable video file")
+    if dur < 4:
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, "Clip too short; use at least 5 seconds (10–30 s works best)")
+    a = wsp.register(db, out, kind="video_clip", project_id=pid, role="selected", provider="licensed_import", duration_s=dur,
+                     width=v.get("width"), height=v.get("height"), codec=v.get("codec_name"),
+                     license={**lic, "imported_at": datetime.now(timezone.utc).isoformat()}, commercial_ok=ev["commercial"],
+                     meta={"evaluation": ev})
+    anim = dict(p.data["animation"])
+    anim["effects"] = anim.get("effects", []) + [{
+        "type": "video_overlay", "id": f"footage_{a.id}", "mask": mask or None, "seed": a.id,
+        "params": {"path": a.path, "asset_id": a.id, "blend": "screen", "opacity": 1.0, "suppress": 0.6,
+                   "black_point": 0.06, "brightness": 1.0, "crossfade_s": 1.0}}]
+    pipeline.update_config(db, p, animation=anim)
+    return {"asset": ser(a), "evaluation": ev}
+
+
 @api.post("/projects/{pid}/audio/import")
 async def import_audio(pid: str, file: UploadFile = File(...), license: str = Form(...), layer_id: str = Form("recording"),
                        gain_db: float = Form(-12), db: Session = DB):

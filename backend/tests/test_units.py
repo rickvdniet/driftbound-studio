@@ -187,6 +187,8 @@ def test_every_effect_loops_seamlessly(ws):
     img = ws / "base.png"
     cv2.imwrite(str(img), (np.random.default_rng(1).uniform(0, 255, (90, 160, 3))).astype(np.uint8))
     for t in EFFECTS:
+        if t == "video_overlay":  # needs a clip; covered by its own test
+            continue
         params = {"kind": "rain", "speed": [300, 600]} if t == "particles" else {}
         r = loop_check(None, img, {"effects": [{"type": t, "params": params}]}, 160, 90, 12, 4, ws)
         assert r["seamless"], (t, r)
@@ -259,3 +261,29 @@ def test_hardware_detection_runs():
     from app.hardware.detect import detect
     info = detect(test_encoders=False)
     assert info["cpu_threads"] >= 1 and "assessment" in info and info["assessment"]["procedural_animation"]["level"]
+
+
+def test_video_overlay_loops_seamlessly_and_imports(client, ws):
+    """Real-footage overlay: decoded, placed in the mask box, looped seamlessly; import adds asset + effect."""
+    import cv2
+    from app.media.rendering import ffmpeg as ff
+    from app.media.rendering.render import loop_check
+    clip = ws / "fire_clip.mp4"
+    ff.run(["-y", "-f", "lavfi", "-i", "cellauto=s=160x120:rate=12,format=yuv420p", "-t", "7", "-c:v", "libx264", str(clip)])
+    img = ws / "base3.png"
+    cv2.imwrite(str(img), np.full((90, 160, 3), 40, np.uint8))
+    anim = {"effects": [{"type": "video_overlay", "mask": {"rect": [0.1, 0.4, 0.5, 0.9], "feather": 0.01},
+                         "params": {"path": "fire_clip.mp4", "crossfade_s": 1.0}}]}
+    r = loop_check(None, img, anim, 160, 90, 12, 4, ws)
+    assert r["seamless"], r
+    # import endpoint
+    c = next(x for x in client.get("/api/concepts").json() if x["name"] == "Underwater Sanctuary")
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    lic = json.dumps({"name": "pexels-license", "creator": "Someone", "source_url": "https://www.pexels.com/video/1/"})
+    res = client.post(f"/api/projects/{pid}/video/import", files={"file": ("fire.mp4", clip.read_bytes())},
+                      data={"license": lic, "mask": "flames"})
+    assert res.status_code == 200, res.text
+    assert res.json()["evaluation"]["ok"]
+    fx = client.get(f"/api/projects/{pid}").json()["data"]["animation"]["effects"]
+    assert fx[-1]["type"] == "video_overlay" and fx[-1]["mask"] == "flames"

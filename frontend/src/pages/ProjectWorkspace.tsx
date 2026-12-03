@@ -171,6 +171,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
             </div>))}
+          <FootageImport p={p} reload={reload} />
           <div className="text-xs text-white/50">Loop length {p.data.render.loop_seconds} s. Changing effects after preview approval invalidates the approval.</div>
         </div>
         <div>
@@ -181,6 +182,35 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
         </div>
       </div>
     </Card>
+  );
+}
+
+function FootageImport({ p, reload }: { p: any; reload: () => void }) {
+  const masks = Object.keys(p.data.animation.masks ?? {});
+  const [f, setF] = useState<File | null>(null);
+  const [mask, setMask] = useState(masks.includes("flames") ? "flames" : masks[0] ?? "");
+  const [lic, setLic] = useState({ name: "pexels-license", creator: "", source_url: "", title: "" });
+  return (
+    <details className="rounded-md border border-gold/30 p-2">
+      <summary className="cursor-pointer text-sm text-gold">+ Real footage overlay (e.g. a fire clip)</summary>
+      <p className="mt-1 text-xs text-white/60">A short real clip (5–30 s, ideally flames on a dark background) is blended into a mask, looped seamlessly. Free sources with commercial use: Pexels, Pixabay. Always record creator and URL.</p>
+      <div className="mt-2 grid gap-2 md:grid-cols-2">
+        <Field label="Video clip"><input type="file" accept="video/*,.mp4,.mov,.webm" onChange={(e) => setF(e.target.files?.[0] ?? null)} className="text-sm" /></Field>
+        <Field label="Blend into mask"><select className={inputCls} value={mask} onChange={(e) => setMask(e.target.value)}>
+          {masks.map((m) => <option key={m}>{m}</option>)}</select></Field>
+        <Field label="License"><select className={inputCls} value={lic.name} onChange={(e) => setLic({ ...lic, name: e.target.value })}>
+          {["pexels-license", "pixabay-content-license", "CC0-1.0", "user-owned", "custom"].map((x) => <option key={x}>{x}</option>)}</select></Field>
+        <Field label="Creator"><input className={inputCls} value={lic.creator} onChange={(e) => setLic({ ...lic, creator: e.target.value })} /></Field>
+        <Field label="Source URL"><input className={inputCls} value={lic.source_url} onChange={(e) => setLic({ ...lic, source_url: e.target.value })} /></Field>
+        <div className="self-end"><Btn kind="primary" disabled={!f || !mask} onClick={async () => {
+          const fd = new FormData(); fd.append("file", f!); fd.append("mask", mask); fd.append("license", JSON.stringify({ ...lic, title: f!.name, source: lic.source_url }));
+          const r = await api.post(`/projects/${p.id}/video/import`, fd);
+          if (!r.evaluation.ok) alert("Imported, but publication is blocked until rights are clear: " + r.evaluation.issues.join("; "));
+          reload();
+        }}>Import & add overlay</Btn></div>
+      </div>
+      {!masks.length && <p className="mt-1 text-xs text-amber-200">Draw a mask first (e.g. "flames" around the fire).</p>}
+    </details>
   );
 }
 

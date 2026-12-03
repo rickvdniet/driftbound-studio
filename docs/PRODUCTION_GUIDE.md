@@ -25,6 +25,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `glow` kind `fire` / `candle` / `ambient` | fireplace light, candles, gentle light breathing | amount, radius, color |
 | `caustics` | underwater light patterns | strength, scale, speed, sharpness |
 | `shimmer` | water reflections (`axis: x`), foliage sway (small amplitude) | amplitude px, scale, speed |
+| `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
 
 All effects also take `intensity`, `seed` and `mask`.
 **Masks**: draw polygons on the approved image (normalized coordinates, so the mask is independent of resolution), import a PNG

@@ -48,7 +48,10 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
         if isinstance(spec, str):  # named mask defined on the project
             spec = anim.get("masks", {}).get(spec)
         mask = build_mask(spec, w, h, workspace)
-        effects.append(EFFECTS[e["type"]](w, h, T, fps, e.get("params", {}), mask, int(e.get("seed", i + 1)), base))
+        params = dict(e.get("params", {}))
+        if e["type"] == "video_overlay":  # clip path is workspace-relative in the config
+            params["_abs_path"] = str((workspace / params["path"]).resolve())
+        effects.append(EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base))
     return effects
 
 

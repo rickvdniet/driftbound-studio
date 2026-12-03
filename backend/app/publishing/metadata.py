@@ -80,7 +80,7 @@ def template_metadata(concept: dict, duration_h: float, brand: dict, attribution
         brand.get("tagline", ""),
     ]
     if attributions:
-        desc += ["", "Sound credits:"] + [f"- {a}" for a in attributions]
+        desc += ["", "Credits:"] + [f"- {a}" for a in attributions]
     if disclosure.get("recommend"):
         desc += ["", "The scene artwork and sounds were created with procedural and AI-assisted tools and edited by hand."]
     tags = fit_tags([pk, *concept.get("secondary_keywords", []), name.lower(), hours_label(duration_h).lower(),
