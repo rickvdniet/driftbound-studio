@@ -94,3 +94,31 @@ Run 2026-11-25, build container (4-thread Xeon CPU, no GPU, libx264), project "S
 | **8 h** | **35.5 min (~13.5× realtime)** | **3.96 GB** | **QA pass**: duration 28800.07 s, A/V aligned, −20.4 LUFS, LRA 2.3, true peak −4.5 dBTP, no silence/black/frozen frames |
 
 Memory stayed flat during the 8 h assembly (worker ≈170 MB RSS, FFmpeg ≈66 MB).
+
+## Backlog: improvements from the first two productions (Saturn, Snowed-In Forest Retreat)
+
+Prioritized after real use on a Windows laptop (i7-11370H, 4 cores, no dedicated GPU). Not started yet.
+
+### High impact
+1. **Faster preview builds** (~1 h). A 60 s 1080p master takes 25–30 min on the laptop. Render frames in parallel
+   across all CPU cores (~3x), and add a "quick preview" (10 s at half resolution, ~1 min) to check effects before
+   building the full 60 s master.
+2. **Clean stop/restart** (~30 min). Ctrl+C needed twice (uvicorn waits for the dashboard's SSE connection),
+   jobs got interrupted, a cancelled job resumed after restart (fixed in 75d133d). Add a Stop button in the app,
+   a start script that shuts down cleanly, and a warning when stopping while a job runs.
+3. **Windows CI** (~30 min). WinError 32 (file locks) only happens on Windows; run the test suite on a GitHub
+   Actions Windows runner after every push.
+
+### Medium impact
+4. **Mask editor** (~1 h). Subtract shapes (e.g. sky minus planet), undo last point, drag points to move them.
+5. **Forms instead of JSON** (~1 h) for common settings: made_for_kids, target loudness, brand fields.
+6. **Comparable layer levels** (~30 min). Imported recordings are auto-leveled to -20 LUFS (646d03b); synthetic
+   layers are not, so the same gain_db means different loudness per generator type.
+7. **Exact loudness after limiting** (~15 min). The true-peak limiter takes ~1.5 dB off on peaky material
+   (-24.1 instead of -23 LUFS); compensate in the master-gain calculation.
+
+### Smaller
+8. **Scene presets from experience**: fireplace = imported recording + no synthetic fire/air layer; space with a
+   planet in the window = stars count 0 (new stars land on the planet) and no space_clouds.
+9. **Mock upload button**: label "Test mode: nothing is uploaded" or hide it until YouTube OAuth is connected.
+10. **Weekly competitor snapshots** so "measured recent views/day" fills in instead of lifetime averages only.
