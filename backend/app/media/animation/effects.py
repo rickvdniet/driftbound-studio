@@ -260,9 +260,27 @@ class Caustics(Effect):
         return frame + (c * self.mask * self.strength * self.intensity)[..., None] * self.color
 
 
+REFERENCE_WIDTH = 1920  # legacy pixel values (no "units") are read as pixels of a 1920-wide frame
+
+
 class Shimmer(Effect):
-    """Water reflections / gentle vegetation sway: noise-driven displacement inside the mask.
-    params: amplitude px, scale, speed px/s, axis(x|y|both)"""
+    """Water reflections / gentle vegetation sway / flame wobble: noise-driven displacement inside the mask.
+
+    Resolution-independent (like Plume): params with "units": "frac" are fractions of the frame width, so the
+    960 px frame preview, the half-resolution QA and the 1440p/4K render all show the same motion.
+    params: amplitude (fraction of width; default 3/1920), speed (fraction of width per second; default 8/1920),
+            scale (noise detail, already resolution-independent), axis (x|y|both), units ("frac")
+    """
+    DEFAULT_AMPLITUDE = 3.0 / REFERENCE_WIDTH
+    DEFAULT_SPEED = 8.0 / REFERENCE_WIDTH
+
+    @staticmethod
+    def fractions(params: dict) -> tuple[float, float]:
+        """(amplitude, speed) as fractions of the frame width, whatever the stored units."""
+        if params.get("units") == "frac":
+            return (float(params.get("amplitude", Shimmer.DEFAULT_AMPLITUDE)),
+                    float(params.get("speed", Shimmer.DEFAULT_SPEED)))
+        return (float(params.get("amplitude", 3.0)) / REFERENCE_WIDTH, float(params.get("speed", 8.0)) / REFERENCE_WIDTH)
 
     def setup(self):
         self.ds = 4
@@ -270,16 +288,22 @@ class Shimmer(Effect):
         sc = float(self.p.get("scale", 12))
         self.nx = tileable_noise(fh, fw, sc, self.rng, 2)
         self.ny = tileable_noise(fh, fw, sc, self.rng, 2)
-        self.v = float(self.p.get("speed", 8)) / self.fps / self.ds
-        self.amp = float(self.p.get("amplitude", 3.0))
+        amp_f, speed_f = self.fractions(self.p)
+        self.v = speed_f * self.w / self.fps / self.ds
+        self.amp = amp_f * self.w
         axis = self.p.get("axis", "both")
         self.ax, self.ay = (1.0 if axis in ("x", "both") else 0.0), (1.0 if axis in ("y", "both") else 0.0)
         gx, gy = np.meshgrid(np.arange(self.w, dtype=np.float32), np.arange(self.h, dtype=np.float32))
         self.gx, self.gy = gx, gy
 
-    def __call__(self, frame, f):
+    def displacement(self, f):
+        """Per-pixel displacement field (dx, dy) in pixels of this frame, before masking."""
         dx = (flow_sample(self.nx, f, self.T, self.v, 0.1 * self.v, (self.w, self.h)) - 0.5) * 2 * self.amp * self.ax
         dy = (flow_sample(self.ny, f, self.T, -0.3 * self.v, self.v, (self.w, self.h)) - 0.5) * 2 * self.amp * self.ay
+        return dx, dy
+
+    def __call__(self, frame, f):
+        dx, dy = self.displacement(f)
         m = self.mask * self.intensity
         warped = cv2.remap(frame, self.gx + dx * m, self.gy + dy * m, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
         return warped

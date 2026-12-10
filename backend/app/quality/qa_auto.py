@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.media.animation.effects import REFERENCE_WIDTH, Shimmer
 from app.media.rendering.render import build_effects, compose_frame, fit_image
 
 SAMPLE_S = (0, 5, 15, 30, 45, 58)
@@ -19,7 +20,15 @@ PLUME_TOP_MAX = 0.02          # plume opacity at the top of its box (faded out)
 LEAK_MAX_FRAC = 0.02          # changed pixels outside an effect's mask, relative to its mask area
 STATIC_MAX = 1.5              # max |diff| (0..255) outside all effect areas
 PUMP_WARN, PUMP_FAIL = 1.0, 3.0  # whole-frame mean brightness range over the loop (0..255)
-SHIMMER_MIN_PX, SHIMMER_MAX_PX = 0.3, 6.0
+SHIMMER_MIN_PX, SHIMMER_MAX_PX = 0.3, 6.0  # measured motion, in pixels of a 1920-wide frame
+
+
+def local_displacement(ref_u8: np.ndarray, cur_u8: np.ndarray, where: np.ndarray) -> float:
+    """95th percentile of per-pixel displacement (px) between two grayscale images, via dense optical flow.
+    Shimmer moves each spot in a different direction, so a global shift estimate would average out to ~0."""
+    flow = cv2.calcOpticalFlowFarneback(ref_u8, cur_u8, None, 0.5, 3, 9, 3, 5, 1.1, 0)
+    mag = np.hypot(flow[..., 0], flow[..., 1])[where]
+    return float(np.percentile(mag, 95)) if mag.size else 0.0
 
 
 def _item(group, check, status, measured=None, target=None, detail=None, blocking=False, effect=None):
@@ -154,20 +163,23 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
             r = _region(e, W, H, pad=0)
             if r is None:
                 continue
-            ref = _crop(base_u8, r).mean(axis=2)
-            win = cv2.createHanningWindow(ref.shape[::-1], cv2.CV_32F) if min(ref.shape) > 8 else None
+            ref = _crop(np.clip(base * 255 + 0.5, 0, 255).astype(np.uint8), r).mean(axis=2).astype(np.uint8)
+            mask_r = e.mask[r[1]:r[3], r[0]:r[2]] > 0.5
             shifts = []
             for f in range(0, T, max(1, fps // 6)):
-                cur = _crop(np.clip(e(base.copy(), f) * 255, 0, 255), r).mean(axis=2)
-                if win is not None:
-                    (dx, dy), _ = cv2.phaseCorrelate(ref.astype(np.float32), cur.astype(np.float32), win)
-                    shifts.append(np.hypot(dx, dy) * 2)  # back to full-resolution pixels
+                cur = _crop(np.clip(e(base.copy(), f) * 255 + 0.5, 0, 255).astype(np.uint8), r).mean(axis=2).astype(np.uint8)
+                if min(ref.shape) > 8 and mask_r.any():
+                    shifts.append(local_displacement(ref, cur, mask_r) * render["width"] / W)  # output-resolution px
             if shifts:
-                peak = float(np.percentile(shifts, 95))
-                st = "pass" if SHIMMER_MIN_PX <= peak <= SHIMMER_MAX_PX else "warn"
-                items.append(_item("strength", f"Real displacement: {_name(e)}", st, f"{peak:.1f} px (95th pct.)",
-                                   f"{SHIMMER_MIN_PX}-{SHIMMER_MAX_PX} px (candle ~2 px, sway 1-3 px)",
-                                   f"setting amplitude={(e.cfg.get('params') or {}).get('amplitude', 3.0)}", effect=_name(e)))
+                peak = float(np.percentile(shifts, 95))  # output-resolution px
+                ref = peak * REFERENCE_WIDTH / render["width"]  # same motion expressed on a 1920-wide frame
+                st = "pass" if SHIMMER_MIN_PX <= ref <= SHIMMER_MAX_PX else "warn"
+                amp_f, _ = Shimmer.fractions(e.cfg.get("params") or {})
+                items.append(_item("strength", f"Real displacement: {_name(e)}", st,
+                                   f"{peak:.1f} px at {render['width']} px wide ({ref:.1f} px @1920), 95th pct.",
+                                   f"{SHIMMER_MIN_PX}-{SHIMMER_MAX_PX} px @1920 (candle ~2 px, sway 1-3 px)",
+                                   f"setting amplitude={amp_f:.5f} of width (= {amp_f * render['width']:.1f} px at output)",
+                                   effect=_name(e)))
         elif t == "window_lights":
             levels = np.stack([e.levels(f) for f in range(0, T, max(1, fps // 2))])
             lit = (levels > 0.5).sum(axis=1)

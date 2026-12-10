@@ -43,8 +43,9 @@ FX = {
     "caustics": {"type": "caustics", "mask": "water", "params": {"strength": 0.12}},
     "particles_uw": {"type": "particles", "mask": "water", "params": {"kind": "dust", "count": 150, "speed": [3, 10], "direction": "up", "size": [0.6, 2], "opacity": 0.3, "sway": 12}},
     "bubbles": {"type": "particles", "mask": "water", "params": {"kind": "bubbles", "count": 25, "speed": [30, 70], "size": [2, 5], "opacity": 0.35}},
-    "water_shimmer": {"type": "shimmer", "mask": "water", "params": {"amplitude": 2.5, "axis": "x"}},
-    "sway": {"type": "shimmer", "mask": "foliage", "params": {"amplitude": 1.2, "scale": 6, "speed": 3}},
+    "water_shimmer": {"type": "shimmer", "mask": "water", "params": {"amplitude": 0.0013, "axis": "x", "units": "frac"}},
+    "sway": {"type": "shimmer", "mask": "foliage", "params": {"amplitude": 0.000625, "scale": 6, "speed": 0.0015625,
+                                                               "units": "frac"}},
     "clouds": {"type": "fog", "mask": "sky", "params": {"kind": "clouds", "density": 0.35, "speed": 5, "color": "#EEE5D5"}},
     "ambient": {"type": "glow", "mask": None, "params": {"kind": "ambient", "amount": 0.025}},
 }

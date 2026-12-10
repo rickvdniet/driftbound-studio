@@ -705,3 +705,85 @@ def test_approve_preview_blocked_by_blocking_qa(client):
         p.data = {**p.data, "qa_auto": bad}
     r = client.post(f"/api/projects/{pid}/preview/approve")
     assert r.status_code == 400 and "blocking QA" in r.text
+
+
+# ---------------------------------------------------------------- resolution-independent shimmer
+
+def test_shimmer_motion_is_resolution_independent(ws):
+    """The displacement field, as a fraction of frame width, is the same at every render width."""
+    from app.media.animation.effects import Shimmer
+    p = {"amplitude": 4 / 1920, "speed": 10 / 1920, "units": "frac"}
+    res = []
+    for width in (480, 960, 1920):
+        h = width * 9 // 16
+        e = Shimmer(width, h, 120, 12, p, np.ones((h, width), np.float32), 4, np.zeros((h, width, 3), np.float32))
+        assert abs(e.amp - p["amplitude"] * width) < 1e-9  # amplitude scales exactly with the frame
+        mags = [np.hypot(*e.displacement(f)) for f in (0, 30, 60, 90)]
+        res.append(float(np.mean([np.percentile(m, 95) for m in mags])) / width)
+    assert max(res) / min(res) < 1.15, res  # noise pattern differs slightly per field size; scale does not
+    # legacy pixel values are read as pixels of a 1920-wide frame (not of the frame being rendered)
+    e1 = Shimmer(960, 540, 120, 12, {"amplitude": 4}, np.ones((540, 960), np.float32), 4, np.zeros((540, 960, 3), np.float32))
+    assert abs(e1.amp - 2.0) < 1e-9
+
+
+def test_shimmer_migration_keeps_render_identical_and_approval_valid():
+    from app.media.animation.effects import Shimmer
+    from app.services import state_machine as sm
+    from app.services.data_migrations import shimmer_to_fractions, shimmer_to_pixels
+    anim = {"effects": [{"type": "shimmer", "id": "flame", "mask": "flames", "params": {"amplitude": 2.0, "speed": 6}},
+                        {"type": "snow", "id": "snow"}]}
+    data = {"approved_image_asset_id": 7, "animation": anim, "audio": {"layers": []},
+            "render": {"width": 2560, "height": 1440, "fps": 30, "loop_seconds": 60}}
+
+    class P:  # minimal stand-in for a Project row
+        def __init__(self, d):
+            self.data = d
+    data["preview_hash"] = sm.preview_hash(P(data))
+    new, hashes = shimmer_to_fractions(data)
+    prm = new["animation"]["effects"][0]["params"]
+    assert prm["units"] == "frac" and abs(prm["amplitude"] * 2560 - 2.0) < 1e-9 and abs(prm["speed"] * 2560 - 6) < 1e-9
+    assert new["animation"]["effects"][1] == anim["effects"][1]  # other effects untouched
+    assert new["preview_hash"] == sm.preview_hash(P(new)) and hashes[data["preview_hash"]] == new["preview_hash"]
+    amp_f, sp_f = Shimmer.fractions(prm)
+    assert abs(amp_f * 2560 - 2.0) < 1e-9  # same pixels as before at the project's render width
+    again, h2 = shimmer_to_fractions(new)
+    assert again is new and h2 == {}  # idempotent
+    back, _ = shimmer_to_pixels(new)
+    assert back["animation"]["effects"][0]["params"]["amplitude"] == 2.0
+
+
+def test_shimmer_migration_runs_via_alembic(ws):
+    """Upgrade path on a real database: a legacy project and its preview approval are converted."""
+    from alembic import command
+    from alembic.config import Config
+    from pathlib import Path
+    from sqlalchemy import create_engine, text
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite:///{(ws / 'mig.db').as_posix()}"
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "4e15636012dd")
+    from app.services import state_machine as sm
+    data = {"approved_image_asset_id": 1, "audio": {}, "render": {"width": 1920, "height": 1080, "fps": 30, "loop_seconds": 60},
+            "animation": {"effects": [{"type": "shimmer", "params": {"amplitude": 3.0}}]}}
+
+    class P:
+        def __init__(self, d):
+            self.data = d
+    h = sm.preview_hash(P(data))
+    data["preview_hash"] = h
+    eng = create_engine(url)
+    import json as _j
+    with eng.begin() as c:
+        c.execute(text("INSERT INTO projects (id, name, state, data, created_at, updated_at) VALUES "
+                       "('legacy', 'L', 'PREVIEW_APPROVED', :d, '2026-01-01', '2026-01-01')"), {"d": _j.dumps(data)})
+        c.execute(text("INSERT INTO approvals (project_id, stage, decision, config_hash, valid, at) VALUES "
+                       "('legacy', 'preview', 'approved', :h, 1, '2026-01-01')"), {"h": h})
+    command.upgrade(cfg, "head")
+    with eng.begin() as c:
+        new = _j.loads(c.execute(text("SELECT data FROM projects WHERE id='legacy'")).scalar())
+        appr = c.execute(text("SELECT config_hash FROM approvals WHERE project_id='legacy'")).scalar()
+    prm = new["animation"]["effects"][0]["params"]
+    assert prm["units"] == "frac" and abs(prm["amplitude"] - 3.0 / 1920) < 1e-12
+    assert appr == new["preview_hash"] == sm.preview_hash(P(new))  # approval still valid

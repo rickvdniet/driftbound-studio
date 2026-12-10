@@ -24,7 +24,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `fog` kind `fog` / `clouds` | mist, slowly moving clouds | density, scale, speed, color |
 | `glow` kind `fire` / `candle` / `ambient` | fireplace light, candles, gentle light breathing | amount, radius, color |
 | `caustics` | underwater light patterns | strength, scale, speed, sharpness |
-| `shimmer` | water reflections (`axis: x`), foliage sway (small amplitude) | amplitude px, scale, speed |
+| `shimmer` | water reflections (`axis: x`), foliage sway, candle-flame wobble | amplitude and speed as **fractions of the frame width** (`"units": "frac"`; 0.001 ≈ 1.9 px on a 1920-wide frame), scale, axis |
 | `smoke` | chimney smoke: thin wisp that always starts at the source, rises, bends, fades out | source [x,y] (normalized; or bottom-centre of the mask), height, width [base, top], bend, rise, opacity, color, turbulence, wiggle, wavelength, wisps, fade_start |
 | `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
@@ -102,7 +102,7 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Visible (per effect) | change in the effect's area, effect on vs off | < 0.25 (0-255) |
 | Stays inside its mask | changed pixels outside the mask (light spill of glow excluded) | > 2% of its area |
 | Plume attached / fades out | opacity just above the source in every sampled frame; opacity at the top | < 0.10 / warn |
-| Real displacement (shimmer) | measured shift via phase correlation, in full-resolution px | warn outside 0.3-6 px |
+| Real displacement (shimmer) | measured per-pixel motion (optical flow, 95th pct.), shown in output px and px @1920 | warn outside 0.3-6 px @1920 |
 | Lit windows (window_lights) | number lit over time | all lit at once |
 | Static areas | change outside all effect areas (frame-wide light excluded) | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
