@@ -51,6 +51,24 @@ FX = {
 }
 
 
+def _to_frac(fx: dict) -> dict:
+    """Presets are written in px of a 1920-wide frame for readability; store them as fractions of the width."""
+    from app.media.animation.effects import LENGTH_PARAMS, REFERENCE_WIDTH
+    lengths = LENGTH_PARAMS.get(fx["type"])
+    p = fx["params"]
+    if not lengths or p.get("units") == "frac":
+        return fx
+    for k in lengths:
+        if k in p:
+            v = p[k]
+            p[k] = [round(x / REFERENCE_WIDTH, 8) for x in v] if isinstance(v, list) else round(v / REFERENCE_WIDTH, 8)
+    p["units"] = "frac"
+    return fx
+
+
+FX = {k: _to_frac(v) for k, v in FX.items()}
+
+
 def scene(audio_keys: list[str], fx_keys: list[str]) -> dict:
     layers, seen = [], set()
     for k in audio_keys:

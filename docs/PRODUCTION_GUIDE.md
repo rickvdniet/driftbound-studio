@@ -17,10 +17,10 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 
 | Effect | Use for | Key params |
 |---|---|---|
-| `particles` kind `rain` | rain outside windows | count, speed [px/s], size, angle, opacity |
+| `particles` kind `rain` | rain outside windows | count, speed [per s], size, angle, opacity |
 | `particles` kind `snow` / `dust` / `embers` / `bubbles` | snow, floating particles, fire embers, underwater | count, speed, size, sway, wind, direction, color |
-| `window_droplets` | rain on glass (refraction + sliding drops) | count, sliders |
-| `stars` | twinkle of new and existing stars, optional drift | count, twinkle, drift_wraps (0 = still) |
+| `window_droplets` | rain on glass (refraction + sliding drops) | count, sliders, radius, slide_speed |
+| `stars` | twinkle of new and existing stars, optional drift | count, twinkle, drift_wraps (0 = still), radius |
 | `fog` kind `fog` / `clouds` | mist, slowly moving clouds | density, scale, speed, color |
 | `glow` kind `fire` / `candle` / `ambient` | fireplace light, candles, gentle light breathing | amount, radius, color |
 | `caustics` | underwater light patterns | strength, scale, speed, sharpness |
@@ -29,6 +29,12 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
 | `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
+
+**Sizes and speeds are resolution-independent.** For particles (size, speed, sway, wind), fog (speed, speed_y), caustics (speed),
+stars (radius), window droplets (radius, slide_speed) and shimmer (amplitude, speed), values with `"units": "frac"` are
+fractions of the frame width (e.g. a speed of 0.026 is 50 px/s on a 1920-wide frame). Values without `units` are read as
+pixels of a 1920-wide frame. Either way the 960 px frame preview, the half-resolution QA and the 1440p/4K final show the
+same motion and sizes. Existing projects were converted automatically using their own render width.
 
 All effects also take `intensity`, `seed` and `mask`.
 **Masks**: draw polygons on the approved image (normalized coordinates, so the mask is independent of resolution), import a PNG

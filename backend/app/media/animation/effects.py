@@ -61,9 +61,27 @@ def hex2bgr(c, default=(1, 1, 1)):
     return np.array([b, g, r], np.float32)
 
 
+REFERENCE_WIDTH = 1920  # legacy pixel values (no "units") are read as pixels of a 1920-wide frame
+
+# Length-like params per effect type, with their defaults in px of a 1920-wide frame. With "units": "frac" the
+# stored values are fractions of the frame width; without it they are read as px @1920. Either way the motion
+# and sizes scale with the frame, so the 960 px preview, the half-resolution QA and the final look the same.
+LENGTH_PARAMS = {
+    "particles": {"size": (1.0, 4.0), "speed": (20.0, 80.0), "wind": 0.0, "sway": 6.0},
+    "fog": {"speed": 6.0, "speed_y": 0.0},
+    "caustics": {"speed": 10.0},
+    "stars": {"radius": (0.4, 1.4)},
+    "window_droplets": {"radius": (1.5, 6.0), "slide_speed": (25.0, 70.0)},
+    "shimmer": {"amplitude": 3.0, "speed": 8.0},
+}
+
+
 class Effect:
+    TYPE = None
+
     def __init__(self, w, h, T, fps, params, mask, seed, base):
         self.w, self.h, self.T, self.fps, self.p = w, h, T, fps, params
+        self.ref = w / REFERENCE_WIDTH  # built-in pixel constants are defined on a 1920-wide frame
         self.mask = mask
         self.m3 = mask[..., None]
         self.rng = np.random.default_rng(seed)
@@ -74,6 +92,15 @@ class Effect:
     def setup(self):
         pass
 
+    def length(self, name):
+        """A LENGTH_PARAMS value in pixels of this frame (float, or tuple for [min, max] params)."""
+        v = self.p.get(name)
+        if v is None:
+            v, k = LENGTH_PARAMS[self.TYPE][name], self.ref
+        else:
+            k = self.w if self.p.get("units") == "frac" else self.ref
+        return tuple(float(x) * k for x in v) if isinstance(v, (list, tuple)) else float(v) * k
+
     def cycles(self, px_per_s, span):
         """Integer number of wraps per loop closest to the requested speed (>=1)."""
         return max(1, int(round(px_per_s * self.T / self.fps / span)))
@@ -82,9 +109,11 @@ class Effect:
 class Particles(Effect):
     """Snow, rain, embers, dust, bubbles, underwater particles.
 
-    params: kind(snow|rain|embers|dust|bubbles), count, size=[min,max] px, speed=[min,max] px/s,
-            direction(down|up), wind px/s, sway px, color, opacity, depth_blur
+    params: kind(snow|rain|embers|dust|bubbles), count, size=[min,max], speed=[min,max] per s,
+            direction(down|up), wind per s, sway, color, opacity, depth_blur.
+            Lengths: fractions of frame width with "units": "frac", else px @1920 (see LENGTH_PARAMS).
     """
+    TYPE = "particles"
 
     def setup(self):
         p, w, h = self.p, self.w, self.h
@@ -96,20 +125,22 @@ class Particles(Effect):
             self.bx0, self.bx1, self.by0, self.by1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
         else:
             self.bx0, self.bx1, self.by0, self.by1 = 0, w, 0, h
-        self.span = (self.by1 - self.by0) + 60
-        self.wspan = (self.bx1 - self.bx0) + 80
+        r = self.ref
+        self.margin = 30 * r
+        self.span = (self.by1 - self.by0) + 60 * r
+        self.wspan = (self.bx1 - self.bx0) + 80 * r
         depth = self.rng.uniform(0, 1, n) ** 1.5  # many far, few near
-        smin, smax = p.get("size", [1.0, 4.0])
-        vmin, vmax = p.get("speed", [20, 80])
+        smin, smax = self.length("size")
+        vmin, vmax = self.length("speed")
         self.size = smin + (smax - smin) * depth
         speeds = vmin + (vmax - vmin) * depth
         self.k = np.array([self.cycles(v, self.span) for v in speeds])
         self.y0 = self.rng.uniform(0, self.span, n)
-        self.x0 = self.rng.uniform(self.bx0 - 40, self.bx1 + 40, n)
+        self.x0 = self.rng.uniform(self.bx0 - 40 * r, self.bx1 + 40 * r, n)
         self.sway_m = self.rng.integers(1, 6, n)
         self.sway_ph = self.rng.uniform(0, TAU, n)
-        self.sway = float(p.get("sway", 6)) * (0.4 + depth)
-        wind = float(p.get("wind", 0))
+        self.sway = self.length("sway") * (0.4 + depth)
+        wind = self.length("wind")
         self.wind_k = np.round(wind * self.T / self.fps * depth / self.wspan)  # integer wraps horizontally
         self.alpha = (0.35 + 0.65 * depth) * float(p.get("opacity", 0.8))
         self.depth = depth
@@ -123,9 +154,9 @@ class Particles(Effect):
     def positions(self, f):
         ph = f / self.T
         travel = (self.y0 + self.k * self.span * ph) % self.span
-        y = self.by0 + (travel if self.down else self.span - travel) - 30
+        y = self.by0 + (travel if self.down else self.span - travel) - self.margin
         x = (self.x0 + self.wind_k * self.wspan * ph + self.sway * np.sin(TAU * self.sway_m * ph + self.sway_ph))
-        x = (x - self.bx0 + 40) % self.wspan + self.bx0 - 40
+        x = (x - self.bx0 + 40 * self.ref) % self.wspan + self.bx0 - 40 * self.ref
         return x, y
 
     def __call__(self, frame, f):
@@ -143,7 +174,7 @@ class Particles(Effect):
                 a = a * np.clip((y[sel] - self.by0) / (self.span * 0.6), 0, 1)  # fade out while rising
             for xi, yi, si, ai in zip(x[sel], y[sel], self.size[sel], a):
                 if self.kind == "rain":
-                    L = 6 + si * 10
+                    L = 6 * self.ref + si * 10
                     dx, dy = np.sin(self.angle) * L, np.cos(self.angle) * L
                     cv2.line(layer, (int(xi * 4), int(yi * 4)), (int((xi + dx) * 4), int((yi + dy) * 4)),
                              float(ai), max(1, int(si * 0.6)), cv2.LINE_AA, shift=2)
@@ -151,7 +182,7 @@ class Particles(Effect):
                     cv2.circle(layer, (int(xi * 4), int(yi * 4)), int(si * 4), float(ai), 1, cv2.LINE_AA, shift=2)
                 else:
                     cv2.circle(layer, (int(xi * 4), int(yi * 4)), max(1, int(si * 2)), float(ai), -1, cv2.LINE_AA, shift=2)
-            blur = (2 - g) * float(self.p.get("depth_blur", 1.2)) + 0.6
+            blur = ((2 - g) * float(self.p.get("depth_blur", 1.2)) + 0.6) * self.ref
             layer = cv2.GaussianBlur(layer, (0, 0), blur)
             layer *= self.mask
             out = out * (1 - layer[..., None] * 0.15) + layer[..., None] * self.color  # light occlusion + add
@@ -159,7 +190,9 @@ class Particles(Effect):
 
 
 class Stars(Effect):
-    """Twinkling stars (new points + existing bright points in the masked sky), optional slow drift."""
+    """Twinkling stars (new points + existing bright points in the masked sky), optional slow drift.
+    params: count, brightness, twinkle, drift_wraps, color, radius=[min,max] (frac or px @1920)"""
+    TYPE = "stars"
 
     def setup(self):
         p, w, h = self.p, self.w, self.h
@@ -168,7 +201,7 @@ class Stars(Effect):
         self.x0 = self.rng.uniform(0, w, n)
         self.y = self.rng.uniform(0, h, n)
         self.b = self.rng.uniform(0.2, 1.0, n) ** 2 * float(p.get("brightness", 0.9))
-        self.r = self.rng.uniform(0.4, 1.4, n)
+        self.r = self.rng.uniform(*self.length("radius"), n)
         self.tw_k = self.rng.integers(1, 8, n) * max(1, self.T // (self.fps * 6))
         self.tw_ph = self.rng.uniform(0, TAU, n)
         self.depth = float(p.get("twinkle", 0.35))
@@ -185,7 +218,7 @@ class Stars(Effect):
         a = self.b * (1 - self.depth + self.depth * (0.5 + 0.5 * np.sin(TAU * self.tw_k * ph + self.tw_ph)))
         for xi, yi, ri, ai in zip(x, self.y, self.r, a):
             cv2.circle(layer, (int(xi * 4), int(yi * 4)), max(1, int(ri * 4)), float(ai), -1, cv2.LINE_AA, shift=2)
-        layer = cv2.GaussianBlur(layer, (0, 0), 0.8) * self.mask
+        layer = cv2.GaussianBlur(layer, (0, 0), 0.8 * self.ref) * self.mask
         mod = flow_sample(self.ex_mod, f, self.T, 0.02, 0.0, (self.w, self.h))
         ex = self.existing * (mod - 0.5) * 2 * self.depth
         return frame + (layer[..., None] * self.color + ex[..., None] * frame) * self.intensity
@@ -193,14 +226,15 @@ class Stars(Effect):
 
 class Fog(Effect):
     """Fog / mist / slowly moving clouds: drifting tileable noise blended toward a color inside the mask.
-    params: kind(fog|clouds), density, scale, speed px/s, color, softness"""
+    params: kind(fog|clouds), density, scale, speed/speed_y per s (frac or px @1920), color, softness"""
+    TYPE = "fog"
 
     def setup(self):
         self.ds = 4
         fh, fw = self.h // self.ds, self.w // self.ds
         self.field = tileable_noise(fh, fw, float(self.p.get("scale", 4)), self.rng, octaves=4)
-        self.vx = float(self.p.get("speed", 6)) / self.fps / self.ds
-        self.vy = float(self.p.get("speed_y", 0)) / self.fps / self.ds
+        self.vx = self.length("speed") / self.fps / self.ds
+        self.vy = self.length("speed_y") / self.fps / self.ds
         self.color = hex2bgr(self.p.get("color", "#C8D2DC"))
         self.density = float(self.p.get("density", 0.35))
         self.clouds = self.p.get("kind", "fog") == "clouds"
@@ -240,7 +274,9 @@ class Glow(Effect):
 
 
 class Caustics(Effect):
-    """Underwater light patterns: bright ridges where two drifting noise fields cross."""
+    """Underwater light patterns: bright ridges where two drifting noise fields cross.
+    params: scale, speed per s (frac or px @1920), color, strength, sharpness"""
+    TYPE = "caustics"
 
     def setup(self):
         self.ds = 3
@@ -248,7 +284,7 @@ class Caustics(Effect):
         sc = float(self.p.get("scale", 10))
         self.a = tileable_noise(fh, fw, sc, self.rng, 2)
         self.b = tileable_noise(fh, fw, sc * 1.3, self.rng, 2)
-        v = float(self.p.get("speed", 10)) / self.fps / self.ds
+        v = self.length("speed") / self.fps / self.ds
         self.va, self.vb = (v, v * 0.4), (-v * 0.6, v * 0.8)
         self.color = hex2bgr(self.p.get("color", "#BDF4FF"))
         self.strength = float(self.p.get("strength", 0.12))
@@ -260,9 +296,6 @@ class Caustics(Effect):
         return frame + (c * self.mask * self.strength * self.intensity)[..., None] * self.color
 
 
-REFERENCE_WIDTH = 1920  # legacy pixel values (no "units") are read as pixels of a 1920-wide frame
-
-
 class Shimmer(Effect):
     """Water reflections / gentle vegetation sway / flame wobble: noise-driven displacement inside the mask.
 
@@ -271,6 +304,7 @@ class Shimmer(Effect):
     params: amplitude (fraction of width; default 3/1920), speed (fraction of width per second; default 8/1920),
             scale (noise detail, already resolution-independent), axis (x|y|both), units ("frac")
     """
+    TYPE = "shimmer"
     DEFAULT_AMPLITUDE = 3.0 / REFERENCE_WIDTH
     DEFAULT_SPEED = 8.0 / REFERENCE_WIDTH
 
@@ -310,7 +344,9 @@ class Shimmer(Effect):
 
 
 class WindowDroplets(Effect):
-    """Rain on glass: static refractive droplets + a few drops sliding down (integer wraps per loop)."""
+    """Rain on glass: static refractive droplets + a few drops sliding down (integer wraps per loop).
+    params: count, sliders, radius=[min,max], slide_speed=[min,max] per s (frac or px @1920)"""
+    TYPE = "window_droplets"
 
     def setup(self):
         w, h = self.w, self.h
@@ -321,7 +357,7 @@ class WindowDroplets(Effect):
         ys, xs = np.nonzero(self.mask > 0.5)
         if len(xs):
             pick = self.rng.integers(0, len(xs), n)
-            for x, y, r in zip(xs[pick], ys[pick], self.rng.uniform(1.5, 6, n)):
+            for x, y, r in zip(xs[pick], ys[pick], self.rng.uniform(*self.length("radius"), n)):
                 ri = int(np.ceil(r))
                 y0, y1, x0, x1 = max(0, y - ri), min(h, y + ri + 1), max(0, x - ri), min(w, x + ri + 1)
                 yy, xx = np.mgrid[y0:y1, x0:x1]
@@ -337,8 +373,8 @@ class WindowDroplets(Effect):
         k = int(self.p.get("sliders", 10))
         self.sx = self.rng.uniform(0, w, k)
         self.sy0 = self.rng.uniform(0, h, k)
-        self.sk = np.array([self.cycles(v, h) for v in self.rng.uniform(25, 70, k)])
-        self.sr = self.rng.uniform(2.5, 4.5, k)
+        self.sk = np.array([self.cycles(v, h) for v in self.rng.uniform(*self.length("slide_speed"), k)])
+        self.sr = self.rng.uniform(2.5, 4.5, k) * self.ref
 
     def __call__(self, frame, f):
         lensed = cv2.remap(frame, self.mx, self.my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
@@ -348,8 +384,8 @@ class WindowDroplets(Effect):
         for x, y0, k, r in zip(self.sx, self.sy0, self.sk, self.sr):
             y = (y0 + k * self.h * ph) % self.h
             cv2.ellipse(slide, (int(x * 4), int(y * 4)), (int(r * 4), int(r * 5)), 0, 0, 360, 0.25, -1, cv2.LINE_AA, shift=2)
-            cv2.line(slide, (int(x * 4), int((y - 40) * 4)), (int(x * 4), int(y * 4)), 0.06, 2, cv2.LINE_AA, shift=2)
-        slide = cv2.GaussianBlur(slide, (0, 0), 1.0) * self.mask
+            cv2.line(slide, (int(x * 4), int((y - 40 * self.ref) * 4)), (int(x * 4), int(y * 4)), 0.06, 2, cv2.LINE_AA, shift=2)
+        slide = cv2.GaussianBlur(slide, (0, 0), 1.0 * self.ref) * self.mask
         return out + slide[..., None] * self.intensity
 
 

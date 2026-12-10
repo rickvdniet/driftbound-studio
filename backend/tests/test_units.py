@@ -787,3 +787,58 @@ def test_shimmer_migration_runs_via_alembic(ws):
     prm = new["animation"]["effects"][0]["params"]
     assert prm["units"] == "frac" and abs(prm["amplitude"] - 3.0 / 1920) < 1e-12
     assert appr == new["preview_hash"] == sm.preview_hash(P(new))  # approval still valid
+
+
+# ---------------------------------------------------------------- resolution-independent particles/fog/stars/droplets
+
+def _fx(cls, width, params, T=120, fps=12, seed=3):
+    h = width * 9 // 16
+    return cls(width, h, T, fps, params, np.ones((h, width), np.float32), seed, np.zeros((h, width, 3), np.float32))
+
+
+def test_effect_lengths_scale_with_frame_width(ws):
+    from app.media.animation.effects import Caustics, Fog, Particles, Stars, WindowDroplets
+    pp = {"kind": "snow", "count": 60, "speed": [0.01, 0.04], "size": [0.001, 0.002], "sway": 0.004, "wind": 0.01,
+          "units": "frac"}
+    a, b = _fx(Particles, 960, pp), _fx(Particles, 1920, pp)
+    assert (a.k == b.k).all() and (a.wind_k == b.wind_k).all()  # same number of wraps per loop
+    for f in (0, 37, 90):
+        (xa, ya), (xb, yb) = a.positions(f), b.positions(f)
+        assert np.allclose(xa / 960, xb / 1920, atol=2e-3) and np.allclose(ya / 960, yb / 1920, atol=2e-3)
+    assert np.allclose(a.size * 2, b.size)
+    for cls in (Fog, Caustics):
+        lo, hi = _fx(cls, 960, {"speed": 0.004, "units": "frac"}), _fx(cls, 1920, {"speed": 0.004, "units": "frac"})
+        assert abs(getattr(lo, "vx", None) or lo.va[0]) * 2 == pytest.approx(abs(getattr(hi, "vx", None) or hi.va[0]))
+    s1, s2 = _fx(Stars, 960, {"units": "frac"}), _fx(Stars, 1920, {"units": "frac"})
+    assert np.allclose(s1.r * 2, s2.r)
+    d1, d2 = _fx(WindowDroplets, 960, {"count": 5}), _fx(WindowDroplets, 1920, {"count": 5})
+    assert (d1.sk == d2.sk).all() and np.allclose(d1.sr * 2, d2.sr)
+    # legacy pixel values are px @1920: unchanged at 1920, halved at 960
+    legacy = {"kind": "snow", "count": 10, "speed": [20, 80], "size": [1, 4]}
+    assert np.allclose(_fx(Particles, 1920, legacy).size, _fx(Particles, 960, legacy).size * 2)
+    assert _fx(Fog, 1920, {"speed": 6}).vx == pytest.approx(6 / 12 / 4)
+
+
+def test_effect_lengths_migration_keeps_final_render():
+    from app.services.data_migrations import effect_lengths_to_fractions, effect_lengths_to_pixels
+    from app.media.animation.effects import Particles, Stars
+    from app.services.state_machine import config_hash
+    anim = {"effects": [
+        {"type": "particles", "id": "snow", "params": {"kind": "snow", "count": 30, "speed": [15, 70], "sway": 8}},
+        {"type": "stars", "id": "stars", "params": {"count": 50}},
+        {"type": "glow", "id": "g", "params": {"radius": 0.03}}]}
+    data = {"approved_image_asset_id": "img", "audio": {"layers": []}, "animation": anim, "render": {"width": 2560}}
+    data["preview_hash"] = config_hash("img", anim, data["audio"])
+    new, hashes = effect_lengths_to_fractions(data)
+    pp, sp = new["animation"]["effects"][0]["params"], new["animation"]["effects"][1]["params"]
+    assert pp["units"] == "frac" and sp["units"] == "frac" and "units" not in new["animation"]["effects"][2]["params"]
+    # the final render (2560 wide) sees exactly the old pixel values, defaults included
+    W, h = 2560, 1440
+    old_like = _fx(Particles, W, {**pp})
+    assert np.allclose(old_like.length("speed"), (15, 70)) and np.allclose(old_like.length("size"), (1, 4))
+    assert old_like.length("sway") == pytest.approx(8) and old_like.length("wind") == 0
+    assert np.allclose(_fx(Stars, W, sp).length("radius"), (0.4, 1.4))
+    assert new["preview_hash"] == config_hash("img", new["animation"], data["audio"]) == hashes[data["preview_hash"]]
+    assert effect_lengths_to_fractions(new) == (new, {})  # idempotent
+    back, _ = effect_lengths_to_pixels(new)
+    assert np.allclose(back["animation"]["effects"][0]["params"]["speed"], [15, 70])
