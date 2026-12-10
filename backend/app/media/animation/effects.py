@@ -550,6 +550,79 @@ class Plume(Effect):
         return out
 
 
+class WindowLights(Effect):
+    """Distant house windows that light up one by one: each separate shape in the mask (one polygon per
+    window) gets its own random, staggered schedule of soft glows. Slow rise, hold, slower fade; events are
+    spread over the loop with jitter so windows are never all lit at once and there is no regular rhythm.
+    Time wraps around the loop, so the effect is seamless.
+
+    params: rise_s (3), fade_s (4), hold_s [min, max] (2-10), events [min, max] per window per loop (1-2),
+            amount (brightness boost, 0.35), color (warm), min_area_px (ignore specks)
+    """
+
+    def setup(self):
+        p = self.p
+        secs = self.T / self.fps
+        n_lab, labels = cv2.connectedComponents((self.mask > 0.05).astype(np.uint8))
+        areas = np.bincount(labels.ravel(), minlength=n_lab)
+        keep = [i for i in range(1, n_lab) if areas[i] >= int(p.get("min_area_px", 12))]
+        if not keep:
+            raise ValueError("window_lights needs a mask with one small polygon per window")
+        remap = np.zeros(n_lab, np.int32)
+        for k, i in enumerate(keep, start=1):
+            remap[i] = k
+        self.labels = remap[labels]
+        self.n = len(keep)
+        rise, fade = float(p.get("rise_s", 3.0)), float(p.get("fade_s", 4.0))
+        hmin, hmax = p.get("hold_s", [2.0, 10.0])
+        emin, emax = p.get("events", [1, 2])
+        # schedule: all events of all windows spread over the loop (stratified + jitter), then shuffled over windows
+        counts = self.rng.integers(int(emin), int(emax) + 1, self.n)
+        total = int(counts.sum())
+        slots = (np.arange(total) + self.rng.uniform(0.15, 0.85, total)) / total * secs
+        self.rng.shuffle(slots)
+        self.events = []  # per window: list of (start, hold)
+        k = 0
+        for c in counts:
+            self.events.append([(float(slots[k + j]), float(self.rng.uniform(hmin, hmax))) for j in range(c)])
+            k += c
+        self.rise, self.fade, self.secs = rise, fade, secs
+        self.amount = float(p.get("amount", 0.35)) * self.intensity
+        self.color = hex2bgr(p.get("color", "#FFC27A"))
+        ys, xs = np.nonzero(self.labels)
+        self.box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        x0, y0, x1, y1 = self.box
+        self.lab_roi = self.labels[y0:y1, x0:x1]
+        self.m_roi = self.mask[y0:y1, x0:x1]
+
+    def _pulse(self, t: float, start: float, hold: float) -> float:
+        dt = (t - start) % self.secs  # circular time since the event started: seamless over the loop
+        if dt < self.rise:
+            x = dt / self.rise
+            return x * x * (3 - 2 * x)
+        dt -= self.rise
+        if dt < hold:
+            return 1.0
+        dt -= hold
+        if dt < self.fade:
+            x = 1 - dt / self.fade
+            return x * x * (3 - 2 * x)
+        return 0.0
+
+    def levels(self, f: int) -> np.ndarray:
+        t = (f % self.T) / self.fps
+        return np.array([min(1.0, sum(self._pulse(t, s, h) for s, h in ev)) for ev in self.events], np.float32)
+
+    def __call__(self, frame, f):
+        lv = np.concatenate([[0.0], self.levels(f)]).astype(np.float32)
+        x0, y0, x1, y1 = self.box
+        a = (lv[self.lab_roi] * self.m_roi * self.amount)[..., None]
+        out = frame.copy()
+        reg = frame[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = reg * (1 + a) + self.color * a * 0.5
+        return out
+
+
 class Smoke(Plume):
     kind = "smoke"
 
@@ -562,6 +635,7 @@ EFFECTS = {
     "video_overlay": VideoOverlay,
     "smoke": Smoke,
     "steam": Steam,
+    "window_lights": WindowLights,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets,
 }

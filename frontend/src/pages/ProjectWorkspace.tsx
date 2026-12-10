@@ -4,7 +4,7 @@ import { useData } from "../hooks/useData";
 import { file } from "../services/api";
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "window_droplets", "smoke", "steam"];
+const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "window_droplets", "smoke", "steam", "window_lights"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
 
 export function ProjectWorkspace({ id }: { id: string }) {

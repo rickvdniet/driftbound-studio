@@ -26,6 +26,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `caustics` | underwater light patterns | strength, scale, speed, sharpness |
 | `shimmer` | water reflections (`axis: x`), foliage sway (small amplitude) | amplitude px, scale, speed |
 | `smoke` | chimney smoke: thin wisp that always starts at the source, rises, bends, fades out | source [x,y] (normalized; or bottom-centre of the mask), height, width [base, top], bend, rise, opacity, color, turbulence, wiggle, wavelength, wisps, fade_start |
+| `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
 | `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
 

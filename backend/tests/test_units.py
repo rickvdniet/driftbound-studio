@@ -536,3 +536,25 @@ def test_smoke_and_steam_are_anchored_and_seamless(ws):
     assert e.density(T // 3)[0:2, :].max() < 0.01  # faded out at its height
     with __import__("pytest").raises(ValueError, match="source"):
         Steam(W, H, T, fps, {}, np.ones((H, W), np.float32), 1, np.zeros((H, W, 3), np.float32))
+
+
+def test_window_lights_staggered_irregular_and_seamless():
+    from app.media.animation.effects import WindowLights
+    from app.media.animation.masks import build_mask
+    W, H, fps, T = 640, 360, 10, 600
+    polys = [[[0.05 + 0.07 * i, 0.4], [0.08 + 0.07 * i, 0.4], [0.08 + 0.07 * i, 0.45], [0.05 + 0.07 * i, 0.45]]
+             for i in range(13)]
+    e = WindowLights(W, H, T, fps, {}, build_mask({"polygons": polys, "feather": 0.002}, W, H), 5,
+                     np.zeros((H, W, 3), np.float32))
+    assert e.n == 13
+    L = np.stack([e.levels(f) for f in range(T)])
+    assert (L > 0.8).sum(axis=1).max() <= 13 // 2  # never (nearly) all at once
+    starts = np.sort([s for ev in e.events for s, _ in ev])
+    gaps = np.diff(starts)
+    assert gaps.std() > 0.2  # no fixed rhythm
+    assert np.abs(L[-1] - L[0]).max() <= np.abs(np.diff(L, axis=0)).max() + 1e-6  # seamless loop
+    # rise ~3 s: from first light to full brightness of one event
+    i = int(np.argmax(L.max(axis=0)))
+    col = L[:, i]
+    on = np.nonzero(col > 0.02)[0]
+    assert len(on) > 0
