@@ -268,12 +268,19 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                     rec_durations[layer["id"]] = float(ff.probe(Path(layer["params"]["path"]))["format"]["duration"])
                 except Exception:
                     pass
-        result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4))
+        result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4), audio_cfg=cfg)
         result["audio_check"]["built_at"] = datetime.now(timezone.utc).isoformat()
     ctx.progress(0.92, "muxing preview")
     if not master or not master.exists() or not mix or not mix.exists():
         raise StageError("Both a visual master and an audio mix are needed; build the missing part")
     preview = rnd.mux_preview(master, mix, d / "previews" / f"preview_{stamp}.mp4", seconds)
+    ctx.progress(0.94, "qa_auto: checking the rendered frames")
+    with session() as db:
+        p = db.get(Project, project_id)
+        prev_qa = p.data.get("qa_auto") or {}
+        last_audio = result.get("audio_check") or p.data.get("audio_check")
+        vis_hash = sm.config_hash(p.data.get("approved_image_asset_id"), anim, _geometry(p))
+    result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts)
     with session() as db:
         p = db.get(Project, project_id)
         for kind, role in (("visual_master", None), ("audio_mix", "preview"), ("audio_layer", "stem"), ("preview", None)):
@@ -295,10 +302,48 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         wsp.register(db, preview, kind="preview", project_id=project_id, provider="driftbound", duration_s=seconds)
         if "audio_check" in result:
             _set(p, audio_check=result["audio_check"])
+        qa = dict(result["qa_auto"], preview_hash=sm.preview_hash(p))
+        _set(p, qa_auto=qa)
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
         budget.record_local_render(db, project_id, time.time() - t0, "preview build")
         sm.transition(db, p, "PREVIEW_READY", note="Representative 60 s preview ready")
     return {k: v for k, v in result.items() if k != "master"} | {"seconds": round(time.time() - t0, 1)}
+
+
+def _peak_memory_mb() -> float | None:
+    """Peak memory of this worker process (+ finished render workers on Unix)."""
+    try:
+        import psutil
+        mi = psutil.Process().memory_info()
+        if hasattr(mi, "peak_wset"):  # Windows
+            return round(mi.peak_wset / 2 ** 20, 1)
+        import resource
+        kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        return round(kb / 1024, 1)
+    except Exception:
+        return None
+
+
+def _qa_auto(img, anim, render, d, stamp, vis_hash, prev_qa, audio_check_result, visual_rebuilt) -> dict:
+    """Run (or reuse) the visual QA and merge it with the audio check into one report."""
+    from app.quality import qa_auto
+    if not visual_rebuilt and prev_qa.get("visual_hash") == vis_hash and prev_qa.get("visual_items") is not None:
+        vis = {"items": prev_qa["visual_items"], "crops": prev_qa.get("crops", []), "reused": True}
+    else:
+        polys = {k: len((v or {}).get("polygons", [])) for k, v in (anim.get("masks") or {}).items()}
+        vis = qa_auto.run(img, anim, render, wsp.ws(), d / "quality" / f"qa_{stamp}", polys)
+        vis["crops"] = [{**c, "path": wsp.rel(c["path"])} for c in vis["crops"]]
+    mem = _peak_memory_mb()
+    items = [qa_auto._item("build", "Preview built", "pass", f"peak memory {mem} MB" if mem else None, None,
+                           "Render workers on Windows are separate processes and not included")] + list(vis["items"])
+    level = {"ok": "pass", "warn": "warn", "error": "fail"}
+    for a in (audio_check_result or {}).get("items", []):
+        items.append(qa_auto._item("audio", a["check"], level[a["level"]], None, None, a.get("detail"),
+                                   blocking=a["level"] == "error"))
+    blocking = [i for i in items if i.get("blocking")]
+    return {"built_at": datetime.now(timezone.utc).isoformat(), "visual_hash": vis_hash, "visual_items": vis["items"],
+            "items": items, "crops": vis["crops"], "blocking": bool(blocking), "peak_memory_mb": mem,
+            "audio_metrics": (audio_check_result or {}).get("metrics"), "visual_reused": bool(vis.get("reused"))}
 
 
 def approve_preview(db: Session, project: Project, note=None):
@@ -308,6 +353,10 @@ def approve_preview(db: Session, project: Project, note=None):
     if project.data.get("preview_hash") != h:
         raise StageError("Configuration changed since the preview was built; rebuild the preview")
     _check_geometry(project)
+    qa = project.data.get("qa_auto")
+    if qa and qa.get("preview_hash") == h and qa.get("blocking"):
+        failing = [i["check"] for i in qa["items"] if i.get("blocking")]
+        raise StageError(f"{len(failing)} blocking QA check(s) failed: " + "; ".join(failing[:5]))
     sm.approve(db, project, "preview", "approved", note, h)
     sm.transition(db, project, "PREVIEW_APPROVED", "user", "Preview approved")
 

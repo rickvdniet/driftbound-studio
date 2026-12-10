@@ -558,3 +558,150 @@ def test_window_lights_staggered_irregular_and_seamless():
     col = L[:, i]
     on = np.nonzero(col > 0.02)[0]
     assert len(on) > 0
+
+
+# ---------------------------------------------------------------- automatic preview QA (phase 1)
+
+def _qa_scene(ws, name="qa_base.png"):
+    import cv2
+    img = ws / name
+    rng = np.random.default_rng(9)
+    im = (cv2.GaussianBlur(rng.uniform(0, 255, (360, 640, 3)).astype(np.float32), (0, 0), 3) * 0.5 + 30)
+    cv2.imwrite(str(img), im.clip(0, 255).astype(np.uint8))
+    return img
+
+
+def _qa(ws, effects, masks=None, tmpname="qa"):
+    from app.quality import qa_auto
+    anim = {"effects": effects, "masks": masks or {}}
+    render = {"width": 640, "height": 360, "fps": 10, "loop_seconds": 6}
+    polys = {k: len(v.get("polygons", [])) for k, v in (masks or {}).items()}
+    return qa_auto.run(_qa_scene(ws), anim, render, ws, ws / tmpname, polys)
+
+
+def _find(res, prefix):
+    return [i for i in res["items"] if i["check"].startswith(prefix)]
+
+
+def test_qa_detects_loop_pop_leak_and_static_change(ws, monkeypatch):
+    from app.media.animation import effects as eff
+
+    class BadLoop(eff.Effect):  # brightness ramps over the loop: pops at the loop point
+        def __call__(self, frame, f):
+            return frame + (f / self.T) * 0.3 * self.m3
+
+    class Leaky(eff.Effect):  # ignores its mask: changes the whole frame
+        def __call__(self, frame, f):
+            return frame + 0.05 * np.sin(f)
+
+    monkeypatch.setitem(eff.EFFECTS, "badloop", BadLoop)
+    monkeypatch.setitem(eff.EFFECTS, "leaky", Leaky)
+    box = {"rect": [0.1, 0.1, 0.3, 0.3], "feather": 0}
+    res = _qa(ws, [{"type": "badloop", "id": "bad", "mask": box}, {"type": "leaky", "id": "leak", "mask": box}])
+    assert _find(res, "Seamless loop: bad")[0]["status"] == "fail" and _find(res, "Seamless loop: bad")[0]["blocking"]
+    assert _find(res, "Stays inside its mask: leak")[0]["status"] == "fail"
+    assert _find(res, "Areas without effects stay still")[0]["status"] == "fail"
+    assert len(res["crops"]) == 2
+
+
+def test_qa_invisible_and_detached_plume(ws):
+    # steam clipped by a mask far away from its source never shows: must fail "Visible"
+    res = _qa(ws, [{"type": "steam", "id": "steam", "mask": {"rect": [0.8, 0.8, 0.95, 0.95], "feather": 0},
+                    "params": {"source": [0.3, 0.5]}}])
+    assert _find(res, "Visible: steam")[0]["status"] == "fail"
+    # a very faint smoke is "detached" (too thin at its source)
+    res = _qa(ws, [{"type": "smoke", "id": "smoke", "params": {"source": [0.3, 0.7], "opacity": 0.05}}], tmpname="qa2")
+    assert _find(res, "Plume attached to its source")[0]["status"] == "fail"
+    res = _qa(ws, [{"type": "smoke", "id": "smoke", "params": {"source": [0.3, 0.7]}}], tmpname="qa3")
+    assert _find(res, "Plume attached to its source")[0]["status"] == "pass"
+    assert _find(res, "Plume fades out")[0]["status"] == "pass"
+    assert _find(res, "Seamless loop: smoke")[0]["status"] == "pass"
+
+
+def test_qa_window_lights_and_mask_merging(ws):
+    polys = [[[0.1 + 0.1 * i, 0.3], [0.15 + 0.1 * i, 0.3], [0.15 + 0.1 * i, 0.4], [0.1 + 0.1 * i, 0.4]] for i in range(6)]
+    short = {"hold_s": [0.3, 0.6], "rise_s": 0.4, "fade_s": 0.5}  # scaled to the 6 s test loop
+    ok = _qa(ws, [{"type": "window_lights", "id": "wl", "mask": "wins", "params": short}],
+             {"wins": {"polygons": polys, "feather": 0.002}})
+    assert _find(ok, "Lit windows")[0]["status"] in ("pass", "warn")
+    assert _find(ok, "Mask 'wins' shapes stay separate")[0]["status"] == "pass"
+    # all windows lit at once (very long holds) must fail
+    allon = _qa(ws, [{"type": "window_lights", "id": "wl", "mask": "wins", "params": {"hold_s": [5.9, 5.9], "rise_s": 0.01,
+                                                                                     "fade_s": 0.01}}],
+                {"wins": {"polygons": polys, "feather": 0.002}}, tmpname="qa4")
+    assert _find(allon, "Lit windows")[0]["status"] == "fail"
+    # feather merging neighbouring windows must fail for window_lights
+    touching = [[[0.1 + 0.05 * i, 0.3], [0.148 + 0.05 * i, 0.3], [0.148 + 0.05 * i, 0.4], [0.1 + 0.05 * i, 0.4]] for i in range(4)]
+    merged = _qa(ws, [{"type": "window_lights", "id": "wl", "mask": "wins"}], {"wins": {"polygons": touching, "feather": 0.02}},
+                 tmpname="qa5")
+    assert _find(merged, "Mask 'wins' shapes stay separate")[0]["status"] == "fail"
+
+
+def test_qa_measures_real_shimmer_displacement(ws):
+    res = _qa(ws, [{"type": "shimmer", "id": "flame", "mask": {"rect": [0.3, 0.3, 0.6, 0.7], "feather": 0},
+                    "params": {"amplitude": 3, "scale": 2, "speed": 20}}])
+    it = _find(res, "Real displacement: flame")[0]
+    px = float(it["measured"].split()[0])
+    assert 0.3 <= px <= 8, it
+    tiny = _qa(ws, [{"type": "shimmer", "id": "flame", "mask": {"rect": [0.3, 0.3, 0.6, 0.7], "feather": 0},
+                     "params": {"amplitude": 0.02}}], tmpname="qa6")
+    assert _find(tiny, "Real displacement: flame")[0]["status"] == "warn"
+
+
+def test_audio_stereo_balance_roles_and_accent_events(ws):
+    from scipy.io import wavfile
+    from app.quality.audio_check import accent_events, check
+    sr = 48000
+    rng = np.random.default_rng(2)
+    n = sr * 20
+    bed = rng.standard_normal(n) * 0.05
+    mix = ws / "unbal.wav"
+    wavfile.write(mix, sr, np.stack([bed * 1.5, bed], 1).astype(np.float32))  # left 3.5 dB louder
+    r = check(mix, [], {"target_lufs": -20, "true_peak_db": -2}, {}, fade_in_s=0)
+    assert r["metrics"]["stereo_imbalance_db"] > 3 and any("Stereo" in i["check"] and i["level"] == "warn" for i in r["items"])
+    # roles: a loud accent is not an error, a loud texture is a warning
+    def w(name, x):
+        p = ws / name
+        wavfile.write(p, sr, np.stack([x, x], 1).astype(np.float32))
+        return p
+    wind, bells, hush = bed, rng.standard_normal(n) * 0.2, rng.standard_normal(n) * 0.15
+    r = check(w("mixR.wav", wind + bells + hush),
+              [({"id": "wind", "type": "wind", "role": "bed"}, w("w.wav", wind), 1.0),
+               ({"id": "bells", "type": "file", "role": "accent"}, w("b.wav", bells), 1.0),
+               ({"id": "hush", "type": "noise", "role": "texture"}, w("h.wav", hush), 1.0)],
+              {"target_lufs": -20, "true_peak_db": -2}, {}, fade_in_s=0)
+    assert not any(i["level"] == "error" for i in r["items"] if "bells" in i["check"])
+    assert any(i["level"] == "warn" and "Texture 'hush'" in i["check"] for i in r["items"])
+    # accent recording: 60 s of near-silence with 3 bell bursts; events found and placed in the preview
+    x = rng.standard_normal(sr * 60) * 0.001
+    for t0 in (12, 30, 47):
+        x[t0 * sr:t0 * sr + sr] += np.sin(2 * np.pi * 880 * np.arange(sr) / sr) * np.exp(-np.arange(sr) / (0.3 * sr)) * 0.5
+    bell = w("bell.wav", x)
+    ev = accent_events({"id": "bells", "type": "file", "role": "accent", "seed": 0, "params": {"path": str(bell)}},
+                       {"seed": 1}, 60, 4)
+    assert "3 events" in ev["summary"], ev
+
+
+def test_approve_preview_blocked_by_blocking_qa(client):
+    from app.models import Project
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    c = next(x for x in client.get("/api/concepts").json() if x["name"] == "Arctic Research Station")
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    client.put(f"/api/projects/{pid}/config", json={"render": {"width": 320, "height": 180, "loop_seconds": 4, "fps": 12}})
+    client.post(f"/api/projects/{pid}/images/generate", json={"provider": "procedural", "count": 1})
+    run_one(claim_next())
+    img = next(a for a in client.get(f"/api/projects/{pid}").json()["assets"] if a["kind"] == "image")
+    client.post(f"/api/projects/{pid}/images/{img['id']}/approve")
+    client.post(f"/api/projects/{pid}/preview", json={"seconds": 5})
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    qa = proj["data"]["qa_auto"]
+    assert qa["items"] and qa["preview_hash"] == proj["data"]["preview_hash"]
+    with session() as db:  # simulate a blocking failure in this build's QA
+        p = db.get(Project, pid)
+        bad = dict(qa, blocking=True, items=qa["items"] + [{"check": "Seamless loop: test", "status": "fail", "blocking": True}])
+        p.data = {**p.data, "qa_auto": bad}
+    r = client.post(f"/api/projects/{pid}/preview/approve")
+    assert r.status_code == 400 and "blocking QA" in r.text

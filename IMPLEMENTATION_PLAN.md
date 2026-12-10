@@ -137,3 +137,13 @@ Prioritized after real use on a Windows laptop (i7-11370H, 4 cores, no dedicated
 - Next (round 2): light that follows the fire clip, particle depth layers, clip/sound library, multi-recording
   shuffle, 2–5 min visual loops. Round 3: hiss/rumble/repetition audio checks, banding/motion visual checks,
   review screen.
+
+
+## Automatic preview QA, phase 1 (done)
+qa_auto runs after every build_preview on pre-encode frames: loop seam per effect region, visibility per effect,
+containment, plume attachment/fade, real shimmer displacement, window_lights count, static areas, mask shape
+counts, brightness pumping; audio adds stereo balance, layer roles (bed/texture/accent) and accent event
+detection. Results in data.qa_auto with zoom crops; approve_preview is blocked on blocking failures.
+Next: phase 2 (scene block: shared wind direction/strength, light sync groups, mask roles, scene-logic rules)
+and phase 3 (quick check before build + bounded auto-fix loop). Gust sync between audio and visuals: decide
+between sharing direction/strength only, or also a longer (e.g. 5 min) visual loop.

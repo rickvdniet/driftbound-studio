@@ -1,0 +1,221 @@
+"""Automatic visual QA for a preview (phase 1).
+
+Frames are composed in memory BEFORE encoding (codec start-up differences can't cause false alarms), at
+half resolution and with grain switched off (grain is random per frame and would hide real jumps).
+Every check reports what was measured, the target, and whether a failure blocks approval.
+"""
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from app.media.rendering.render import build_effects, compose_frame, fit_image
+
+SAMPLE_S = (0, 5, 15, 30, 45, 58)
+LOOP_RATIO_MAX = 2.0          # region jump at the loop point vs normal frame-to-frame change
+VISIBLE_MIN = 0.25            # mean |diff| (0..255) in the effect's region, effect on vs off
+PLUME_SOURCE_MIN = 0.10       # plume opacity just above its source, every sampled frame
+PLUME_TOP_MAX = 0.02          # plume opacity at the top of its box (faded out)
+LEAK_MAX_FRAC = 0.02          # changed pixels outside an effect's mask, relative to its mask area
+STATIC_MAX = 1.5              # max |diff| (0..255) outside all effect areas
+PUMP_WARN, PUMP_FAIL = 1.0, 3.0  # whole-frame mean brightness range over the loop (0..255)
+SHIMMER_MIN_PX, SHIMMER_MAX_PX = 0.3, 6.0
+
+
+def _item(group, check, status, measured=None, target=None, detail=None, blocking=False, effect=None):
+    return {"group": group, "check": check, "status": status, "measured": measured, "target": target,
+            "detail": detail, "blocking": bool(blocking and status == "fail"), "effect": effect}
+
+
+def _name(e) -> str:
+    c = getattr(e, "cfg", {}) or {}
+    return c.get("id") or c.get("type", type(e).__name__)
+
+
+def _region(e, w, h, pad=4):
+    """Bounding box (x0, y0, x1, y1) of where an effect acts."""
+    for attr in ("roi", "box"):
+        if hasattr(e, attr):
+            x0, y0, x1, y1 = getattr(e, attr)
+            break
+    else:
+        ys, xs = np.nonzero(e.mask > 0.05)
+        if not len(xs):
+            return None
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    return max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+
+
+def _crop(fr, r):
+    x0, y0, x1, y1 = r
+    return fr[y0:y1, x0:x1].astype(np.float32)
+
+
+def _full_mask(e) -> bool:
+    return float(e.mask.min()) > 0.99
+
+
+def _spills_light(e) -> bool:
+    c = getattr(e, "cfg", {}) or {}
+    return c.get("type") == "glow"  # fire/candle/ambient light is meant to spill around its mask
+
+
+def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Path, polygons_by_mask: dict) -> dict:
+    W, H = render["width"] // 4 * 2, render["height"] // 4 * 2  # half resolution
+    fps, loop_s = render["fps"], render["loop_seconds"]
+    T = int(round(loop_s * fps))
+    anim_q = {**anim, "grain": 0.0}
+    base = fit_image(image_path, W, H, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
+    effects = build_effects(base, anim_q, W, H, T, fps, workspace)
+    items, crops = [], []
+    samples = sorted({min(T - 1, int(round(s * fps))) for s in SAMPLE_S if s < loop_s} | {T - 1})
+    comp = lambda f, eff=effects: compose_frame(base, eff, f, T, anim_q)
+    full = {f: comp(f).astype(np.float32) for f in samples}
+    base_u8 = np.clip(base * 255 + 0.5, 0, 255).astype(np.float32)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not effects:
+        items.append(_item("visual", "Animated effects present", "warn", 0, ">= 1", "The scene is a still image"))
+
+    # 2. loop seam per effect region (frame T-1 -> 0 vs normal consecutive pairs)
+    pairs = [(T // 4, T // 4 + 1), (T // 2, T // 2 + 1), (3 * T // 4, 3 * T // 4 + 1)]
+    need = {T - 1, 0} | {a for p in pairs for a in p}
+    fr = {f: comp(f).astype(np.float32) for f in need}
+    for e in effects:
+        r = _region(e, W, H)
+        if r is None:
+            continue
+        d = lambda a, b: float(np.abs(_crop(fr[a], r) - _crop(fr[b], r)).mean())
+        normal = float(np.mean([d(a, b) for a, b in pairs])) + 1e-3
+        ratio = d(T - 1, 0) / normal
+        items.append(_item("loop", f"Seamless loop: {_name(e)}", "pass" if ratio <= LOOP_RATIO_MAX else "fail",
+                           round(ratio, 2), f"<= {LOOP_RATIO_MAX} (jump vs normal frame step)",
+                           None, blocking=True, effect=_name(e)))
+
+    # 3 + 5. visibility and containment, per effect (effect on vs off)
+    for i, e in enumerate(effects):
+        r = _region(e, W, H)
+        others = effects[:i] + effects[i + 1:]
+        diffs, leak_px, inside_px = [], 0, 0
+        m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        for f in samples:
+            without = comp(f, others).astype(np.float32)
+            delta = np.abs(full[f] - without).max(axis=2)
+            if r is not None:
+                diffs.append(float(_crop(delta[..., None], r).mean()))
+            if not _full_mask(e) and not _spills_light(e):
+                leak_px = max(leak_px, int(((delta > 2) & ~m_in).sum()))
+                inside_px = max(inside_px, int(m_in.sum()))
+        vis = max(diffs) if diffs else 0.0
+        items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if vis >= VISIBLE_MIN else "fail",
+                           round(vis, 2), f">= {VISIBLE_MIN} mean change in its area",
+                           None if vis >= VISIBLE_MIN else "No visible effect: check its mask, opacity/strength or source",
+                           blocking=True, effect=_name(e)))
+        if _full_mask(e):
+            items.append(_item("containment", f"Stays inside its mask: {_name(e)}", "n/a", None, None,
+                               "Covers the full frame by design", effect=_name(e)))
+        elif _spills_light(e):
+            items.append(_item("containment", f"Stays inside its mask: {_name(e)}", "n/a", None, None,
+                               "Light spill around the mask is intended", effect=_name(e)))
+        else:
+            frac = leak_px / max(inside_px, 1)
+            items.append(_item("containment", f"Stays inside its mask: {_name(e)}",
+                               "pass" if frac <= LEAK_MAX_FRAC else "fail", f"{leak_px} px ({frac:.1%})",
+                               f"<= {LEAK_MAX_FRAC:.0%} of its area", None, blocking=True, effect=_name(e)))
+        # zoom crop of each animated element (sample at ~15 s)
+        if r is not None:
+            f15 = samples[min(2, len(samples) - 1)]
+            c = full[f15][r[1]:r[3], r[0]:r[2]].astype(np.uint8)
+            s = 240 / max(c.shape[:2])
+            c = cv2.resize(c, (max(1, int(c.shape[1] * s)), max(1, int(c.shape[0] * s))), interpolation=cv2.INTER_LANCZOS4)
+            path = out_dir / f"qa_{i:02d}_{''.join(ch if ch.isalnum() else '_' for ch in _name(e))}.jpg"
+            cv2.imwrite(str(path), c, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            crops.append({"effect": _name(e), "path": path, "t": round(f15 / fps, 1)})
+
+    # 4. strength checks per effect type
+    for e in effects:
+        t = (getattr(e, "cfg", {}) or {}).get("type")
+        if t in ("smoke", "steam"):
+            x0, y0, x1, y1 = e.roi
+            sx = int(np.clip(np.mean([wp["xc"][-1, 0] if np.ndim(wp["xc"]) else wp["xc"] for wp in e.wisps]) - x0, 0, x1 - x0 - 1))
+            src_row = int(np.clip(np.argmin(np.abs(e.d[:, 0])), 0, y1 - y0 - 1))
+            lo = [float(e.density(f)[max(0, src_row - 6):max(1, src_row - 1), max(0, sx - 4):sx + 5].max())
+                  for f in range(0, T, max(1, fps // 2))]
+            items.append(_item("strength", f"Plume attached to its source: {_name(e)}",
+                               "pass" if min(lo) >= PLUME_SOURCE_MIN else "fail", round(min(lo), 3),
+                               f">= {PLUME_SOURCE_MIN} opacity just above the source in every sampled frame",
+                               None, blocking=True, effect=_name(e)))
+            top = max(float(e.density(f)[: max(1, (y1 - y0) // 30)].max()) for f in range(0, T, max(1, fps)))
+            items.append(_item("strength", f"Plume fades out at its height: {_name(e)}",
+                               "pass" if top <= PLUME_TOP_MAX else "warn", round(top, 3), f"<= {PLUME_TOP_MAX}",
+                               "Whether it clears the structure above needs a 'blocker' mask role (phase 2)",
+                               effect=_name(e)))
+        elif t == "shimmer":
+            r = _region(e, W, H, pad=0)
+            if r is None:
+                continue
+            ref = _crop(base_u8, r).mean(axis=2)
+            win = cv2.createHanningWindow(ref.shape[::-1], cv2.CV_32F) if min(ref.shape) > 8 else None
+            shifts = []
+            for f in range(0, T, max(1, fps // 6)):
+                cur = _crop(np.clip(e(base.copy(), f) * 255, 0, 255), r).mean(axis=2)
+                if win is not None:
+                    (dx, dy), _ = cv2.phaseCorrelate(ref.astype(np.float32), cur.astype(np.float32), win)
+                    shifts.append(np.hypot(dx, dy) * 2)  # back to full-resolution pixels
+            if shifts:
+                peak = float(np.percentile(shifts, 95))
+                st = "pass" if SHIMMER_MIN_PX <= peak <= SHIMMER_MAX_PX else "warn"
+                items.append(_item("strength", f"Real displacement: {_name(e)}", st, f"{peak:.1f} px (95th pct.)",
+                                   f"{SHIMMER_MIN_PX}-{SHIMMER_MAX_PX} px (candle ~2 px, sway 1-3 px)",
+                                   f"setting amplitude={(e.cfg.get('params') or {}).get('amplitude', 3.0)}", effect=_name(e)))
+        elif t == "window_lights":
+            levels = np.stack([e.levels(f) for f in range(0, T, max(1, fps // 2))])
+            lit = (levels > 0.5).sum(axis=1)
+            cap = max(1, int(np.ceil(e.n / 3)))
+            st = "fail" if lit.max() >= e.n else ("warn" if lit.max() > cap + 1 or lit.min() < 1 else "pass")
+            items.append(_item("strength", f"Lit windows over time: {_name(e)}", st,
+                               f"{int(lit.min())}-{int(lit.max())} of {e.n}", f"1 to ~{cap}, never all",
+                               None, blocking=True, effect=_name(e)))
+
+    # 6. static areas stay static (outside every effect area)
+    # Frame-wide light (ambient glow) legitimately changes everything a little; measure motion without it.
+    light_only = [e for e in effects if _full_mask(e) and _spills_light(e)]
+    movers = [e for e in effects if e not in light_only]
+    if any(_full_mask(e) for e in movers):
+        items.append(_item("static", "Areas without effects stay still", "n/a", None, None,
+                           "A moving effect covers the full frame, so there is no static area to check"))
+    else:
+        if light_only:
+            full = {f: comp(f, movers).astype(np.float32) for f in samples}
+        union = np.zeros((H, W), np.uint8)
+        for e in movers:
+            r = _region(e, W, H, pad=24 if _spills_light(e) else 10)
+            if r:
+                union[r[1]:r[3], r[0]:r[2]] = 1
+        still = union == 0
+        worst = max(float(np.abs(full[f] - full[samples[0]]).max(axis=2)[still].max(initial=0)) for f in samples)
+        items.append(_item("static", "Areas without effects stay still", "pass" if worst <= STATIC_MAX else "fail",
+                           round(worst, 2), f"<= {STATIC_MAX} (0-255)",
+                           "measured without frame-wide light effects" if light_only else None, blocking=True))
+
+    # 7. mask sanity: shapes vs polygons (feather merging neighbours)
+    for e in effects:
+        c = getattr(e, "cfg", {}) or {}
+        name = c.get("mask") if isinstance(c.get("mask"), str) else None
+        n_poly = polygons_by_mask.get(name) if name else None
+        if not n_poly or n_poly < 2:
+            continue
+        n_shapes = cv2.connectedComponents((e.mask > 0.05).astype(np.uint8))[0] - 1
+        st = "pass" if n_shapes == n_poly else ("fail" if c.get("type") == "window_lights" else "warn")
+        items.append(_item("masks", f"Mask '{name}' shapes stay separate ({_name(e)})", st,
+                           f"{n_shapes} shapes / {n_poly} polygons", "equal",
+                           None if st == "pass" else "Neighbouring polygons merge: lower 'feather' or space them",
+                           blocking=True, effect=_name(e)))
+
+    # 8. brightness pumping
+    means = [float(compose_frame(base, effects, f, T, anim_q).mean()) for f in range(0, T, max(1, fps // 2))]
+    rng_b = max(means) - min(means)
+    items.append(_item("visual", "No brightness pumping (whole frame)",
+                       "pass" if rng_b <= PUMP_WARN else ("warn" if rng_b <= PUMP_FAIL else "fail"),
+                       round(rng_b, 2), f"<= {PUMP_WARN} (0-255 mean over the loop)", None, blocking=True))
+    return {"items": items, "crops": crops, "resolution": [W, H], "samples_s": [round(f / fps, 2) for f in samples]}

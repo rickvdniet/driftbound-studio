@@ -31,8 +31,47 @@ def _flat_tops(y: np.ndarray, peak: float) -> int:
     return runs
 
 
+def accent_events(cfg: dict, audio_cfg: dict, preview_s: float, fade_in_s: float) -> dict | None:
+    """Find sound events in an accent recording (e.g. bells ringing 25 s out of 12 min) and where they land in
+    the preview, given the layer's seeded start offset."""
+    import subprocess
+
+    from app.config.settings import get_settings
+    from app.media.mixing.mixer import FileLoopLayer
+    path = Path((cfg.get("params") or {}).get("path", ""))
+    if not path.is_file():
+        return None
+    raw = subprocess.run([get_settings().ffmpeg, "-v", "error", "-i", str(path), "-t", "900", "-ac", "1", "-ar", "8000",
+                          "-f", "f32le", "-"], capture_output=True).stdout
+    x = np.frombuffer(raw, np.float32)
+    if len(x) < 8000:
+        return None
+    hop = 400  # 50 ms at 8 kHz
+    rms = np.sqrt(np.add.reduceat(x.astype(np.float64) ** 2, np.arange(0, len(x) - hop, hop)) / hop + 1e-12)
+    db = 20 * np.log10(rms)
+    thr = max(np.median(db) + 12, -50)
+    active = db > thr
+    starts = np.nonzero(active & ~np.r_[False, active[:-1]])[0] * hop / 8000
+    active_s = float(active.sum() * hop / 8000)
+    file_s = len(x) / 8000
+    if not len(starts):
+        return {"level": "warn", "summary": "no clear events found", "detail": "Is this really an accent (bells, birds)?"}
+    # where does playback start in the file? (same seed as the mixer's Channel)
+    layer = FileLoopLayer(sr=48000, seed=int(cfg.get("seed", 0)) + int(audio_cfg.get("seed", 1)) * 1000, **cfg["params"])
+    loop_s, pos_s = len(layer.loop) / 48000, layer.pos / 48000
+    in_preview = sorted(((s - pos_s) % loop_s) for s in starts if ((s - pos_s) % loop_s) < preview_s)
+    summary = f"{active_s:.0f} s of sound in {file_s / 60:.1f} min, {len(starts)} events"
+    if not in_preview:
+        return {"level": "warn", "summary": summary, "detail": "No event in the preview: you won't hear it before approving. "
+                                                               "Change the layer's seed to move the start point"}
+    first = in_preview[0]
+    if first < fade_in_s + 1:
+        return {"level": "warn", "summary": summary, "detail": f"First event at {first:.1f} s falls in the fade-in"}
+    return {"level": "ok", "summary": summary, "detail": f"first event in the preview at {first:.1f} s"}
+
+
 def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recording_durations: dict[str, float],
-          fade_in_s: float = 4.0) -> dict:
+          fade_in_s: float = 4.0, audio_cfg: dict | None = None) -> dict:
     """stems: (layer config, stem path, scale applied to the stem file for listening)."""
     items = []
 
@@ -72,28 +111,72 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
         lufs = None if sl is None else round(sl - 20 * np.log10(scale), 1)
         layers.append({"id": cfg["id"], "type": cfg["type"], "lufs_in_mix": lufs})
     audible = [l for l in layers if l["lufs_in_mix"] is not None]
-    # Main sound: an imported recording, else the loudest foreground layer (rain, ocean, fire, ...).
-    # Pure ambient beds (hum, drone, ventilation) have no single main sound, so balance isn't judged.
-    foreground = [l for l in audible if l["type"] not in BACKGROUND_TYPES]
-    main = next((l for l in audible if l["type"] == "file"), None) or (
-        max(foreground, key=lambda l: l["lufs_in_mix"]) if foreground else None)
-    if not main and audible:
-        add("ok", "Ambient bed without a single main sound (balance by ear)", None)
-    if main:
-        main["main"] = True
-        for l in audible:
-            if l is main:
-                continue
-            gap = round(l["lufs_in_mix"] - main["lufs_in_mix"], 1)
-            l["vs_main_db"] = gap
-            if l["type"] in BACKGROUND_TYPES and gap > -6:
-                add("warn" if gap <= 0 else "error",
-                    f"Background layer '{l['id']}' vs main sound '{main['id']}'",
-                    f"only {abs(gap)} dB quieter" if gap <= 0 else f"{gap} dB LOUDER than the main sound: lower it")
-        if not any(i["check"].startswith("Background layer") for i in items):
-            add("ok", f"Main sound '{main['id']}' leads the mix", None)
+    roles = {cfg["id"]: cfg.get("role") for cfg, _, _ in stems}
+    for l in layers:
+        l["role"] = roles.get(l["id"])
+    if any(roles.values()) and audible:
+        # Role-based balance: textures sit under the bed; accents (bells, birds) may peak above it.
+        beds = [l for l in audible if l["role"] in ("bed", "main")]
+        ref = max(beds, key=lambda l: l["lufs_in_mix"]) if beds else None
+        if ref is None:
+            add("warn", "No layer marked as 'bed'", "Mark the continuous base sound (e.g. wind, fire) as bed")
+        else:
+            ref["main"] = True
+            for l in audible:
+                if l is ref:
+                    continue
+                gap = round(l["lufs_in_mix"] - ref["lufs_in_mix"], 1)
+                l["vs_main_db"] = gap
+                if l["role"] == "texture" and gap > 3:
+                    add("warn", f"Texture '{l['id']}' vs bed '{ref['id']}'", f"{gap} dB louder; textures should sit under the bed")
+                elif l["role"] in ("bed", "main", None) and l["type"] in BACKGROUND_TYPES and gap > 0:
+                    add("warn", f"Layer '{l['id']}' vs bed '{ref['id']}'", f"{gap} dB louder than the bed")
+            if not any(i["check"].startswith(("Texture", "Layer '")) for i in items):
+                add("ok", f"Layer roles balanced around bed '{ref['id']}'", None)
     elif stems and not audible:
         add("error", "All layers are silent", None)
+    else:
+        # No roles: an imported recording, else the loudest foreground layer, is the main sound.
+        # Pure ambient beds (hum, drone, ventilation) have no single main sound, so balance isn't judged.
+        foreground = [l for l in audible if l["type"] not in BACKGROUND_TYPES]
+        main = next((l for l in audible if l["type"] == "file"), None) or (
+            max(foreground, key=lambda l: l["lufs_in_mix"]) if foreground else None)
+        if not main and audible:
+            add("ok", "Ambient bed without a single main sound (balance by ear)", None)
+        if main:
+            main["main"] = True
+            for l in audible:
+                if l is main:
+                    continue
+                gap = round(l["lufs_in_mix"] - main["lufs_in_mix"], 1)
+                l["vs_main_db"] = gap
+                if l["type"] in BACKGROUND_TYPES and gap > -6:
+                    add("warn" if gap <= 0 else "error",
+                        f"Background layer '{l['id']}' vs main sound '{main['id']}'",
+                        f"only {abs(gap)} dB quieter" if gap <= 0 else f"{gap} dB LOUDER than the main sound: lower it")
+            if not any(i["check"].startswith("Background layer") for i in items):
+                add("ok", f"Main sound '{main['id']}' leads the mix", None)
+
+    # Stereo balance: left vs right loudness per 5 s window
+    if y.ndim == 2 and y.shape[1] == 2 and len(y) >= sr:
+        win = 5 * sr
+        worst = 0.0
+        for i in range(0, len(y) - sr, win):
+            seg = y[i:i + win]
+            l_rms, r_rms = np.sqrt((seg[:, 0] ** 2).mean()), np.sqrt((seg[:, 1] ** 2).mean())
+            if min(l_rms, r_rms) > 1e-5:
+                worst = max(worst, abs(20 * np.log10(l_rms / r_rms)))
+        metrics["stereo_imbalance_db"] = round(worst, 2)
+        add("ok" if worst <= 1.0 else "warn", f"Stereo balance within 1 dB per 5 s (worst {worst:.1f} dB)",
+            None if worst <= 1.0 else "One side is louder; check pan settings")
+
+    # Accent recordings: where are the actual events, and does the preview contain one?
+    for cfg, _, _ in stems:
+        if cfg.get("role") == "accent" and cfg.get("type") == "file":
+            ev = accent_events(cfg, audio_cfg or {}, len(y) / sr, fade_in_s)
+            if ev is None:
+                continue
+            add(ev["level"], f"Accent '{cfg['id']}': {ev['summary']}", ev.get("detail"))
 
     for lid, dur in recording_durations.items():
         if dur < 60:

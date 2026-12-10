@@ -285,6 +285,9 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
 function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const prev = p.assets.filter((a: any) => a.kind === "preview").at(-1);
   const quick = p.assets.filter((a: any) => a.kind === "quick_preview").at(-1);
+  const qa = p.data.qa_auto;
+  const qaCurrent = qa && qa.preview_hash === p.data.preview_hash;
+  const qaBlocks = Boolean(qaCurrent && qa.blocking);
   const mix = p.assets.filter((a: any) => a.kind === "audio_mix").at(-1);
   const loop = p.data.loop_check;
   const stale = prev && p.data.preview_hash && p.state !== "PREVIEW_READY" && !p.preview_approved;
@@ -296,7 +299,9 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"] }).then(reload)}>Rebuild audio only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual"] }).then(reload)}>Rebuild visuals only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"], seconds: 600 }).then(reload)} title="Check variation and loop points">Long audio check (10 min)</Btn>
-      {p.state === "PREVIEW_READY" && <Btn kind="primary" onClick={() => api.post(`/projects/${p.id}/preview/approve`).then(reload)}>Approve preview</Btn>}</>}>
+      {p.state === "PREVIEW_READY" && <Btn kind="primary" disabled={qaBlocks}
+        title={qaBlocks ? "Fix the blocking QA checks first (see the QA table)" : undefined}
+        onClick={() => api.post(`/projects/${p.id}/preview/approve`).then(reload)}>Approve preview</Btn>}</>}>
       {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">Quick check (10 s, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
         <video key={quick.id} controls loop className="w-full max-w-xl rounded" src={file(quick.path, quick.id)} /></div>}
       {prev ? <div className="grid gap-3 lg:grid-cols-3">
@@ -310,7 +315,36 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
           {p.data.audio_check && <AudioCheck c={p.data.audio_check} />}
         </div>
       </div> : <p className="text-sm text-white/50">Build a preview to hear and see the scene. The full render is locked until a preview is approved.</p>}
+      {qaCurrent && <QaTable qa={qa} />}
     </Card>
+  );
+}
+
+function QaTable({ qa }: { qa: any }) {
+  const [all, setAll] = useState(false);
+  const tone: Record<string, string> = { pass: "ok", warn: "warn", fail: "bad", "n/a": "dim" };
+  const fails = qa.items.filter((i: any) => i.status === "fail");
+  const shown = all ? qa.items : qa.items.filter((i: any) => i.status !== "pass" && i.status !== "n/a");
+  return (
+    <div className="mt-4 rounded-md border border-white/10 p-3" aria-label="Automatic QA">
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-sm font-medium">
+        Automatic QA <Badge tone={qa.blocking ? "bad" : fails.length ? "warn" : "ok"}>
+          {qa.blocking ? `${qa.items.filter((i: any) => i.blocking).length} blocking: approval locked` : "no blocking problems"}</Badge>
+        <span className="text-xs text-white/50">{qa.items.filter((i: any) => i.status === "pass").length} passed · {qa.items.filter((i: any) => i.status === "warn").length} warnings · {fails.length} failed
+          {qa.visual_reused ? " · visual checks reused (visuals unchanged)" : ""}</span>
+        <button className="ml-auto text-xs text-gold hover:underline" onClick={() => setAll(!all)}>{all ? "Show problems only" : "Show all checks"}</button>
+      </div>
+      {shown.length === 0 ? <p className="text-xs text-emerald-300">All checks passed. Now watch and listen to the preview yourself.</p> :
+        <div className="overflow-x-auto"><table><thead><tr><th>Check</th><th>Result</th><th>Measured</th><th>Target</th><th>Note</th></tr></thead><tbody>
+          {shown.map((i: any, k: number) => (
+            <tr key={k}><td>{i.check}</td><td><Badge tone={tone[i.status]}>{i.status}{i.blocking ? " · blocking" : ""}</Badge></td>
+              <td>{i.measured ?? "–"}</td><td className="text-white/60">{i.target ?? "–"}</td><td className="text-xs text-white/60">{i.detail ?? ""}</td></tr>))}
+        </tbody></table></div>}
+      {qa.crops?.length > 0 && <div className="mt-3 flex flex-wrap gap-2">
+        {qa.crops.map((c: any) => <figure key={c.path} className="text-center text-[11px] text-white/50">
+          <img alt={`Zoom: ${c.effect}`} src={file(c.path)} className="h-32 rounded border border-white/10" />
+          <figcaption>{c.effect} · {c.t}s</figcaption></figure>)}</div>}
+    </div>
   );
 }
 

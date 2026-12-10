@@ -91,6 +91,32 @@ from YouTube videos. Freesound and Pixabay assets must be checked one by one; "r
 3. Disk check before starting: the estimate is master size × repeats + audio bitrate × duration, plus a margin.
 Durations offered: 30 s, 1 min, 10 min, 1, 2, 3, 4 and 8 h (YouTube's limit is 12 h; verify yours).
 
+## Automatic preview QA (qa_auto)
+Every preview build ends with an automatic check of the rendered frames (before encoding, half resolution,
+grain off). Results are in section 5 as a table (check, result, measured, target) with zoom crops per effect.
+**Approve preview is disabled while a blocking check fails.**
+
+| Check | Measures | Blocking |
+|---|---|---|
+| Seamless loop (per effect region) | jump at frame T-1 → 0 vs normal frame steps | ratio > 2 |
+| Visible (per effect) | change in the effect's area, effect on vs off | < 0.25 (0-255) |
+| Stays inside its mask | changed pixels outside the mask (light spill of glow excluded) | > 2% of its area |
+| Plume attached / fades out | opacity just above the source in every sampled frame; opacity at the top | < 0.10 / warn |
+| Real displacement (shimmer) | measured shift via phase correlation, in full-resolution px | warn outside 0.3-6 px |
+| Lit windows (window_lights) | number lit over time | all lit at once |
+| Static areas | change outside all effect areas (frame-wide light excluded) | > 1.5 |
+| Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
+| Brightness pumping | whole-frame mean range over the loop | > 3 (warn > 1) |
+| Audio | loudness, true peak, clipping, LRA, silence, stereo balance per 5 s, layer roles, accent events | errors |
+
+Audio layer roles: set `"role"` on a layer to `bed` (continuous base, e.g. wind or fire), `texture` (hush, room
+tone, gusts; should sit under the bed) or `accent` (bells, birds; may peak above the bed). For accent recordings
+the check finds where the sound events actually are and warns when the preview has none or the first one falls in
+the fade-in (change the layer's seed to move its start point).
+
+Not automatic (phase 2): whether a plume clears a structure above it, window bars, and plausibility rules need
+mask roles. Approval, rendering, hand-drawn masks and licensed audio are never changed automatically.
+
 ## QA
 Technical (blocking unless noted): streams present, H.264/AAC, resolution, 16:9, 48 kHz stereo, duration, A/V stream
 alignment, clean decode over a loop boundary, true peak, YouTube size and duration limits, no silence in the first 10 min.
