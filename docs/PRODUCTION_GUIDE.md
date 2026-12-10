@@ -25,12 +25,21 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `glow` kind `fire` / `candle` / `ambient` | fireplace light, candles, gentle light breathing | amount, radius, color |
 | `caustics` | underwater light patterns | strength, scale, speed, sharpness |
 | `shimmer` | water reflections (`axis: x`), foliage sway, candle-flame wobble | amplitude and speed as **fractions of the frame width** (`"units": "frac"`; 0.001 ≈ 1.9 px on a 1920-wide frame), scale, axis |
+| `sway` | trees, bushes and plants bending in the wind: the crown moves as one piece around its trunk base, tips most, plus a small twig flutter; leans and pulses with the scene wind | pivot [x, y] (trunk base, fractions of the frame), axis [dx, dy] (up the trunk, default [0, -1]), amplitude (tips, default 2.5 px @1920), flutter (0.5 px), period_s (4.5), flutter_period_s (1.0), curve (1.5), edge_soft (3 px), wind ("scene" or "none"), units "frac" |
 | `smoke` | chimney smoke: thin wisp that always starts at the source, rises, bends, fades out | source [x,y] (normalized; or bottom-centre of the mask), height, width [base, top], bend, rise, opacity, color, turbulence, wiggle, wavelength, wisps, fade_start |
 | `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
 | `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
 
-**Sizes and speeds are resolution-independent.** For particles (size, speed, sway, wind), fog (speed, speed_y), caustics (speed),
+**Scene wind** (`data.scene.wind`, set via the config API or `python -m app.cli.sway_setup`):
+`{"direction": [1, 0], "strength": 0.027, "gusts": {"rate": 0.12, "seed": 1}}`. Strength is a fraction of the
+frame width per second (the same unit as particle `wind` in frac). It drives every `sway` (lean downwind, size
+scales with strength, pulses with gusts) and every audio `wind` layer with `"gust_source": "scene"`, so a gust you
+hear is a gust you see. The gust signal is periodic in the loop length, so loops stay seamless.
+Use `shimmer` for water and flames (indoors, no wind) and `sway` for anything that grows. Draw a sway mask with a
+small margin of sky around the crown, so the outline can move; pixels outside the mask never move.
+
+**Sizes and speeds are resolution-independent.** For particles (size, speed, sway, wind), sway (amplitude, flutter, edge_soft), fog (speed, speed_y), caustics (speed),
 stars (radius), window droplets (radius, slide_speed) and shimmer (amplitude, speed), values with `"units": "frac"` are
 fractions of the frame width (e.g. a speed of 0.026 is 50 px/s on a 1920-wide frame). Values without `units` are read as
 pixels of a 1920-wide frame. Either way the 960 px frame preview, the half-resolution QA and the 1440p/4K final show the
@@ -105,10 +114,13 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Check | Measures | Blocking |
 |---|---|---|
 | Seamless loop (per effect region) | jump at frame T-1 → 0 vs normal frame steps | ratio > 2 |
-| Visible (per effect) | change in the effect's area, effect on vs off | < 0.25 (0-255) |
+| Visible (per effect) | change in the effect's area, effect on vs off; particles: median peak change per particle (sparse snow is not averaged away) | < 0.25 (0-255); particles < 2.0 |
 | Stays inside its mask | changed pixels outside the mask (light spill of glow excluded) | > 2% of its area |
 | Plume attached / fades out | opacity just above the source in every sampled frame; opacity at the top | < 0.10 / warn |
 | Real displacement (shimmer) | measured per-pixel motion (optical flow, 95th pct.), shown in output px and px @1920 | warn outside 0.3-6 px @1920 |
+| Sway is coherent | shift along the bend direction of 6 blocks (low/mid/top x left/right of the trunk), each correlated with the tips | mid/top r < 0.8, or tips not moving most |
+| Sway follows the wind | mean tip shift has the scene wind's sign (n/a without scene wind) | leans upwind |
+| Real displacement (sway) | peak tip shift (outer 15% of the crown) in output px and px @1920 | warn outside 1-4 px @1920 |
 | Lit windows (window_lights) | number lit over time | all lit at once |
 | Static areas | change outside all effect areas (frame-wide light excluded) | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |

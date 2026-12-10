@@ -53,6 +53,8 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
                                  f"Draw '{name}' in section 2 (Region masks), then rebuild.")
         mask = build_mask(spec, w, h, workspace)
         params = dict(e.get("params", {}))
+        if e["type"] == "sway":  # sway reads the scene wind + gust signal shared with the audio
+            params["_scene"] = anim.get("_scene")
         if e["type"] == "video_overlay":  # clip path is workspace-relative in the config
             params["_abs_path"] = str((workspace / params["path"]).resolve())
         obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db import session
 from app.licensing.licenses import evaluate_asset
+from app.media.wind import with_scene
 from app.media.mixing.mixer import MIX_VERSION, render_wav
 from app.media.rendering import ffmpeg as ff
 from app.media.rendering import render as rnd
@@ -112,8 +113,19 @@ def _check_geometry(project: Project):
                          "rebuild the visuals first")
 
 
+def anim_cfg(project: Project) -> dict:
+    """Animation config as renderers see it (scene wind attached when the project has one)."""
+    return with_scene(project.data["animation"], project.data)
+
+
+def audio_cfg_of(project: Project) -> dict:
+    return with_scene(project.data["audio"], project.data)
+
+
 def update_config(db: Session, project: Project, animation: dict | None = None, audio: dict | None = None,
-                  render: dict | None = None):
+                  render: dict | None = None, scene: dict | None = None):
+    if scene is not None:
+        _set(project, scene=scene)
     if animation is not None:
         _set(project, animation=animation)
     if audio is not None:
@@ -123,7 +135,7 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
         _set(project, render={**project.data["render"], **render})
         if _geometry(project) != before and sm.valid_approval(db, project, "preview"):
             sm.invalidate_from(db, project, "preview", "resolution/frame rate/loop length changed")
-    if (animation is not None or audio is not None) and sm.valid_approval(db, project, "preview"):
+    if (animation is not None or audio is not None or scene is not None) and sm.valid_approval(db, project, "preview"):
         if not sm.valid_approval(db, project, "preview", sm.preview_hash(project)):
             sm.invalidate_from(db, project, "preview", "animation/audio configuration changed")
 
@@ -194,11 +206,11 @@ def job_generate_images(ctx, project_id: str, payload: dict):
 def _audio_gain(db, project: Project, sr: int, profile: dict, tmp: Path) -> float:
     """Measure the raw mix once (60 s, gain 0) and derive the master gain for the target loudness.
     Cached per audio-config hash so the approved preview and the final render use the same gain."""
-    h = sm.config_hash(project.data["audio"], MIX_VERSION, profile)  # profile: target loudness changes invalidate it
+    h = sm.config_hash(audio_cfg_of(project), MIX_VERSION, profile)  # profile: target loudness changes invalidate it
     cache = project.data.get("audio_gain") or {}
     if cache.get("hash") == h:
         return cache["gain_db"]
-    cfg = dict(project.data["audio"], master_gain_db=0.0, fade_in_s=0, fade_out_s=0)
+    cfg = dict(audio_cfg_of(project), master_gain_db=0.0, fade_in_s=0, fade_out_s=0)
     render_wav(cfg, 60, tmp, sr, profile=profile)
     L = ff.loudness(tmp)
     tmp.unlink(missing_ok=True)
@@ -221,7 +233,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         r, rs = p.data["render"], settings_store.get(db, "render")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         sm.transition(db, p, "BUILDING_MASTERS", note=f"parts={sorted(parts)}")
-        anim, audio_cfg = p.data["animation"], p.data["audio"]
+        anim, audio_cfg = anim_cfg(p), audio_cfg_of(p)
         gain = _audio_gain(db, p, rs["sample_rate"], profile, wsp.project_dir(project_id) / "audio" / "mixes" / "_measure.wav") if "audio" in parts else None
         encoder = rnd.pick_encoder(rs["video_encoder"])
     d = wsp.project_dir(project_id)
@@ -374,9 +386,9 @@ def job_render_final(ctx, project_id: str, payload: dict):
             raise StageError("Duration exceeds the YouTube limit")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         gain = (p.data.get("audio_gain") or {}).get("gain_db")
-        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(p.data["audio"], MIX_VERSION, profile):
+        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(audio_cfg_of(p), MIX_VERSION, profile):
             raise StageError("Audio gain is stale; rebuild the preview")
-        audio_cfg = dict(p.data["audio"], master_gain_db=gain)
+        audio_cfg = dict(audio_cfg_of(p), master_gain_db=gain)
         master = _latest_asset_path(db, project_id, "visual_master")
         if not master or not master.exists():
             raise StageError("Visual master missing; rebuild the preview")
@@ -617,7 +629,7 @@ def job_quick_preview(ctx, project_id: str, payload: dict):
         img = _image_path(db, p)
         r, rs = p.data["render"], settings_store.get(db, "render")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
-        anim, audio_cfg = p.data["animation"], p.data["audio"]
+        anim, audio_cfg = anim_cfg(p), audio_cfg_of(p)
         gain = _audio_gain(db, p, rs["sample_rate"], profile, wsp.project_dir(project_id) / "audio" / "mixes" / "_measure.wav")
     d = wsp.project_dir(project_id)
     w, h = r["width"] // 4 * 2, r["height"] // 4 * 2

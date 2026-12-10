@@ -73,6 +73,7 @@ LENGTH_PARAMS = {
     "stars": {"radius": (0.4, 1.4)},
     "window_droplets": {"radius": (1.5, 6.0), "slide_speed": (25.0, 70.0)},
     "shimmer": {"amplitude": 3.0, "speed": 8.0},
+    "sway": {"amplitude": 2.5, "flutter": 0.5, "edge_soft": 3.0},
 }
 
 
@@ -691,11 +692,126 @@ class Steam(Plume):
     kind = "steam"
 
 
+class Sway(Effect):
+    """Trees, bushes and plants bending in the wind, as one piece around a pivot (the trunk base).
+
+    Unlike shimmer (a noise field where neighbouring spots move in different directions), the whole crown gets
+    ONE coherent displacement, growing with the distance from the pivot (power curve), so the trunk stays still
+    and the tips move most. A small, faster flutter adds twig motion. With scene wind (data.scene.wind) the sway
+    leans downwind, its size follows the wind strength and it pulses with the shared gust signal, the same one
+    wind audio layers use (gust_source: "scene"). Every signal has whole cycles per loop: frame T == frame 0.
+    params: pivot [x, y] (fractions of the frame), axis [dx, dy] up the trunk (default [0, -1]),
+            amplitude (tip displacement, default 2.5 px @1920), flutter (default 0.5 px @1920),
+            period_s (main sway, ~4.5), flutter_period_s (~1.0), curve (1.5), edge_soft (mask-edge falloff),
+            wind ("scene" | "none"), units ("frac": lengths as fractions of the frame width)
+    """
+    TYPE = "sway"
+
+    def setup(self):
+        from app.media.wind import WIND_REF, gust_for, scene_wind
+        p, w, h = self.p, self.w, self.h
+        self.phs = self.rng.uniform(0, TAU, 2)  # time phases first: same timing at every resolution
+        px, py = p.get("pivot", [0.5, 1.0])
+        self.pivot = np.array([float(px) * w, float(py) * h])
+        ax = np.asarray(p.get("axis", [0.0, -1.0]), float)
+        self.axis = ax / max(np.hypot(*ax), 1e-9)
+        self.perp = np.array([-self.axis[1], self.axis[0]])  # bend direction; for an upright tree: +x
+        if self.perp[0] < 0 or (self.perp[0] == 0 and self.perp[1] < 0):
+            self.perp = -self.perp
+        self.amp, self.flut = self.length("amplitude"), self.length("flutter")
+        # soft falloff at the mask edge: nothing at or outside the edge moves
+        soft = max(0.5, self.length("edge_soft"))
+        m = self.mask.astype(np.float32)
+        inner = cv2.GaussianBlur((m > 0.5).astype(np.float32), (0, 0), soft)
+        m_soft = m * np.clip((inner - 0.5) * 2, 0, 1)
+        ys, xs = np.nonzero(m_soft > 1e-3)
+        if not len(xs):
+            self.roi = None
+            return
+        pad = int(np.ceil(self.amp * 2.5 + self.flut * 2 + 4))
+        x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+        y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+        self.roi = (x0, y0, x1, y1)
+        gx, gy = np.meshgrid(np.arange(x0, x1, dtype=np.float32), np.arange(y0, y1, dtype=np.float32))
+        self.gx, self.gy = gx, gy
+        along = (gx - self.pivot[0]) * self.axis[0] + (gy - self.pivot[1]) * self.axis[1]
+        mr = m_soft[y0:y1, x0:x1]
+        L = float(along[mr > 0.05].max(initial=1.0))
+        self.reach = max(L, 1.0)
+        rel = np.clip(along / self.reach, 0, 1)
+        self.w_main = (rel ** float(p.get("curve", 1.5)) * mr).astype(np.float32)
+        self.w_flut = (rel ** 0.75 * mr).astype(np.float32)
+        fh, fw = max(4, (y1 - y0) // 8), max(4, (x1 - x0) // 8)
+        self.ph1 = cv2.resize(tileable_noise(fh, fw, 3, self.rng, 2), (x1 - x0, y1 - y0)).astype(np.float32) * TAU * 2
+        self.ph2 = cv2.resize(tileable_noise(fh, fw, 3, self.rng, 2), (x1 - x0, y1 - y0)).astype(np.float32) * TAU * 2
+        # time signals, all with whole cycles per loop
+        loop_s = self.T / self.fps
+        cyc = lambda period: max(1, int(round(loop_s / max(period, 1e-3))))
+        per = float(p.get("period_s", 4.5))
+        self.k1, self.k1b = cyc(per), cyc(per * 1.7)
+        self.kf1, self.kf2 = cyc(float(p.get("flutter_period_s", 1.0))), cyc(float(p.get("flutter_period_s", 1.0)) * 1.3)
+        scene = (p.get("_scene") or {}) if p.get("wind", "scene") == "scene" else {}
+        wind = scene_wind(scene)
+        self.gust = gust_for(scene, loop_s) if wind else None
+        self.lean = float(np.dot(wind["direction"], self.perp)) if wind else 0.0  # + = wind blows to +perp
+        self.force = float(np.clip(wind["strength"] / WIND_REF, 0.3, 2.0)) if wind else 1.0
+        t = np.arange(self.T) / self.fps
+        self.D = self._main(t)
+        self.D = self.D / max(float(np.abs(self.D).max()), 1e-9)  # tips peak at exactly `amplitude` (x force)
+
+    def _swing(self, t):
+        ph = TAU * np.asarray(t) / (self.T / self.fps)
+        return 0.75 * np.sin(self.k1 * ph + self.phs[0]) + 0.25 * np.sin(self.k1b * ph + self.phs[1])
+
+    def gust_at(self, t):
+        return self.gust(t) if self.gust is not None else np.zeros_like(np.asarray(t, float))
+
+    def _main(self, t):
+        """Coherent bend over time (before normalisation): sign + = towards +perp."""
+        s = self._swing(t)
+        if self.gust is None or abs(self.lean) < 1e-6:
+            return s
+        g = self.gust_at(t)
+        side = np.sign(self.lean)
+        return side * abs(self.lean) * (0.1 + 0.6 * g) + 0.5 * s * (0.7 + 0.6 * g)
+
+    def bend(self, f):
+        """Tip displacement (px of this frame) along the bend direction at frame f; same for the whole crown."""
+        return float(self.D[f % self.T]) * self.amp * self.force
+
+    def displacement(self, f):
+        """(dx, dy) fields over the ROI in px of this frame, mask falloff included."""
+        f = f % self.T
+        t = f / self.fps
+        ph = TAU * f / self.T
+        main = self.bend(f) * self.w_main
+        g = float(self.gust_at(t)) if self.gust is not None else 0.0
+        fl = self.flut * self.force * (0.7 + 0.6 * g) * self.w_flut
+        fx = fl * np.sin(self.kf1 * ph + self.ph1)
+        fy = 0.5 * fl * np.cos(self.kf2 * ph + self.ph2)
+        dx = main * self.perp[0] + fx
+        dy = main * self.perp[1] + fy
+        return dx, dy
+
+    def __call__(self, frame, f):
+        if self.roi is None:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        dx, dy = self.displacement(f)
+        k = self.intensity
+        crop = np.ascontiguousarray(frame[y0:y1, x0:x1])
+        mx = (self.gx - x0 - dx * k).astype(np.float32)
+        my = (self.gy - y0 - dy * k).astype(np.float32)
+        out = frame.copy()
+        out[y0:y1, x0:x1] = cv2.remap(crop, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        return out
+
+
 EFFECTS = {
     "video_overlay": VideoOverlay,
     "smoke": Smoke,
     "steam": Steam,
     "window_lights": WindowLights,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
-    "shimmer": Shimmer, "window_droplets": WindowDroplets,
+    "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
 }

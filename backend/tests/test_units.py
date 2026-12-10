@@ -842,3 +842,165 @@ def test_effect_lengths_migration_keeps_final_render():
     assert effect_lengths_to_fractions(new) == (new, {})  # idempotent
     back, _ = effect_lengths_to_pixels(new)
     assert np.allclose(back["animation"]["effects"][0]["params"]["speed"], [15, 70])
+
+
+# ---------------------------------------------------------------- sway (trees in the wind) + shared gust signal
+
+def _tree(W=640, H=360):
+    """A textured conical crown on the right, its trunk base at (0.91, 0.62)."""
+    import cv2
+    rng = np.random.default_rng(5)
+    tex = cv2.GaussianBlur(rng.uniform(0, 1, (H, W)).astype(np.float32), (0, 0), 1.5)
+    mask = np.zeros((H, W), np.float32)
+    pts = (np.array([[0.91, 0.62], [0.85, 0.45], [0.91, 0.12], [0.97, 0.45]]) * [W, H]).astype(np.int32)
+    cv2.fillPoly(mask, [pts], 1)
+    mask = cv2.GaussianBlur(mask, (0, 0), 1.5)
+    img = np.full((H, W, 3), 0.12, np.float32) * (1 - mask[..., None]) + (0.3 + 0.6 * tex)[..., None] * mask[..., None]
+    return img, mask
+
+
+WIND_SCENE = {"wind": {"direction": [1, 0], "strength": 0.0275, "gusts": {"rate": 0.12, "seed": 3}}, "loop_seconds": 12}
+
+
+def _sway(W, H, params, fps=10, loop=12):
+    from app.media.animation.effects import Sway
+    img, mask = _tree(W, H)
+    return Sway(W, H, fps * loop, fps, {"pivot": [0.91, 0.62], "units": "frac", **params}, mask, 11, img), img, mask
+
+
+def test_gust_signal_is_periodic_and_shared_with_audio():
+    from app.media.mixing.mixer import Channel
+    from app.media.wind import GustSignal, gust_for
+    g = GustSignal(60, 0.12, 3)
+    t = np.linspace(0, 60, 601)
+    assert np.allclose(g(t), g(t + 60)) and 0 <= g(t).min() and g(t).max() <= 1 and g(t).std() > 0.1
+    scene = {**WIND_SCENE, "loop_seconds": 60}
+    ch = Channel({"id": "window_gusts", "type": "wind", "params": {"gust_source": "scene"}}, 8000, 1, scene)
+    ctrl = ch.layer.gust(8000 * 3)  # the audio layer's gust control over 3 s
+    assert np.allclose(ctrl, 2 * gust_for(scene, 60)(np.arange(8000 * 3) / 8000) - 1, atol=1e-6)
+    plain = Channel({"id": "w", "type": "wind", "params": {}}, 8000, 1, scene)  # not opted in: random gusts as before
+    assert type(plain.layer.gust).__name__ == "SmoothRandom"
+
+
+def test_sway_moves_as_one_piece_seamlessly_inside_its_mask():
+    e, img, mask = _sway(640, 360, {"_scene": WIND_SCENE})
+    assert np.abs(e(img.copy(), 0) - e(img.copy(), e.T)).max() == 0  # frame T == frame 0
+    moved = max(float(np.abs(e(img.copy(), f) - img).max(axis=2)[mask < 1e-3].max()) for f in range(0, e.T, 7))
+    assert moved == 0  # nothing outside the mask moves
+    from app.quality.qa_auto import sway_report
+    r = sway_report(e, {"width": 1920, "fps": 10}, 640)
+    assert min(r["corr"][2:]) > 0.8 and min(r["peak"][4:6]) > max(r["peak"][0:2])  # coherent, tips move most
+    # trunk (at the pivot) stays still; displacement grows with the distance from the pivot
+    dx, _ = e.displacement(int(np.argmax(np.abs(e.D))))
+    x0, y0, _, _ = e.roi
+    py, px = int(0.60 * 360) - y0, int(0.91 * 640) - x0
+    ty, tx = int(0.20 * 360) - y0, int(0.91 * 640) - x0
+    assert abs(dx[py, px]) < 0.15 * abs(dx[ty, tx])
+
+
+def test_sway_leans_with_the_wind_and_follows_its_strength():
+    from app.quality.qa_auto import sway_report
+    right, _, _ = _sway(640, 360, {"_scene": WIND_SCENE})
+    left, _, _ = _sway(640, 360, {"_scene": {**WIND_SCENE, "wind": {**WIND_SCENE["wind"], "direction": [-1, 0]}}})
+    calm, _, _ = _sway(640, 360, {})
+    assert right.D.mean() > 0.1 and right.D.max() > 2 * -right.D.min()  # more downwind than upwind
+    assert left.D.mean() < -0.1
+    assert abs(calm.D.mean()) < 0.05 and calm.D.max() == pytest.approx(-calm.D.min(), rel=0.35)  # symmetric
+    strong, _, _ = _sway(640, 360, {"_scene": {**WIND_SCENE, "wind": {**WIND_SCENE["wind"], "strength": 0.05}}})
+    assert strong.force > right.force * 1.5
+    r = sway_report(right, {"width": 1920, "fps": 10}, 640)
+    assert r["has_wind"] and r["tip_mean_1920"] > 0
+    # gusts you see are the gusts you hear: the bend follows the shared gust signal
+    t = np.arange(right.T) / right.fps
+    assert np.corrcoef(right.D, right.gust(t))[0, 1] > 0.5
+
+
+def test_sway_is_resolution_independent():
+    a, _, _ = _sway(640, 360, {"_scene": WIND_SCENE})
+    b, _, _ = _sway(1280, 720, {"_scene": WIND_SCENE})
+    for f in (0, 17, 60):
+        assert a.bend(f) / 640 == pytest.approx(b.bend(f) / 1280, rel=1e-6)
+    assert a.amp == pytest.approx(2.5 / 1920 * 640)
+
+
+def test_qa_tells_coherent_sway_from_a_twisting_warp(ws, monkeypatch):
+    from app.media.animation import effects as eff
+    from app.quality.qa_auto import sway_report
+
+    class Twisting(eff.Sway):  # same area and pivot, but the old shimmer warp: opposite directions at once
+        def displacement(self, f):
+            dx, dy = super().displacement(f)
+            x0, _, x1, _ = self.roi
+            side = np.sign(self.gx - self.pivot[0])
+            return np.abs(dx) * side * np.sin(eff.TAU * f / self.T * 3), dy
+
+    img, mask = _tree()
+    tw = Twisting(640, 360, 120, 10, {"pivot": [0.91, 0.62], "units": "frac", "amplitude": 0.004}, mask, 11, img)
+    r = sway_report(tw, {"width": 1920, "fps": 10}, 640)
+    assert min(r["corr"][2:]) < 0.8
+
+
+def test_qa_reports_sway_checks(ws):
+    masks = {"tree": {"polygons": [[[0.85, 0.12], [0.97, 0.12], [0.97, 0.6], [0.85, 0.6]]], "feather": 0.004}}
+    eff = [{"type": "sway", "id": "sway_11", "mask": "tree",
+            "params": {"pivot": [0.91, 0.62], "units": "frac", "amplitude": 0.002}}]
+    res = _qa(ws, eff, masks, "qa_sway")
+    coh, wind, disp = _find(res, "Sway is coherent"), _find(res, "Sway follows the wind"), _find(res, "Real displacement")
+    assert coh and coh[0]["status"] == "pass", coh
+    assert wind and wind[0]["status"] == "n/a"  # no scene wind in this config
+    assert disp and "px @1920" in disp[0]["measured"]
+    assert _find(res, "Stays inside its mask: sway_11")[0]["status"] == "pass"
+
+
+def test_sparse_particles_are_visible_per_flake(ws):
+    eff = [{"type": "particles", "id": "snow_near", "mask": None,
+            "params": {"kind": "snow", "count": 12, "size": [2, 3], "speed": [20, 40], "opacity": 0.9}}]
+    res = _qa(ws, eff, None, "qa_flakes")
+    vis = _find(res, "Visible: snow_near")[0]
+    assert vis["status"] == "pass", vis
+    assert "per particle" in vis["measured"]
+
+
+def test_scene_wind_changes_hashes_only_when_present():
+    from app.media.wind import with_scene
+    anim = {"effects": []}
+    assert with_scene(anim, {"render": {"loop_seconds": 60}}) is anim
+    out = with_scene(anim, {"scene": {"wind": {"strength": 0.027}}, "render": {"loop_seconds": 60}})
+    assert out["_scene"]["loop_seconds"] == 60 and out is not anim
+
+
+def test_sway_setup_tool_replaces_tree_shimmer_and_measures(ws, monkeypatch, capsys):
+    import cv2
+    from app.db import session
+    from app.models import Project
+    from app.services import workspace as wsp
+    from app.cli import sway_setup
+    img, _ = _tree(640, 360)
+    pdir = wsp.project_dir("xmas-test")
+    path = pdir / "image.png"
+    cv2.imwrite(str(path), (img * 255).astype(np.uint8))
+    tree = {"polygons": [[[0.85, 0.45], [0.91, 0.12], [0.97, 0.45], [0.91, 0.6]]], "feather": 0.003}
+    with session() as db:
+        a = wsp.register(db, path, kind="image", project_id=None, role="approved")
+        db.add(Project(id="xmas-test", name="Snowy test", state="PREVIEW_READY", data={
+            "approved_image_asset_id": a.id,
+            "render": {"width": 1280, "height": 720, "fps": 10, "loop_seconds": 12},
+            "animation": {"masks": {"tree_branches": tree, "candle": {"rect": [0.1, 0.6, 0.14, 0.7]}}, "effects": [
+                {"type": "shimmer", "id": "shimmer_10", "mask": "candle", "params": {"amplitude": 0.001, "units": "frac"}},
+                {"type": "shimmer", "id": "shimmer_11", "mask": "tree_branches", "seed": 11,
+                 "params": {"amplitude": 0.0015, "units": "frac"}},
+                {"type": "particles", "id": "snow_near", "params": {"kind": "snow", "count": 80, "wind": 0.028,
+                                                                     "units": "frac"}}]},
+            "audio": {"layers": [{"id": "window_gusts", "type": "wind", "gain_db": -20, "params": {"gust_rate": 0.1}}]}}))
+    monkeypatch.setattr("sys.argv", ["sway_setup", "xmas-test", "--no-full-qa"])
+    sway_setup.main()
+    out = capsys.readouterr().out
+    assert "Shift per block over time" in out and "top right" in out and "leans downwind" in out
+    with session() as db:
+        d = db.get(Project, "xmas-test").data
+    fx = {e["id"]: e for e in d["animation"]["effects"]}
+    assert "shimmer_11" not in fx and fx["sway_11"]["type"] == "sway" and fx["sway_11"]["mask"] == "tree_branches"
+    assert fx["shimmer_10"]["type"] == "shimmer"  # the candle flame keeps its shimmer
+    assert d["scene"]["wind"]["direction"] == [1.0, 0.0] and d["scene"]["wind"]["strength"] == pytest.approx(0.028)
+    assert d["audio"]["layers"][0]["params"]["gust_source"] == "scene"
+    assert d["scene"]["wind"]["gusts"]["rate"] == 0.1

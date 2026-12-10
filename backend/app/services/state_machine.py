@@ -60,6 +60,9 @@ def config_hash(*parts) -> str:
 
 def preview_hash(project: Project) -> str:
     d = project.data
+    from app.media.wind import scene_wind
+    if scene_wind(d.get("scene")):  # scene wind drives sway and gust audio; projects without it keep their hash
+        return config_hash(d.get("approved_image_asset_id"), d.get("animation"), d.get("audio"), d.get("scene"))
     return config_hash(d.get("approved_image_asset_id"), d.get("animation"), d.get("audio"))
 
 

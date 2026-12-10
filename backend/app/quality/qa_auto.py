@@ -21,6 +21,76 @@ LEAK_MAX_FRAC = 0.02          # changed pixels outside an effect's mask, relativ
 STATIC_MAX = 1.5              # max |diff| (0..255) outside all effect areas
 PUMP_WARN, PUMP_FAIL = 1.0, 3.0  # whole-frame mean brightness range over the loop (0..255)
 SHIMMER_MIN_PX, SHIMMER_MAX_PX = 0.3, 6.0  # measured motion, in pixels of a 1920-wide frame
+SWAY_MIN_PX, SWAY_MAX_PX = 1.0, 4.0        # tip displacement of a sway, px @1920
+SWAY_COHERENCE_MIN = 0.8                   # correlation of each block's horizontal shift with the tip block
+FLAKE_VISIBLE_MIN = 2.0                    # median peak change (0..255) at each visible particle, effect on vs off
+
+
+def sway_blocks(e, f_list, scale: float) -> dict:
+    """Measure a sway effect as the viewer sees it: split its area into 6 blocks (3 bands from the pivot to the
+    tips x left/right of the trunk line) and measure each block's shift along the bend direction (dense optical
+    flow, mean over the block's mask) per frame. scale converts px of the measured frame to output px."""
+    x0, y0, x1, y1 = e.roi
+    ref = np.clip(e.base[y0:y1, x0:x1] * 255 + 0.5, 0, 255).astype(np.uint8).mean(axis=2).astype(np.uint8)
+    along = ((e.gx - e.pivot[0]) * e.axis[0] + (e.gy - e.pivot[1]) * e.axis[1]) / e.reach
+    side = (e.gx - e.pivot[0]) * e.perp[0] + (e.gy - e.pivot[1]) * e.perp[1]
+    m = (e.mask[y0:y1, x0:x1] > 0.5) & (along > 0)
+    if m.sum() < 60:
+        return {"blocks": [], "shifts": np.zeros((0, len(f_list)))}
+    qs = np.quantile(along[m], [0, 1 / 3, 2 / 3, 1])
+    mid = float(np.median(side[m]))
+    blocks, names = [], []
+    for i, band in enumerate(("low", "mid", "top")):
+        in_band = m & (along >= qs[i]) & (along <= qs[i + 1])
+        for sname, sel in (("left", side < mid), ("right", side >= mid)):
+            blocks.append(in_band & sel)
+            names.append(f"{band} {sname}")
+    blocks.append(m & (along >= np.quantile(along[m], 0.85)))  # the tips: outermost 15% of the crown
+    names.append("tips")
+    shifts = np.zeros((len(blocks), len(f_list)))
+    for j, f in enumerate(f_list):
+        cur = np.clip(e(e.base.copy(), f)[y0:y1, x0:x1] * 255 + 0.5, 0, 255).astype(np.uint8).mean(axis=2).astype(np.uint8)
+        flow = cv2.calcOpticalFlowFarneback(ref, cur, None, 0.5, 3, 9, 3, 5, 1.1, 0)
+        bend = flow[..., 0] * e.perp[0] + flow[..., 1] * e.perp[1]
+        for i, blk in enumerate(blocks):
+            shifts[i, j] = float(bend[blk].mean()) * scale if blk.any() else 0.0
+    return {"blocks": names, "shifts": shifts}
+
+
+def sway_report(e, render: dict, W: int) -> dict:
+    """Coherence, wind lean and tip displacement of one sway effect (numbers in output px and px @1920).
+    Blocks: low/mid/top x left/right. Every block is correlated with the mean of the two top blocks."""
+    fps = render["fps"]
+    f_list = list(range(0, e.T, max(1, fps // 4)))
+    r = sway_blocks(e, f_list, render["width"] / W)
+    sh = r["shifts"]
+    if not len(sh):
+        return {"ok": False}
+    tip = sh[6]
+    corr = []
+    for x in sh[:6]:
+        a, b = x - x.mean(), tip - tip.mean()
+        den = float(np.sqrt((a * a).sum() * (b * b).sum()))
+        corr.append(float((a * b).sum() / den) if den > 1e-9 else 0.0)
+    to1920 = REFERENCE_WIDTH / render["width"]
+    p95 = float(np.abs(tip).max())  # peak over the loop = the sway's amplitude as seen at the tips
+    return {"ok": True, "blocks": r["blocks"][:6], "shifts": sh[:6], "tip_shifts": tip, "times": [round(f / fps, 2) for f in f_list],
+            "corr": corr, "mean": [float(x.mean()) for x in sh[:6]], "peak": [float(np.abs(x).max()) for x in sh[:6]],
+            "tip_p95_out": p95, "tip_p95_1920": p95 * to1920, "tip_mean_1920": float(tip.mean()) * to1920,
+            "lean": e.lean, "has_wind": e.gust is not None and abs(e.lean) > 1e-6}
+
+
+def flake_visibility(e, delta: np.ndarray, f: int) -> list[float]:
+    """Peak change at each particle that is inside the frame and its mask (sparse effects: per flake, not
+    averaged over the whole mask)."""
+    x, y = e.positions(f)
+    h, w = delta.shape
+    out = []
+    for xi, yi in zip(x, y):
+        xi, yi = int(round(xi)), int(round(yi))
+        if 1 <= xi < w - 1 and 1 <= yi < h - 1 and e.mask[yi, xi] > 0.5:
+            out.append(float(delta[yi - 1:yi + 2, xi - 1:xi + 2].max()))
+    return out
 
 
 def local_displacement(ref_u8: np.ndarray, cur_u8: np.ndarray, where: np.ndarray) -> float:
@@ -105,21 +175,33 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     for i, e in enumerate(effects):
         r = _region(e, W, H)
         others = effects[:i] + effects[i + 1:]
-        diffs, leak_px, inside_px = [], 0, 0
+        diffs, leak_px, inside_px, flakes = [], 0, 0, []
+        is_particles = (getattr(e, "cfg", {}) or {}).get("type") == "particles"
         m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         for f in samples:
             without = comp(f, others).astype(np.float32)
             delta = np.abs(full[f] - without).max(axis=2)
             if r is not None:
                 diffs.append(float(_crop(delta[..., None], r).mean()))
+            if is_particles:
+                flakes += flake_visibility(e, delta, f)
             if not _full_mask(e) and not _spills_light(e):
                 leak_px = max(leak_px, int(((delta > 2) & ~m_in).sum()))
                 inside_px = max(inside_px, int(m_in.sum()))
         vis = max(diffs) if diffs else 0.0
-        items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if vis >= VISIBLE_MIN else "fail",
-                           round(vis, 2), f">= {VISIBLE_MIN} mean change in its area",
-                           None if vis >= VISIBLE_MIN else "No visible effect: check its mask, opacity/strength or source",
-                           blocking=True, effect=_name(e)))
+        if is_particles:  # sparse effects: a few bright flakes in a big mask are visible, even if the area mean is low
+            per = float(np.median(flakes)) if flakes else 0.0
+            ok = per >= FLAKE_VISIBLE_MIN
+            items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if ok else "fail",
+                               f"{per:.1f} per particle ({len(flakes)} measured; area mean {vis:.2f})",
+                               f">= {FLAKE_VISIBLE_MIN} median peak change per particle",
+                               None if ok else "Particles too faint: raise opacity or size, or check the mask",
+                               blocking=True, effect=_name(e)))
+        else:
+            items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if vis >= VISIBLE_MIN else "fail",
+                               round(vis, 2), f">= {VISIBLE_MIN} mean change in its area",
+                               None if vis >= VISIBLE_MIN else "No visible effect: check its mask, opacity/strength or source",
+                               blocking=True, effect=_name(e)))
         if _full_mask(e):
             items.append(_item("containment", f"Stays inside its mask: {_name(e)}", "n/a", None, None,
                                "Covers the full frame by design", effect=_name(e)))
@@ -180,6 +262,38 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                                    f"{SHIMMER_MIN_PX}-{SHIMMER_MAX_PX} px @1920 (candle ~2 px, sway 1-3 px)",
                                    f"setting amplitude={amp_f:.5f} of width (= {amp_f * render['width']:.1f} px at output)",
                                    effect=_name(e)))
+        elif t == "sway":
+            rep_ = sway_report(e, render, W) if e.roi is not None else {"ok": False}
+            if not rep_["ok"]:
+                items.append(_item("strength", f"Sway is coherent: {_name(e)}", "fail", "no measurable area", None,
+                                   "The mask is empty or entirely below the pivot", blocking=True, effect=_name(e)))
+                continue
+            # low blocks (next to the pivot) barely move, so flutter dominates them: listed, judged from mid up
+            cmin = min(rep_["corr"][2:])
+            low, top = max(rep_["peak"][0:2]), min(rep_["peak"][4:6])
+            ok = cmin >= SWAY_COHERENCE_MIN and top > low
+            shifts_txt = "; ".join(f"{n}: peak {pk:.2f} px, mean {mn:+.2f}, r {c:.2f}"
+                                   for n, pk, mn, c in zip(rep_["blocks"], rep_["peak"], rep_["mean"], rep_["corr"]))
+            items.append(_item("strength", f"Sway is coherent: {_name(e)}", "pass" if ok else "fail",
+                               f"min r {cmin:.2f} (mid+top); tips {top:.2f} px vs near pivot {low:.2f} px",
+                               f"mid and top blocks r >= {SWAY_COHERENCE_MIN} with the tips; tips move most",
+                               "Output px along the bend direction: " + shifts_txt, blocking=True, effect=_name(e)))
+            if rep_["has_wind"]:
+                leans = rep_["tip_mean_1920"] * np.sign(rep_["lean"]) > 0
+                items.append(_item("strength", f"Sway follows the wind: {_name(e)}", "pass" if leans else "fail",
+                                   f"tip mean {rep_['tip_mean_1920']:+.2f} px @1920 along the bend direction",
+                                   "leans downwind (mean shift has the wind's sign)", None, blocking=True, effect=_name(e)))
+            else:
+                items.append(_item("strength", f"Sway follows the wind: {_name(e)}", "n/a", None, None,
+                                   "No scene wind: the sway is symmetric", effect=_name(e)))
+            v = rep_["tip_p95_1920"]
+            set_1920 = e.amp * e.force * REFERENCE_WIDTH / e.w
+            items.append(_item("strength", f"Real displacement: {_name(e)}",
+                               "pass" if SWAY_MIN_PX <= v <= SWAY_MAX_PX else "warn",
+                               f"tips {rep_['tip_p95_out']:.1f} px at {render['width']} px wide ({v:.1f} px @1920), peak over the loop",
+                               f"{SWAY_MIN_PX}-{SWAY_MAX_PX} px @1920",
+                               f"setting: {set_1920:.1f} px @1920 at the very tip (amplitude x wind force {e.force:.2f}); "
+                               "the measured average over the outer crown is lower", effect=_name(e)))
         elif t == "window_lights":
             levels = np.stack([e.levels(f) for f in range(0, T, max(1, fps // 2))])
             lit = (levels > 0.5).sum(axis=1)

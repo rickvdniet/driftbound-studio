@@ -336,12 +336,13 @@ class ConfigIn(BaseModel):
     animation: dict | None = None
     audio: dict | None = None
     render: dict | None = None
+    scene: dict | None = None  # {"wind": {"direction": [1, 0], "strength": 0.027, "gusts": {"rate": 0.12, "seed": 1}}}
 
 
 @api.put("/projects/{pid}/config")
 def project_config(pid: str, body: ConfigIn, db: Session = DB):
     p = project_or_404(db, pid)
-    pipeline.update_config(db, p, body.animation, body.audio, body.render)
+    pipeline.update_config(db, p, body.animation, body.audio, body.render, body.scene)
     return ser(p)
 
 
@@ -589,7 +590,7 @@ def frame_preview(pid: str, t: float = 0.0, db: Session = DB):
     from app.media.rendering.render import frame_iter
     p = project_or_404(db, pid)
     r = p.data["render"]
-    fr = next(frame_iter(pipeline._image_path(db, p), p.data["animation"], 960, 540, r["fps"], r["loop_seconds"], wsp.ws(),
+    fr = next(frame_iter(pipeline._image_path(db, p), pipeline.anim_cfg(p), 960, 540, r["fps"], r["loop_seconds"], wsp.ws(),
                          frames=[int(t * r["fps"])]))
     out = wsp.project_dir(pid) / "previews" / "frame.jpg"
     cv2.imwrite(str(out), fr)

@@ -190,14 +190,29 @@ class VentilationLayer(Layer):
         return y * (1 + self.p.get("modulation", 0.15) * self.mod(n))[:, None]
 
 
+class SceneGust:
+    """The scene's loop-periodic gust signal (app.media.wind.GustSignal) as a [-1, 1] control stream."""
+
+    def __init__(self, gust, sr):
+        self.g, self.sr, self.pos = gust, sr, 0
+
+    def __call__(self, n):
+        t = (self.pos + np.arange(n)) / self.sr
+        self.pos += n
+        return (2 * self.g(t) - 1).astype(np.float32)
+
+
 class WindLayer(Layer):
-    """Wind: noise through a slowly sweeping band-pass with gust envelopes."""
+    """Wind: noise through a slowly sweeping band-pass with gust envelopes.
+    params gust_source: "scene" follows the scene's gust signal (shared with sway), otherwise random gusts."""
     BLOCK = 1024
 
     def setup(self):
         self.noise = Noise(self.rng, "pink", 0.2)
         self.center = SmoothRandom(self.rng, 0.07, self.sr)
         self.gust = SmoothRandom(self.rng, self.p.get("gust_rate", 0.12), self.sr)
+        if self.p.get("_gust") is not None:  # keep the rng draws above, so other randomness is unchanged
+            self.gust = SceneGust(self.p["_gust"], self.sr)
         self.lo, self.hi = self.p.get("low", 150), self.p.get("high", 900)
         self.flt = Filter(sos("band", (self.lo, self.lo * 2.2), self.sr))
 

@@ -47,10 +47,14 @@ class FileLoopLayer(Layer):
 
 
 class Channel:
-    def __init__(self, spec: dict, sr: int, base_seed: int):
+    def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None):
         cls = FileLoopLayer if spec["type"] == "file" else GENERATORS[spec["type"]]
         seed = int(spec.get("seed", 0)) + base_seed * 1000
-        self.layer = cls(sr=sr, seed=seed, **spec.get("params", {}))
+        params = dict(spec.get("params", {}))
+        if params.get("gust_source") == "scene" and scene:
+            from app.media.wind import gust_for
+            params["_gust"] = gust_for(scene, float(scene.get("loop_seconds") or 60))
+        self.layer = cls(sr=sr, seed=seed, **params)
         self.gain = 10 ** (spec.get("gain_db", 0.0) / 20)
         th = (float(spec.get("pan", 0.0)) + 1) * np.pi / 4
         self.pan = np.array([np.cos(th), np.sin(th)]) * np.sqrt(2)
@@ -79,7 +83,7 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
     if only_layer:
         layers = [l for l in audio_cfg.get("layers", []) if l["id"] == only_layer]
     base_seed = int(audio_cfg.get("seed", 1))
-    chans = [Channel(l, sr, base_seed) for l in layers]
+    chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene")) for l in layers]
     master = 10 ** (audio_cfg.get("master_gain_db", 0.0) / 20)
     lp = (profile or {}).get("lowpass_hz")
     mlp = Filter(sos("lowpass", lp, sr)) if lp and not only_layer else None
