@@ -352,19 +352,26 @@ class VideoOverlay(Effect):
             x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
         rw, rh = max(2, (x1 - x0) // 2 * 2), max(2, (y1 - y0) // 2 * 2)
         self.box = (x0, y0, x0 + rw, y0 + rh)
-        X = max(1, int(float(p.get("crossfade_s", 1.0)) * self.fps))
-        max_s = min(30.0, self.T / self.fps + X / self.fps + 1)
+        # crossfade_s > 0: stitch the clip's tail into its head (for ordinary clips).
+        # crossfade_s == 0: "native loop" mode for clips made to loop by themselves (e.g. a 60 s overlay
+        # rendered with loop-periodic motion): the clip plays unaltered, one pass per loop period.
+        X = int(round(float(p.get("crossfade_s", 1.0)) * self.fps))
+        max_s = self.T / self.fps + X / self.fps + 1  # decode up to one full loop (+ crossfade); disk-cached
         # Decoded frames live as uint8 in a disk cache (memory-mapped), never as one big float array:
         # RAM stays bounded no matter how long the clip or how large the mask box is.
         frames = self._decoded_frames(p["_abs_path"], rw, rh, max_s)
         L = len(frames)
         if L < 2 * X + 2:
             raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
-        # loop period P: a divisor of T, as long as the clip allows (P + X <= L)
+        # loop period P: the largest divisor of T that the clip covers (P + X <= L)
         reps = int(np.ceil(self.T / (L - X)))
         while self.T % reps:
             reps += 1
         P = self.T // reps
+        if X == 0 and P != len(frames) and L < self.T:
+            # A native loop must cover the whole loop period, or it would be cut at P and pop.
+            raise ValueError(f"crossfade_s is 0 (native loop) but the clip has {L} frames and the loop needs "
+                             f"{self.T}; render the overlay at the full loop length or use a crossfade")
         self.frames, self.P, self.X = frames, P, X
         self.bp = float(p.get("black_point", 0.06))
         self.brightness = float(p.get("brightness", 1.0))
@@ -422,7 +429,7 @@ class VideoOverlay(Effect):
     def _loop_frame(self, i: int) -> np.ndarray:
         """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop."""
         x = self.frames[i].astype(np.float32) / 255
-        if i < self.X:
+        if 0 < self.X and i < self.X:
             a = ((np.arange(self.X) + 0.5) / self.X)[i:i + 1]  # 1-element float64 array: same math as the vectorized version
             x = (x * a + self.frames[self.P + i].astype(np.float32) / 255 * (1 - a)).astype(np.float32)
         return np.clip((x - self.bp) / (1 - self.bp), 0, 1) * self.brightness

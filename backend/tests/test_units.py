@@ -495,3 +495,24 @@ def test_quick_preview_upscale_job_and_resolution_guard(client):
         client.put(f"/api/projects/{pid}/config", json={"render": {"width": 384, "height": 216}})
         r = client.post(f"/api/projects/{pid}/preview/approve")
         assert r.status_code == 400 and "Resolution" in r.text
+
+
+def test_video_overlay_native_loop_uses_whole_clip(ws):
+    """crossfade_s 0 + a clip as long as the loop: every loop frame comes straight from the clip (no stitch,
+    no 30 s cap). Previously a 60 s overlay was cut to its first 30 s and crossfaded."""
+    import cv2
+    from app.media.rendering import ffmpeg as ff
+    from app.media.rendering.render import frame_iter
+    clip = ws / "native.mp4"
+    # 40 s at 6 fps = 240 frames; each frame's brightness encodes its index (ramp 0..239)
+    ff.run(["-y", "-f", "lavfi", "-i", "color=c=black:s=64x36:r=6:d=40", "-vf",
+            "geq=lum='N':cb=128:cr=128,format=yuv420p", "-c:v", "libx264", "-qp", "0", str(clip)])
+    img = ws / "black.png"
+    cv2.imwrite(str(img), np.zeros((36, 64, 3), np.uint8))
+    anim = {"effects": [{"type": "video_overlay", "mask": {"rect": [0, 0, 1, 1], "feather": 0},
+                         "params": {"path": "native.mp4", "crossfade_s": 0, "black_point": 0, "suppress": 0}}]}
+    T = 240  # loop of 40 s at 6 fps
+    fr = list(frame_iter(img, anim, 64, 36, 6, 40, ws, frames=[0, 120, 200, 239]))
+    lum = [int(f[18, 32].mean()) for f in fr]
+    exp = [min(255, max(0, round((n - 16) * 255 / 219))) for n in (0, 120, 200, 239)]  # limited -> full range
+    assert all(abs(a - b) <= 3 for a, b in zip(lum, exp)), (lum, exp)  # frame i comes from clip frame i: no 30 s cut, no stitch
