@@ -450,8 +450,118 @@ class VideoOverlay(Effect):
         return out
 
 
+class Plume(Effect):
+    """Chimney smoke / drink steam: a thin, semi-transparent wisp that is ALWAYS attached to its source.
+
+    Model (screen space, computed only inside the plume's bounding box):
+    - a centerline rising from the source and bending sideways with height (bend), with a gentle wave that
+      travels upward (integer cycles per loop),
+    - a soft Gaussian cross-section that widens with height,
+    - continuous emission: density near the source never drops out (texture modulation fades in with height),
+    - fade-out towards `height`, so it never reaches what's above,
+    - tileable noise texture scrolling upward an integer number of tile heights per loop.
+    Everything is periodic in the loop length, so frame T == frame 0 (seamless by construction).
+
+    params (sizes are fractions of the frame; speeds fractions of frame height per second):
+      source [x, y] (default: bottom-centre of the mask), height, width [base, top], bend, rise, opacity,
+      color, turbulence, wiggle, wavelength (x height), wisps, fade_start (x height), clip_to_mask
+    """
+    DEFAULTS = {
+        "smoke": {"height": 0.13, "width": [0.006, 0.03], "bend": 0.035, "rise": 0.02, "opacity": 0.32,
+                  "color": "#B8C0CC", "turbulence": 0.65, "wiggle": 0.004, "wavelength": 0.5, "wisps": 1,
+                  "fade_start": 0.45, "wiggle_period_s": 6.0},
+        "steam": {"height": 0.05, "width": [0.005, 0.022], "bend": 0.0, "rise": 0.03, "opacity": 0.22,
+                  "color": "#FFF1DE", "turbulence": 0.75, "wiggle": 0.006, "wavelength": 0.35, "wisps": 2,
+                  "fade_start": 0.3, "wiggle_period_s": 3.0},
+    }
+    kind = "smoke"
+
+    def setup(self):
+        p = {**self.DEFAULTS[self.kind], **self.p}
+        W, H, secs = self.w, self.h, self.T / self.fps
+        full_mask = float(self.mask.min()) > 0.99
+        if p.get("source"):
+            sx, sy = p["source"][0] * W, p["source"][1] * H
+        else:
+            ys, xs = np.nonzero(self.mask > 0.05)
+            if full_mask or not len(xs):
+                raise ValueError(f"{self.kind} needs a 'source' point or a mask drawn just above the source")
+            sx, sy = (xs.min() + xs.max()) / 2, float(ys.max())
+        self.Hp = float(p["height"]) * H
+        self.w0, self.w1 = float(p["width"][0]) * W, float(p["width"][1]) * W
+        bend, wig = float(p["bend"]) * W, float(p["wiggle"]) * W
+        margin = self.w1 * 2.2 + wig * 2 + self.w0 * 2
+        x0 = int(max(0, np.floor(sx - margin + min(bend, 0))))
+        x1 = int(min(W, np.ceil(sx + margin + max(bend, 0))))
+        y0 = int(max(0, np.floor(sy - self.Hp * 1.05)))
+        y1 = int(min(H, np.ceil(sy + self.w0 * 2 + 2)))
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError(f"{self.kind} source is outside the frame")
+        self.roi = (x0, y0, x1, y1)
+        X, Y = np.meshgrid(np.arange(x0, x1, dtype=np.float32), np.arange(y0, y1, dtype=np.float32))
+        d = sy - Y  # height above the source (px)
+        dn = np.clip(d / self.Hp, 0, 1)
+        self.X, self.d, self.dn = X, d, dn
+        self.width = self.w0 + (self.w1 - self.w0) * dn ** 0.8
+        start = np.clip((d + self.w0 * 0.5) / (self.w0 * 0.8 + 1e-6), 0, 1)  # soft bottom just below the cap
+        fade = 1 - np.clip((dn - p["fade_start"]) / (1 - p["fade_start"]), 0, 1)
+        fade = fade * fade * (3 - 2 * fade)
+        self.env = start * fade * np.sqrt(self.w0 / self.width)  # thins out as it widens
+        self.turb = float(p["turbulence"]) * np.clip(dn / 0.25, 0, 1)  # no gaps right at the source
+        self.color = hex2bgr(p["color"])
+        self.opacity = float(p["opacity"]) * self.intensity
+        self.m = None if full_mask or not p.get("clip_to_mask", True) else self.mask[y0:y1, x0:x1]
+        # wisps: each with its own offset, texture, wave phase and integer cycle counts per loop
+        self.wisps = []
+        th, tw = 256, 128
+        sv = th / max(self.Hp * 0.8, 1.0)  # texture px per plume px vertically
+        for i in range(int(p["wisps"])):
+            rng = np.random.default_rng(self.rng.integers(1 << 31))
+            tex = tileable_noise(th, tw, 5.0, rng, octaves=3)
+            rise_px_s = float(p["rise"]) * H * (1 + 0.15 * i)
+            k = max(1, int(round(rise_px_s * sv * secs / th)))  # integer texture wraps per loop
+            m1 = max(1, int(round(secs / (float(p["wiggle_period_s"]) * (1 + 0.3 * i)))))  # integer wave cycles
+            off = (i - (int(p["wisps"]) - 1) / 2) * self.w0 * 0.9
+            self.wisps.append({"tex": tex, "k": k, "m1": m1, "sv": sv, "th": th, "tw": tw, "off": off,
+                               "ph": float(rng.uniform(0, TAU)), "lam": float(p["wavelength"]) * self.Hp * (1 + 0.2 * i),
+                               "xc": sx + off + bend * dn ** 1.6, "wig": wig})
+
+    def density(self, f: int) -> np.ndarray:
+        t = (f % self.T) / self.T
+        dens = np.zeros_like(self.X)
+        for wp in self.wisps:
+            wave = np.sin(TAU * wp["m1"] * t - TAU * self.d / wp["lam"] + wp["ph"])
+            xc = wp["xc"] + wp["wig"] * self.dn ** 1.2 * wave
+            u = (self.X - xc) / self.width
+            profile = np.exp(-0.5 * (u / 0.45) ** 2)
+            tu = (u * wp["tw"] * 0.25 + wp["tw"] / 2).astype(np.float32)
+            tv = (self.d * wp["sv"] - wp["k"] * wp["th"] * t).astype(np.float32)
+            tex = cv2.remap(wp["tex"], tu, tv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+            detail = np.clip((tex - 0.3) / 0.5, 0, 1)
+            dens = np.maximum(dens, profile * (1 - self.turb + self.turb * detail))
+        a = np.clip(dens * self.env * self.opacity, 0, 1)
+        return a if self.m is None else a * self.m
+
+    def __call__(self, frame, f):
+        x0, y0, x1, y1 = self.roi
+        a = self.density(f)[..., None]
+        out = frame.copy()
+        out[y0:y1, x0:x1] = frame[y0:y1, x0:x1] * (1 - a) + self.color * a
+        return out
+
+
+class Smoke(Plume):
+    kind = "smoke"
+
+
+class Steam(Plume):
+    kind = "steam"
+
+
 EFFECTS = {
     "video_overlay": VideoOverlay,
+    "smoke": Smoke,
+    "steam": Steam,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets,
 }

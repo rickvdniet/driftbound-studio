@@ -187,7 +187,7 @@ def test_every_effect_loops_seamlessly(ws):
     img = ws / "base.png"
     cv2.imwrite(str(img), (np.random.default_rng(1).uniform(0, 255, (90, 160, 3))).astype(np.uint8))
     for t in EFFECTS:
-        if t == "video_overlay":  # needs a clip; covered by its own test
+        if t in ("video_overlay", "smoke", "steam"):  # need a clip / a source point; covered by their own tests
             continue
         params = {"kind": "rain", "speed": [300, 600]} if t == "particles" else {}
         r = loop_check(None, img, {"effects": [{"type": t, "params": params}]}, 160, 90, 12, 4, ws)
@@ -516,3 +516,23 @@ def test_video_overlay_native_loop_uses_whole_clip(ws):
     lum = [int(f[18, 32].mean()) for f in fr]
     exp = [min(255, max(0, round((n - 16) * 255 / 219))) for n in (0, 120, 200, 239)]  # limited -> full range
     assert all(abs(a - b) <= 3 for a, b in zip(lum, exp)), (lum, exp)  # frame i comes from clip frame i: no 30 s cut, no stitch
+
+
+def test_smoke_and_steam_are_anchored_and_seamless(ws):
+    import cv2
+    from app.media.animation.effects import Smoke, Steam
+    from app.media.rendering.render import loop_check
+    W, H, fps, T = 320, 180, 12, 48
+    img = ws / "night.png"
+    cv2.imwrite(str(img), np.full((H, W, 3), 20, np.uint8))
+    for t, src in (("smoke", [0.3, 0.6]), ("steam", [0.6, 0.7])):
+        r = loop_check(None, img, {"effects": [{"type": t, "params": {"source": src}}]}, W, H, fps, T / fps, ws)
+        assert r["seamless"], (t, r)
+    e = Smoke(W, H, T, fps, {"source": [0.3, 0.6]}, np.ones((H, W), np.float32), 3, np.zeros((H, W, 3), np.float32))
+    x0, y0, _, _ = e.roi
+    cy, cx = int(0.6 * H) - y0, int(0.3 * W) - x0
+    near_cap = [e.density(f)[cy - 4:cy - 1, cx - 2:cx + 3].max() for f in range(T)]
+    assert min(near_cap) > 0.15  # never detaches from the source
+    assert e.density(T // 3)[0:2, :].max() < 0.01  # faded out at its height
+    with __import__("pytest").raises(ValueError, match="source"):
+        Steam(W, H, T, fps, {}, np.ones((H, W), np.float32), 1, np.zeros((H, W, 3), np.float32))
