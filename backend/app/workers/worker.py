@@ -19,6 +19,17 @@ log = logging.getLogger("driftbound.worker")
 _stop = False
 
 
+def _previous_preview_still_valid(db, p) -> bool:
+    """True when the last successful preview still matches the current configuration (a failed rebuild
+    deletes nothing, so that preview's files are still in place)."""
+    from sqlalchemy import select
+
+    from app.models import Asset
+    from app.services import state_machine as sm
+    has_preview = db.scalars(select(Asset).where(Asset.project_id == p.id, Asset.kind == "preview")).first()
+    return bool(has_preview and p.data.get("preview_hash") == sm.preview_hash(p))
+
+
 def run_one(job_id: int) -> str:
     with session() as db:
         j = db.get(Job, job_id)
@@ -33,6 +44,11 @@ def run_one(job_id: int) -> str:
         result = handler(ctx, pid, payload)
     except Cancelled:
         status, error = "cancelled", "Cancelled by user"
+    except MemoryError as e:
+        status = "failed"
+        error = (f"Not enough memory (RAM) for this step ({e}). Close other programs and retry. If it keeps "
+                 f"happening, check that every effect's mask is drawn in this project.")
+        log.error("job failed", extra={"job": job_id, "trace": traceback.format_exc()[-3000:]})
     except Exception as e:
         status, error = "failed", f"{type(e).__name__}: {e}"
         log.error("job failed", extra={"job": job_id, "trace": traceback.format_exc()[-3000:]})
@@ -54,6 +70,8 @@ def run_one(job_id: int) -> str:
                     from app.services import state_machine as sm
                     back = {"RENDERING": "PREVIEW_APPROVED", "QUALITY_CHECK": "PREVIEW_APPROVED", "BUILDING_MASTERS": "IMAGE_APPROVED",
                             "UPLOADING_PRIVATE": "READY_FOR_UPLOAD", "GENERATING_OR_IMPORTING_IMAGES": "CONCEPT_APPROVED"}[p.state]
+                    if back == "IMAGE_APPROVED" and _previous_preview_still_valid(db, p):
+                        back = "PREVIEW_READY"  # a failed rebuild leaves the earlier, unchanged preview usable
                     sm.transition(db, p, back if back != "CONCEPT_APPROVED" else "IMAGE_REVIEW", note=f"job {job_id} {status}; restart this stage")
     log.info("job end", extra={"job": job_id, "status": status})
     return status

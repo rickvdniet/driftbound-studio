@@ -46,7 +46,11 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
             continue
         spec = e.get("mask")
         if isinstance(spec, str):  # named mask defined on the project
-            spec = anim.get("masks", {}).get(spec)
+            name, spec = spec, anim.get("masks", {}).get(spec)
+            if spec is None and e["type"] == "video_overlay":
+                # Falling back to the full frame would scale the clip to the whole picture (and cost GBs of RAM).
+                raise ValueError(f"The footage overlay uses mask '{name}', which isn't drawn in this project yet. "
+                                 f"Draw '{name}' in section 2 (Region masks), then rebuild.")
         mask = build_mask(spec, w, h, workspace)
         params = dict(e.get("params", {}))
         if e["type"] == "video_overlay":  # clip path is workspace-relative in the config

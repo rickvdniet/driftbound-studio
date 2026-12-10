@@ -341,9 +341,6 @@ class VideoOverlay(Effect):
     """
 
     def setup(self):
-        import subprocess
-
-        from app.config.settings import get_settings
         p, w, h = self.p, self.w, self.h
         if p.get("rect"):
             x0, y0, x1, y1 = p["rect"]
@@ -357,13 +354,9 @@ class VideoOverlay(Effect):
         self.box = (x0, y0, x0 + rw, y0 + rh)
         X = max(1, int(float(p.get("crossfade_s", 1.0)) * self.fps))
         max_s = min(30.0, self.T / self.fps + X / self.fps + 1)
-        cmd = [get_settings().ffmpeg, "-v", "error", "-i", p["_abs_path"], "-t", f"{max_s:.2f}", "-an",
-               "-vf", f"fps={self.fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
-        raw = subprocess.run(cmd, capture_output=True, timeout=600)
-        if raw.returncode != 0:
-            raise ValueError(f"cannot decode clip: {raw.stderr.decode(errors='ignore')[-300:]}")
-        frames = np.frombuffer(raw.stdout, np.uint8).reshape(-1, rh, rw, 3)
+        # Decoded frames live as uint8 in a disk cache (memory-mapped), never as one big float array:
+        # RAM stays bounded no matter how long the clip or how large the mask box is.
+        frames = self._decoded_frames(p["_abs_path"], rw, rh, max_s)
         L = len(frames)
         if L < 2 * X + 2:
             raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
@@ -372,21 +365,71 @@ class VideoOverlay(Effect):
         while self.T % reps:
             reps += 1
         P = self.T // reps
-        a = ((np.arange(X) + 0.5) / X)[:, None, None, None]
-        loop = frames[:P].astype(np.float32) / 255
-        loop[:X] = loop[:X] * a + frames[P:P + X].astype(np.float32) / 255 * (1 - a)
-        bp = float(p.get("black_point", 0.06))
-        loop = np.clip((loop - bp) / (1 - bp), 0, 1) * float(p.get("brightness", 1.0))
-        self.loop = loop.astype(np.float32)
-        self.P = P
+        self.frames, self.P, self.X = frames, P, X
+        self.bp = float(p.get("black_point", 0.06))
+        self.brightness = float(p.get("brightness", 1.0))
         self.m = self.mask[y0:y0 + rh, x0:x0 + rw][..., None]
         self.opacity = float(p.get("opacity", 1.0)) * self.intensity
         self.suppress = float(p.get("suppress", 0.5))
         self.blend = p.get("blend", "screen")
 
+    def _decoded_frames(self, path: str, rw: int, rh: int, max_s: float) -> np.ndarray:
+        import hashlib
+        import os
+        import subprocess
+        from pathlib import Path
+
+        from app.config.settings import get_settings
+        st = Path(path).stat()
+        key = hashlib.sha256(f"{Path(path).resolve()}|{st.st_size}|{st.st_mtime_ns}|{self.fps}|{rw}|{rh}|{max_s:.2f}".encode()).hexdigest()[:24]
+        cache = get_settings().workspace / "cache" / "overlays"
+        cache.mkdir(parents=True, exist_ok=True)
+        out = cache / f"{key}_{rw}x{rh}.u8"
+        frame_bytes = rw * rh * 3
+        if not out.exists():
+            import time
+            for old in cache.glob("*.u8"):  # best effort: drop cached clips unused for a week
+                try:
+                    if time.time() - old.stat().st_atime > 7 * 86400 and time.time() - old.stat().st_mtime > 7 * 86400:
+                        old.unlink()
+                except OSError:
+                    pass
+            cmd = [get_settings().ffmpeg, "-v", "error", "-i", path, "-t", f"{max_s:.2f}", "-an",
+                   "-vf", f"fps={self.fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}",
+                   "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+            tmp = out.with_name(out.name + f".{os.getpid()}.part")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                with open(tmp, "wb") as fh:
+                    while True:  # stream ~30 frames at a time straight to disk
+                        buf = proc.stdout.read(frame_bytes * 30)
+                        if not buf:
+                            break
+                        fh.write(buf)
+                err = proc.stderr.read().decode(errors="ignore")
+                if proc.wait(timeout=600) != 0:
+                    raise ValueError(f"cannot decode clip: {err[-300:]}")
+                os.replace(tmp, out)
+            finally:
+                proc.kill()
+                if tmp.exists():
+                    tmp.unlink()
+        n = out.stat().st_size // frame_bytes
+        if n == 0:
+            raise ValueError("cannot decode clip: no frames")
+        return np.memmap(out, dtype=np.uint8, mode="r", shape=(n, rh, rw, 3))
+
+    def _loop_frame(self, i: int) -> np.ndarray:
+        """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop."""
+        x = self.frames[i].astype(np.float32) / 255
+        if i < self.X:
+            a = ((np.arange(self.X) + 0.5) / self.X)[i:i + 1]  # 1-element float64 array: same math as the vectorized version
+            x = (x * a + self.frames[self.P + i].astype(np.float32) / 255 * (1 - a)).astype(np.float32)
+        return np.clip((x - self.bp) / (1 - self.bp), 0, 1) * self.brightness
+
     def __call__(self, frame, f):
         x0, y0, x1, y1 = self.box
-        clip = self.loop[f % self.P] * self.opacity
+        clip = self._loop_frame(f % self.P) * self.opacity
         region = frame[y0:y1, x0:x1]
         base = region * (1 - self.suppress * self.m)
         if self.blend == "add":

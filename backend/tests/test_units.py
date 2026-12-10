@@ -358,3 +358,63 @@ def test_audio_check_flags_drowned_main_and_short_recording(ws):
     assert any("LOUDER" in (i["detail"] or "") for i in r["items"])
     assert any(i["level"] == "warn" and "rec" in i["check"] for i in r["items"])
     assert next(l for l in r["layers"] if l["id"] == "rec").get("main")
+
+
+def test_overlay_missing_mask_and_failed_rebuild_state(client, ws):
+    """A footage overlay pointing at an undrawn mask fails with a clear message (not a full-frame clip),
+    and a failed rebuild returns to PREVIEW_READY when the earlier preview still matches the config."""
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    from app.media.rendering import ffmpeg as ff
+    from app.models import Job, Project
+    c = next(x for x in client.get("/api/concepts").json() if x["name"] == "Desert Observatory")
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    client.put(f"/api/projects/{pid}/config", json={"render": {"width": 320, "height": 180, "loop_seconds": 4, "fps": 12}})
+    client.post(f"/api/projects/{pid}/images/generate", json={"provider": "procedural", "count": 1})
+    run_one(claim_next())
+    img = next(a for a in client.get(f"/api/projects/{pid}").json()["assets"] if a["kind"] == "image")
+    client.post(f"/api/projects/{pid}/images/{img['id']}/approve")
+    client.post(f"/api/projects/{pid}/preview", json={"seconds": 5})
+    assert run_one(claim_next()) == "done"
+    assert client.get(f"/api/projects/{pid}").json()["state"] == "PREVIEW_READY"
+    # simulate a rebuild that fails without config change -> back to PREVIEW_READY with a clear error
+    clip = ws / "c2.mp4"
+    ff.run(["-y", "-f", "lavfi", "-i", "cellauto=s=160x120:rate=12,format=yuv420p", "-t", "6", "-c:v", "libx264", str(clip)])
+    with session() as db:
+        p = db.get(Project, pid)
+        anim = dict(p.data["animation"])
+        anim["effects"] = anim["effects"] + [{"type": "video_overlay", "mask": "flames", "params": {"path": "c2.mp4"}}]
+        p.data = {**p.data, "animation": anim}
+    client.post(f"/api/projects/{pid}/preview", json={"parts": ["visual"], "seconds": 5})
+    jid = claim_next()
+    assert run_one(jid) == "failed"
+    with session() as db:
+        assert "isn't drawn in this project" in db.get(Job, jid).error
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert "isn't drawn" in proj["data"]["last_error"]["error"]
+    assert proj["state"] == "IMAGE_APPROVED"  # config changed (overlay added), so the old preview is stale
+
+
+def test_failed_rebuild_without_config_change_keeps_preview(client, monkeypatch):
+    from app.services import pipeline
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = next(p["id"] for p in client.get("/api/projects").json() if p["name"] == "Desert Observatory")
+    assert client.get(f"/api/projects/{pid}").json()["state"] == "IMAGE_APPROVED"
+    # bring it back to a valid preview first (remove the overlay from the previous test)
+    p = client.get(f"/api/projects/{pid}").json()
+    anim = dict(p["data"]["animation"])
+    anim["effects"] = [e for e in anim["effects"] if e["type"] != "video_overlay"]
+    client.put(f"/api/projects/{pid}/config", json={"animation": anim})
+    client.post(f"/api/projects/{pid}/preview", json={"seconds": 5})
+    assert run_one(claim_next()) == "done"
+
+    def boom(*a, **k):
+        raise MemoryError("Unable to allocate 13.9 GiB")
+    monkeypatch.setattr(pipeline.rnd, "render_master", boom)
+    client.post(f"/api/projects/{pid}/preview", json={"parts": ["visual"], "seconds": 5})
+    assert run_one(claim_next()) == "failed"
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "PREVIEW_READY"
+    assert proj["data"]["last_error"]["error"].startswith("Not enough memory (RAM)")
