@@ -82,6 +82,9 @@ function Images({ p, images, reload }: { p: any; images: any[]; reload: () => vo
               <span>{a.width}×{a.height}</span>
               {a.width && a.width / a.height < 1.7 && <Badge tone="warn">not 16:9: will be cropped, never stretched</Badge>}
               {a.role !== "approved" && <Btn kind="primary" onClick={() => api.post(`/projects/${p.id}/images/${a.id}/approve`).then(reload)}>Approve</Btn>}
+              {a.width && a.width < 3840 && <Btn title="Sharper 1440p/4K output. Uses Real-ESRGAN if installed (see Settings), else Lanczos."
+                onClick={() => api.post(`/projects/${p.id}/images/${a.id}/upscale`, { target_width: 3840 }).then(reload)}>Upscale to 4K</Btn>}
+              {a.meta?.upscale && <Badge tone={a.meta.upscale.method.startsWith("lanczos") ? "warn" : "ok"}>upscaled: {a.meta.upscale.method.split(" ")[0]}</Badge>}
             </figcaption>
             {a.meta?.quality_note && <div className="px-2 pb-2 text-[11px] text-amber-200/80">{a.meta.quality_note}</div>}
           </figure>))}
@@ -153,7 +156,13 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
   return (
     <Card title="3 · Procedural animation (fixed camera, seamless loop)" actions={<>
       <select aria-label="Add effect" className={inputCls} onChange={(e) => { if (e.target.value) put([...anim.effects, { type: e.target.value, id: `${e.target.value}_${anim.effects.length}`, mask: null, params: {}, seed: anim.effects.length + 1 }]); e.target.value = ""; }}>
-        <option value="">+ add effect</option>{EFFECT_TYPES.map((x) => <option key={x}>{x}</option>)}</select></>}>
+        <option value="">+ add effect</option>{EFFECT_TYPES.map((x) => <option key={x}>{x}</option>)}</select>
+      <label className="text-xs">output <select aria-label="Output resolution" className={inputCls} value={p.data.render.height}
+        onChange={async (e) => { const h = +e.target.value; await api.put(`/projects/${p.id}/config`, { render: { width: Math.round(h * 16 / 9), height: h } }); reload(); }}>
+        <option value={1080}>1080p</option><option value={1440}>1440p (recommended)</option><option value={2160}>4K (slow to build)</option></select></label>
+      <label className="text-xs" title="Subtle grain against banding in dark gradients. More grain = bigger files (0.002 ≈ 2x, 0.005 ≈ 8x the size)">grain
+        <input aria-label="Film grain" type="range" min={0} max={0.01} step={0.001} defaultValue={anim.grain ?? 0}
+          onMouseUp={async (e) => { await api.put(`/projects/${p.id}/config`, { animation: { ...anim, grain: +(e.target as HTMLInputElement).value } }); reload(); }} /> {anim.grain ?? 0}</label></>}>
       <div className="grid gap-3 lg:grid-cols-2">
         <div className="flex flex-col gap-2">
           {anim.effects.map((e: any, i: number) => (
@@ -275,16 +284,21 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
 
 function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const prev = p.assets.filter((a: any) => a.kind === "preview").at(-1);
+  const quick = p.assets.filter((a: any) => a.kind === "quick_preview").at(-1);
   const mix = p.assets.filter((a: any) => a.kind === "audio_mix").at(-1);
   const loop = p.data.loop_check;
   const stale = prev && p.data.preview_hash && p.state !== "PREVIEW_READY" && !p.preview_approved;
   return (
     <Card title="5 · Representative preview" actions={<>
+      <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
+        onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual", "audio"] }).then(reload)}>Build preview (60 s)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"] }).then(reload)}>Rebuild audio only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual"] }).then(reload)}>Rebuild visuals only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"], seconds: 600 }).then(reload)} title="Check variation and loop points">Long audio check (10 min)</Btn>
       {p.state === "PREVIEW_READY" && <Btn kind="primary" onClick={() => api.post(`/projects/${p.id}/preview/approve`).then(reload)}>Approve preview</Btn>}</>}>
+      {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">Quick check (10 s, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
+        <video key={quick.id} controls loop className="w-full max-w-xl rounded" src={file(quick.path, quick.id)} /></div>}
       {prev ? <div className="grid gap-3 lg:grid-cols-3">
         <video key={prev.id} controls loop className="w-full rounded lg:col-span-2" src={file(prev.path, prev.id)} />
         <div className="flex flex-col gap-2 text-sm">

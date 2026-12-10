@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     youtube_client_secrets: Path = REPO_ROOT / "secrets" / "client_secret.json"
     youtube_token_file: Path = REPO_ROOT / "secrets" / "youtube_token.json"
     worker_poll_seconds: float = 1.0
+    realesrgan: str = ""  # path to realesrgan-ncnn-vulkan(.exe); empty = look in tools/ and on PATH
 
     @property
     def db_url(self) -> str:

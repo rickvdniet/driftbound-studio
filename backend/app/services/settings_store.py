@@ -50,7 +50,9 @@ DEFAULTS: dict[str, dict] = {
     },
     "render": {
         "default_duration_hours": 8,
-        "width": 1920, "height": 1080, "fps": 30,
+        "width": 2560, "height": 1440, "fps": 30,  # new projects: 1440p (sharper on YouTube than 1080p uploads)
+        "workers": 0,  # parallel render processes; 0 = automatic (all cores but one, limited by free RAM)
+        "grain": 0.002,  # anti-banding grain for new projects (0 = off); ~2x file size, see PRODUCTION_GUIDE
         "video_encoder": "auto",  # auto -> first tested working encoder, else libx264
         "crf": 20, "preset": "medium", "video_bitrate_kbps_estimate": 6000,
         "audio_bitrate_kbps": 192, "sample_rate": 48000,

@@ -48,7 +48,7 @@ def create_project(db: Session, concept: Concept, actor="user") -> Project:
     cfg = default_project_config(c)
     r = settings_store.get(db, "render")
     p = Project(id=pid, name=c.name, concept_id=concept.id, state="DRAFT", data={
-        "brief": c.model_dump(), "animation": cfg["animation"], "audio": cfg["audio"],
+        "brief": c.model_dump(), "animation": {**cfg["animation"], "grain": r.get("grain", 0.0)}, "audio": cfg["audio"],
         "render": {"duration_hours": c.duration_hours, "width": r["width"], "height": r["height"], "fps": r["fps"],
                    "loop_seconds": r["loop_seconds"]},
         "estimated_api_cost_eur": 0.0,
@@ -100,6 +100,18 @@ def approve_image(db: Session, project: Project, asset_id: int, note=None):
     sm.transition(db, project, "IMAGE_APPROVED", "user", f"Visual direction approved (asset {asset_id})")
 
 
+def _geometry(project: Project) -> dict:
+    r = project.data["render"]
+    return {k: r[k] for k in ("width", "height", "fps", "loop_seconds")}
+
+
+def _check_geometry(project: Project):
+    built = project.data.get("preview_render")
+    if built and built != _geometry(project):
+        raise StageError("Resolution, frame rate or loop length changed since the preview was built; "
+                         "rebuild the visuals first")
+
+
 def update_config(db: Session, project: Project, animation: dict | None = None, audio: dict | None = None,
                   render: dict | None = None):
     if animation is not None:
@@ -107,7 +119,10 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
     if audio is not None:
         _set(project, audio=audio)
     if render is not None:
+        before = _geometry(project)
         _set(project, render={**project.data["render"], **render})
+        if _geometry(project) != before and sm.valid_approval(db, project, "preview"):
+            sm.invalidate_from(db, project, "preview", "resolution/frame rate/loop length changed")
     if (animation is not None or audio is not None) and sm.valid_approval(db, project, "preview"):
         if not sm.valid_approval(db, project, "preview", sm.preview_hash(project)):
             sm.invalidate_from(db, project, "preview", "animation/audio configuration changed")
@@ -221,7 +236,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
     if "visual" in parts:
         master = d / "animations" / "masters" / f"master_{stamp}.mp4"
         info = rnd.render_master(img, anim, master, w=w, h=h, fps=fps, loop_s=loop_s, workspace=wsp.ws(), encoder=encoder,
-                                 crf=rs["crf"] - 2, preset=rs["preset"], progress=lambda f, m: ctx.progress(f * 0.7, m))
+                                 crf=rs["crf"] - 2, preset=rs["preset"], progress=lambda f, m: ctx.progress(f * 0.7, m),
+                                 workers=rs.get("workers") or None)
         ctx.progress(0.72, "checking loop boundary")
         loop = rnd.loop_check(master, img, anim, w // 2, h // 2, fps, loop_s, wsp.ws())
         result.update(master=info, loop_check=loop)
@@ -269,7 +285,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         if "visual" in parts:
             wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
                          duration_s=loop_s, width=w, height=h, codec="h264", meta={"animation": anim, "loop_check": result["loop_check"]})
-            _set(p, loop_check=result["loop_check"])
+            _set(p, loop_check=result["loop_check"], preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
         if "audio" in parts:
             for lid, path in stems:
                 wsp.register(db, path, kind="audio_layer", project_id=project_id, role="stem", provider="synth",
@@ -291,6 +307,7 @@ def approve_preview(db: Session, project: Project, note=None):
     h = sm.preview_hash(project)
     if project.data.get("preview_hash") != h:
         raise StageError("Configuration changed since the preview was built; rebuild the preview")
+    _check_geometry(project)
     sm.approve(db, project, "preview", "approved", note, h)
     sm.transition(db, project, "PREVIEW_APPROVED", "user", "Preview approved")
 
@@ -301,6 +318,7 @@ def job_render_final(ctx, project_id: str, payload: dict):
         h = sm.preview_hash(p)
         if not sm.valid_approval(db, p, "preview", h):
             raise StageError("Full renders require an approved preview of the current configuration")
+        _check_geometry(p)
         r, rs = p.data["render"], settings_store.get(db, "render")
         duration = float(payload.get("duration_s") or r["duration_hours"] * 3600)
         if duration > checks.YT_MAX_SECONDS:
@@ -542,5 +560,63 @@ def approve_publication(db: Session, p: Project, mode: str, publish_at: str | No
     sm.transition(db, p, "SCHEDULED" if mode == "schedule" else "PUBLISHED", note=mode)
 
 
+def job_quick_preview(ctx, project_id: str, payload: dict):
+    """10-second check at half resolution: effects + sound, ~1 minute. Changes no state or approvals."""
+    seconds = float(payload.get("seconds", 10))
+    with session() as db:
+        p = db.get(Project, project_id)
+        img = _image_path(db, p)
+        r, rs = p.data["render"], settings_store.get(db, "render")
+        profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
+        anim, audio_cfg = p.data["animation"], p.data["audio"]
+        gain = _audio_gain(db, p, rs["sample_rate"], profile, wsp.project_dir(project_id) / "audio" / "mixes" / "_measure.wav")
+    d = wsp.project_dir(project_id)
+    w, h = r["width"] // 4 * 2, r["height"] // 4 * 2
+    fps, loop_s = r["fps"], r["loop_seconds"]
+    n = int(seconds * fps)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    video = d / "previews" / f"quick_video_{stamp}.mp4"
+    frames = rnd.iter_frames_parallel(img, anim, w, h, fps, loop_s, wsp.ws(), rnd.auto_workers(w, h, rs.get("workers") or None),
+                                      n_frames=n)
+    rnd.encode_frames(frames, video, w=w, h=h, fps=fps, total=n, encoder="libx264", crf=23, preset="veryfast",
+                      progress=lambda f, m: ctx.progress(f * 0.85, m))
+    wav = rnd.audio_to_wav(dict(audio_cfg, master_gain_db=gain, fade_out_s=0), seconds, d / "audio" / "mixes" / f"quick_{stamp}.wav",
+                           48000, profile, profile["true_peak_db"] - LIMITER_HEADROOM_DB)
+    out = rnd.mux_preview(video, wav, d / "previews" / f"quick_{stamp}.mp4", seconds)
+    for tmp in (video, wav):
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    with session() as db:
+        for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "quick_preview")):
+            _try_delete_file(old.path)
+            db.delete(old)
+        a = wsp.register(db, out, kind="quick_preview", project_id=project_id, provider="driftbound", duration_s=seconds,
+                         width=w, height=h)
+    return {"asset_id": a.id, "seconds": seconds}
+
+
+def job_upscale_image(ctx, project_id: str, payload: dict):
+    """Upscale an image candidate for sharp 1440p/4K output (Real-ESRGAN if installed, else Lanczos)."""
+    from app.media import upscale
+    with session() as db:
+        src = db.get(Asset, int(payload["asset_id"]))
+        if not src or src.project_id != project_id or src.kind != "image":
+            raise StageError("Image not found in this project")
+        src_path, lic, commercial, prov, meta = wsp.resolve(src.path), dict(src.license or {}), src.commercial_ok, src.provider, dict(src.meta or {})
+        src_id = src.id
+    ctx.progress(0.1, "upscaling (Real-ESRGAN can take a minute)")
+    out = wsp.project_dir(project_id) / "images" / "candidates" / f"{src_path.stem}_up{int(payload.get('target_width', 3840))}.png"
+    info = upscale.upscale(src_path, out, int(payload.get("target_width", 3840)))
+    with session() as db:
+        a = wsp.register(db, out, kind="image", project_id=project_id, role="candidate", provider=prov,
+                         model=info["method"], license=lic, commercial_ok=commercial,
+                         meta={**{k: v for k, v in meta.items() if k in ("suggested_masks", "realistic")},
+                               "upscaled_from": src_id, "upscale": info})
+    return {"asset_id": a.id, **info}
+
+
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
+         "quick_preview": job_quick_preview, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}

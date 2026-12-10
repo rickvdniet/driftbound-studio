@@ -34,6 +34,28 @@ All effects also take `intensity`, `seed` and `mask`.
 The loop check compares the frame-to-frame difference across the loop boundary with the normal difference. A ratio
 around 1.0 means seamless. Inspect the boundary yourself in the preview player too, since it loops.
 
+## Visual quality: resolution, upscaling, grain
+- **Output resolution** (section 3 → "output"): 1080p, **1440p (default for new projects)**, or 4K. YouTube
+  serves 1440p/4K uploads with better codecs, so they look sharper even to 1080p viewers. Cost: master build time
+  grows with pixels (1440p ≈ 1.8x, 4K ≈ 4x of 1080p). Final assembly time hardly changes (stream copy).
+- **Upscale the image first** ("Upscale to 4K" on the image, then approve the upscaled copy). A 1672 px image
+  stretched to 2560/3840 px looks soft. Real-ESRGAN gives real detail; the Lanczos fallback only enlarges.
+- **Grain against banding** (section 3 → "grain"): dark gradients (night skies, shadows) get "stair steps" after
+  YouTube compression. Light grain breaks them up. It costs bits (measured, 8 h at 1080p, calm space scene):
+
+  | grain | bitrate | 8 h file |
+  |---|---|---|
+  | 0 | 0.9 Mbit/s | ~3 GB |
+  | **0.002 (default)** | 1.8 Mbit/s | ~6 GB |
+  | 0.003 | 3.5 Mbit/s | ~13 GB |
+  | 0.005 | 7.2 Mbit/s | ~26 GB |
+
+  1440p is ~1.5–1.8x these sizes. Peak bitrate is capped per resolution (1080p 8, 1440p 12, 4K 20 Mbit/s).
+- **Quick check** (section 5): 10 s at half resolution in about a minute, effects and sound, to iterate before
+  the full build. It is not approvable and changes nothing.
+- **Parallel rendering**: masters render on all CPU cores but one (limited by free RAM; `render.workers` in
+  Settings overrides it). Output is bit-identical to single-core rendering.
+
 ## Audio synthesis & mixing
 Generators (`backend/app/media/synthesis/generators.py`), each seeded and streamed in 1 s chunks:
 `noise` (white/pink/brown), `hum` (drifting harmonics + noise, spaceship/mechanical), `ventilation`, `wind` (sweeping

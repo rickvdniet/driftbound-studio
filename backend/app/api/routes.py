@@ -440,6 +440,27 @@ async def import_audio(pid: str, file: UploadFile = File(...), license: str = Fo
     return {"asset": ser(a), "evaluation": ev}
 
 
+@api.post("/projects/{pid}/images/{aid}/upscale")
+def upscale_image(pid: str, aid: int, body: dict, db: Session = DB):
+    project_or_404(db, pid)
+    return _job(db, "upscale_image", pid, {"asset_id": aid, "target_width": int(body.get("target_width", 3840))})
+
+
+@api.post("/projects/{pid}/quick-preview")
+def quick_preview(pid: str, db: Session = DB):
+    p = project_or_404(db, pid)
+    if not p.data.get("approved_image_asset_id"):
+        raise HTTPException(400, "Approve an image first")
+    return _job(db, "quick_preview", pid, {"seconds": 10})
+
+
+@api.get("/upscaler")
+def upscaler():
+    from app.media.upscale import find_realesrgan
+    b = find_realesrgan()
+    return {"realesrgan": str(b) if b else None}
+
+
 @api.post("/projects/{pid}/images/{aid}/approve")
 def approve_image(pid: str, aid: int, db: Session = DB):
     p = project_or_404(db, pid)

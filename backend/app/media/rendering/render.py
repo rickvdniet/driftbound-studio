@@ -59,15 +59,115 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
     return effects
 
 
+GRAIN_SIGMA = 1.4
+GRAIN_NORM = 2 * np.sqrt(np.pi) * GRAIN_SIGMA  # std of blurred unit white noise is 1 / (2 sqrt(pi) sigma)
+
+
+def _grain_and_quantize(fr: np.ndarray, f: int, amount: float, seed: int) -> np.ndarray:
+    """Anti-banding: soft luminance grain (stronger in dark areas, where banding shows) plus triangular dither
+    at the 8-bit step. Seeded per frame index, so renders are reproducible and parallel == serial."""
+    h, w = fr.shape[:2]
+    rng = np.random.default_rng((seed * 1_000_003 + f) & 0xFFFFFFFF)
+    g = rng.standard_normal((h, w), dtype=np.float32)
+    # Coarse grain (~3 px): cheap for the encoder (small files) and it survives YouTube's re-encode, unlike
+    # pixel-level noise. Factor restores std ~1 after the blur.
+    g = cv2.GaussianBlur(g, (0, 0), GRAIN_SIGMA) * GRAIN_NORM
+    luma = fr.mean(axis=2)
+    fr = fr + (g * amount * (1.0 - 0.7 * np.clip(luma, 0, 1)))[..., None]
+    return np.clip(fr * 255 + 0.5, 0, 255).astype(np.uint8)
+
+
+def compose_frame(base, effects, f: int, T: int, anim: dict) -> np.ndarray:
+    """One output frame. Single code path for serial previews, parallel workers and loop checks."""
+    fr = base.copy()
+    for e in effects:
+        fr = e(fr, f % T)
+    grain = float(anim.get("grain", 0.0))
+    if grain > 0:
+        return _grain_and_quantize(fr, f % T, grain, int(anim.get("grain_seed", 1)))
+    return np.clip(fr * 255 + 0.5, 0, 255).astype(np.uint8)
+
+
 def frame_iter(image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path, frames=None):
     base = fit_image(image_path, w, h, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
     T = int(round(loop_s * fps))
     effects = build_effects(base, anim, w, h, T, fps, workspace)
     for f in (frames if frames is not None else range(T)):
-        fr = base.copy()
-        for e in effects:
-            fr = e(fr, f % T)
-        yield np.clip(fr * 255 + 0.5, 0, 255).astype(np.uint8)
+        yield compose_frame(base, effects, f, T, anim)
+
+
+# ---------------------------------------------------------------- parallel rendering (one process per CPU core)
+
+_W: dict = {}
+
+
+def _worker_init(image_path, anim, w, h, fps, loop_s, workspace):
+    # An exception here would only surface as "BrokenProcessPool"; keep it and re-raise it per task instead,
+    # so the user sees the real cause (e.g. "mask 'flames' isn't drawn in this project").
+    try:
+        base = fit_image(Path(image_path), w, h, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
+        T = int(round(loop_s * fps))
+        _W.update(base=base, effects=build_effects(base, anim, w, h, T, fps, Path(workspace)), T=T, anim=anim)
+    except Exception as e:  # noqa: BLE001
+        _W["init_error"] = e
+
+
+def _worker_frames(rng: tuple[int, int]) -> np.ndarray:
+    if "init_error" in _W:
+        raise _W["init_error"]
+    return np.stack([compose_frame(_W["base"], _W["effects"], f, _W["T"], _W["anim"]) for f in range(*rng)])
+
+
+def auto_workers(w: int, h: int, requested: int | None = None) -> int:
+    """Use all cores but one, limited by free RAM (each worker holds a few full-resolution float frames)."""
+    import os
+
+    import psutil
+    if requested and requested > 0:
+        return requested
+    per_worker = w * h * 3 * 4 * 14 + 350e6
+    by_ram = int(psutil.virtual_memory().available * 0.6 // per_worker)
+    return max(1, min((os.cpu_count() or 2) - 1, by_ram, 8))
+
+
+def iter_frames_parallel(image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path,
+                         workers: int, batch: int = 6, n_frames: int | None = None):
+    """Yield the T loop frames in order, computed by `workers` processes. Identical to frame_iter's output.
+
+    At most 2 batches per worker are in flight, so memory stays bounded even when the encoder is slower than
+    the workers. A crashed worker raises BrokenProcessPool instead of hanging."""
+    import multiprocessing as mp
+    from collections import deque
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    T = int(round(loop_s * fps))
+    N = T if n_frames is None else n_frames
+    if workers <= 1:
+        yield from frame_iter(image_path, anim, w, h, fps, loop_s, workspace, frames=range(N))
+        return
+    ranges = iter([(i, min(N, i + batch)) for i in range(0, N, batch)])
+    ex = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_worker_init,
+                             initargs=(str(image_path), anim, w, h, fps, loop_s, str(workspace)))
+    pending = deque()
+    try:
+        for r in ranges:
+            pending.append(ex.submit(_worker_frames, r))
+            if len(pending) >= workers * 2:
+                break
+        while pending:
+            try:
+                frames = pending.popleft().result()
+            except BrokenProcessPool as e:
+                raise RuntimeError("A render worker process crashed (often: not enough memory). "
+                                   "Close other programs or lower render.workers in Settings.") from e
+            nxt = next(ranges, None)
+            if nxt:
+                pending.append(ex.submit(_worker_frames, nxt))
+            yield from frames
+    finally:
+        for f in pending:
+            f.cancel()
+        ex.shutdown(wait=True, cancel_futures=True)
 
 
 def pick_encoder(preferred: str = "auto") -> str:
@@ -79,22 +179,20 @@ def pick_encoder(preferred: str = "auto") -> str:
     return "libx264"
 
 
-def render_master(image_path: Path, anim: dict, out: Path, *, w: int, h: int, fps: int, loop_s: float,
-                  workspace: Path, encoder="libx264", crf=18, preset="medium", progress: Progress | None = None) -> dict:
-    """Render one seamless loop (T frames) as an H.264 master with closed GOPs (safe for stream-copy looping)."""
-    T = int(round(loop_s * fps))
+def encode_frames(frames, out: Path, *, w: int, h: int, fps: int, total: int, encoder="libx264", crf=18,
+                  preset="medium", progress: Progress | None = None, label="frame") -> float:
+    """Pipe uint8 BGR frames straight into the encoder (no frame list in memory). Returns seconds taken."""
     cmd = [get_settings().ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-           "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", *ff.video_encoder_args(encoder, crf, preset, fps),
+           "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", *ff.video_encoder_args(encoder, crf, preset, fps, h),
            "-movflags", "+faststart", "-an", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     t0 = time.time()
     try:
-        for i, fr in enumerate(frame_iter(image_path, anim, w, h, fps, loop_s, workspace)):
+        for i, fr in enumerate(frames):
             proc.stdin.write(fr.tobytes())
             if progress and i % max(1, fps) == 0:
                 el = time.time() - t0
-                eta = el / (i + 1) * (T - i - 1)
-                progress((i + 1) / T, f"visual master frame {i + 1}/{T}, ~{eta:.0f}s left")
+                progress((i + 1) / total, f"{label} {i + 1}/{total}, ~{el / (i + 1) * (total - i - 1):.0f}s left")
         proc.stdin.close()
         err = proc.stderr.read().decode()
         if proc.wait() != 0:
@@ -107,7 +205,20 @@ def render_master(image_path: Path, anim: dict, out: Path, *, w: int, h: int, fp
         except OSError:
             pass
         raise
-    return {"frames": T, "seconds": time.time() - t0, "encoder": encoder}
+    return time.time() - t0
+
+
+def render_master(image_path: Path, anim: dict, out: Path, *, w: int, h: int, fps: int, loop_s: float,
+                  workspace: Path, encoder="libx264", crf=18, preset="medium", progress: Progress | None = None,
+                  workers: int | None = 1) -> dict:
+    """Render one seamless loop (T frames) as an H.264 master with closed GOPs (safe for stream-copy looping).
+    workers=None: automatic (all cores but one, limited by free RAM)."""
+    T = int(round(loop_s * fps))
+    workers = auto_workers(w, h, workers) if workers is None else max(1, workers)
+    secs = encode_frames(iter_frames_parallel(image_path, anim, w, h, fps, loop_s, workspace, workers), out,
+                         w=w, h=h, fps=fps, total=T, encoder=encoder, crf=crf, preset=preset, progress=progress,
+                         label=f"visual master ({workers} workers) frame")
+    return {"frames": T, "seconds": secs, "encoder": encoder, "workers": workers}
 
 
 def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path) -> dict:

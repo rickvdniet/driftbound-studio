@@ -82,11 +82,23 @@ Needs a GPU for practical speed (NVIDIA ≥ 8 GB VRAM, or Apple Silicon with pat
 4. Paste the JSON into Settings → Providers → `comfyui_workflow`, and set `"image": "comfyui"`.
 Upscaling: Real-ESRGAN x4plus (BSD-3-Clause) inside the same workflow is the recommended path.
 
-## 6. Relocating the workspace
+## 6. Image upscaling (recommended): Real-ESRGAN
+ChatGPT/Midjourney images are ~1500–1700 px wide; 1440p/4K output needs more. The "Upscale to 4K" button on an
+image uses Real-ESRGAN when it is installed (BSD-3-Clause, runs on any Vulkan GPU, including Intel Iris Xe), and
+otherwise falls back to Lanczos + light sharpening (labeled "lanczos" on the image; noticeably softer).
+
+1. Open the Real-ESRGAN GitHub page (github.com/xinntao/Real-ESRGAN) → Releases, and download the newest
+   `realesrgan-ncnn-vulkan-…-windows.zip` (macOS/Linux zips are there too).
+2. Unzip it into `driftbound-studio\tools\realesrgan\` (so the `.exe` and the `models` folder sit there).
+   `tools/` is git-ignored.
+3. Restart the app. The app finds it automatically (or set `DRIFTBOUND_REALESRGAN` to the .exe path in `.env`).
+4. Upscaling a 1672 px image takes roughly 30–90 s on integrated graphics.
+
+## 7. Relocating the workspace
 Set `DRIFTBOUND_WORKSPACE=/big/disk/driftbound` in `.env`, stop the app, move the folder, then start again. Paths in
 the database are workspace-relative.
 
-## 7. Hardware acceleration
+## 8. Hardware acceleration
 The render settings default to `"video_encoder": "auto"`, which picks the first *working* of NVENC, Quick Sync, VideoToolbox
 or AMF, and otherwise libx264. For long videos the encoder matters less than you might expect: the visual master
 (1–5 min) is encoded once and then stream-copied for the full duration.

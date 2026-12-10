@@ -418,3 +418,80 @@ def test_failed_rebuild_without_config_change_keeps_preview(client, monkeypatch)
     proj = client.get(f"/api/projects/{pid}").json()
     assert proj["state"] == "PREVIEW_READY"
     assert proj["data"]["last_error"]["error"].startswith("Not enough memory (RAM)")
+
+
+# ---------------------------------------------------------------- quality round 1
+
+def test_parallel_render_equals_serial_with_grain_and_loops(ws):
+    import cv2
+    from app.media.rendering.render import frame_iter, iter_frames_parallel, loop_check
+    img = ws / "q1.png"
+    cv2.imwrite(str(img), (np.random.default_rng(4).uniform(0, 255, (180, 320, 3))).astype(np.uint8))
+    anim = {"grain": 0.008, "effects": [{"type": "particles", "params": {"kind": "snow", "count": 80}},
+                                        {"type": "glow", "params": {"kind": "fire"}}]}
+    a = np.stack(list(frame_iter(img, anim, 320, 180, 12, 3, ws)))
+    b = np.stack(list(iter_frames_parallel(img, anim, 320, 180, 12, 3, ws, workers=2, batch=5)))
+    assert np.array_equal(a, b)
+    assert loop_check(None, img, anim, 320, 180, 12, 3, ws)["seamless"]
+    # grain is reproducible and actually present
+    c = np.stack(list(frame_iter(img, {**anim, "grain": 0.0}, 320, 180, 12, 3, ws)))
+    assert np.array_equal(a, np.stack(list(frame_iter(img, anim, 320, 180, 12, 3, ws))))
+    assert 0.3 < np.abs(a.astype(int) - c).mean() < 4
+
+
+def test_bitrate_caps_by_resolution():
+    from app.media.rendering.ffmpeg import video_encoder_args
+    args = video_encoder_args("libx264", 18, "medium", 30, 2160)
+    assert args[args.index("-maxrate") + 1] == "20000k"
+    args = video_encoder_args("libx264", 18, "medium", 30, 1440)
+    assert args[args.index("-maxrate") + 1] == "12000k"
+
+
+def test_upscale_fallback_and_realesrgan_command(ws, tmp_path):
+    import cv2
+    import stat
+    from app.config.settings import get_settings
+    from app.media import upscale
+    src = ws / "small.png"
+    cv2.imwrite(str(src), (np.random.default_rng(6).uniform(0, 255, (90, 160, 3))).astype(np.uint8))
+    info = upscale.upscale(src, ws / "big.png", 640)
+    assert cv2.imread(str(ws / "big.png")).shape[:2] == (360, 640) and info["method"].startswith("lanczos")
+    # fake Real-ESRGAN binary: verifies the command line and produces a 4x image
+    fake = tmp_path / "realesrgan-ncnn-vulkan"
+    fake.write_text("#!" + __import__("sys").executable + "\n"
+                    "import sys, cv2\na = sys.argv\ni, o = a[a.index('-i') + 1], a[a.index('-o') + 1]\n"
+                    "assert a[a.index('-n') + 1] == 'realesrgan-x4plus' and a[a.index('-s') + 1] == '4'\n"
+                    "im = cv2.imread(i); cv2.imwrite(o, cv2.resize(im, (im.shape[1] * 4, im.shape[0] * 4)))\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    s = get_settings()
+    old = s.realesrgan
+    s.realesrgan = str(fake)
+    try:
+        info = upscale.upscale(src, ws / "big2.png", 480)
+    finally:
+        s.realesrgan = old
+    assert info["method"].startswith("realesrgan-x4plus") and cv2.imread(str(ws / "big2.png")).shape[:2] == (270, 480)
+
+
+def test_quick_preview_upscale_job_and_resolution_guard(client):
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = next(p["id"] for p in client.get("/api/projects").json() if p["name"] == "Desert Observatory")
+    proj = client.get(f"/api/projects/{pid}").json()
+    state_before = proj["state"]
+    assert client.post(f"/api/projects/{pid}/quick-preview").status_code == 200
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    q = [a for a in proj["assets"] if a["kind"] == "quick_preview"]
+    assert len(q) == 1 and q[0]["duration_s"] == 10 and proj["state"] == state_before
+    # upscale job creates a new candidate with provenance
+    img = next(a for a in proj["assets"] if a["kind"] == "image" and a["role"] == "approved")
+    client.post(f"/api/projects/{pid}/images/{img['id']}/upscale", json={"target_width": 3840})
+    assert run_one(claim_next()) == "done"
+    up = [a for a in client.get(f"/api/projects/{pid}").json()["assets"] if (a["meta"] or {}).get("upscaled_from") == img["id"]]
+    assert up and up[0]["width"] == 3840 and up[0]["role"] == "candidate"
+    # changing the resolution after a preview was built blocks approval until rebuilt
+    if proj["state"] == "PREVIEW_READY":
+        client.put(f"/api/projects/{pid}/config", json={"render": {"width": 384, "height": 216}})
+        r = client.post(f"/api/projects/{pid}/preview/approve")
+        assert r.status_code == 400 and "Resolution" in r.text

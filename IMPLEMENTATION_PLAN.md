@@ -100,7 +100,7 @@ Memory stayed flat during the 8 h assembly (worker ≈170 MB RSS, FFmpeg ≈66 M
 Prioritized after real use on a Windows laptop (i7-11370H, 4 cores, no dedicated GPU). Not started yet.
 
 ### High impact
-1. **Faster preview builds** (~1 h). A 60 s 1080p master takes 25–30 min on the laptop. Render frames in parallel
+1. ✅ **Done (quality round 1)** — **Faster preview builds** (~1 h). A 60 s 1080p master takes 25–30 min on the laptop. Render frames in parallel
    across all CPU cores (~3x), and add a "quick preview" (10 s at half resolution, ~1 min) to check effects before
    building the full 60 s master.
 2. **Clean stop/restart** (~30 min). Ctrl+C needed twice (uvicorn waits for the dashboard's SSE connection),
@@ -122,3 +122,18 @@ Prioritized after real use on a Windows laptop (i7-11370H, 4 cores, no dedicated
    planet in the window = stars count 0 (new stars land on the planet) and no space_clouds.
 9. **Mock upload button**: label "Test mode: nothing is uploaded" or hide it until YouTube OAuth is connected.
 10. **Weekly competitor snapshots** so "measured recent views/day" fills in instead of lifetime averages only.
+
+
+## Quality round 1 (done)
+- Parallel master rendering (ProcessPoolExecutor, bounded in-flight frames, worker start-up errors surfaced):
+  bit-identical to serial; 2.2x faster at 1080p with 3 workers on the 4-core build machine.
+- Quick check: 10 s at half resolution, no state change.
+- Output resolution per project (1080p / 1440p default for new projects / 4K); changing it after a preview was
+  built requires a rebuild before approval or rendering.
+- "Upscale to 4K": Real-ESRGAN ncnn (if installed in tools/) or Lanczos fallback; result is a new candidate
+  image with provenance (upscaled_from, method).
+- Coarse anti-banding grain per project (default 0.002 for new projects; measured file-size impact in
+  docs/PRODUCTION_GUIDE.md) and per-resolution peak-bitrate caps on masters.
+- Next (round 2): light that follows the fire clip, particle depth layers, clip/sound library, multi-recording
+  shuffle, 2–5 min visual loops. Round 3: hiss/rumble/repetition audio checks, banding/motion visual checks,
+  review screen.
