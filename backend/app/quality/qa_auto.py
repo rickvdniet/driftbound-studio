@@ -125,6 +125,15 @@ def _region(e, w, h, pad=4):
     return max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
 
 
+def _dist_to_region(e, r, w, h) -> float:
+    er = _region(e, w, h, pad=0)
+    if er is None:
+        return 1e9
+    dx = max(er[0] - r[2], r[0] - er[2], 0)
+    dy = max(er[1] - r[3], r[1] - er[3], 0)
+    return float(np.hypot(dx, dy))
+
+
 def _crop(fr, r):
     x0, y0, x1, y1 = r
     return fr[y0:y1, x0:x1].astype(np.float32)
@@ -136,7 +145,22 @@ def _full_mask(e) -> bool:
 
 def _spills_light(e) -> bool:
     c = getattr(e, "cfg", {}) or {}
-    return c.get("type") == "glow"  # fire/candle/ambient light is meant to spill around its mask
+    # fire/candle light is meant to spill around its mask; an ambient glow stays inside its mask
+    return c.get("type") == "glow" and (c.get("params") or {}).get("kind", "fire") != "ambient"
+
+
+def _is_light(e) -> bool:
+    return ((getattr(e, "cfg", {}) or {}).get("type")) == "glow"
+
+
+def _worst_static_region(diff: np.ndarray, still: np.ndarray, limit: float):
+    """Bounding box (x0, y0, x1, y1) of the changed area around the largest change outside all effect areas."""
+    d = np.where(still, diff, 0)
+    y, x = np.unravel_index(int(np.argmax(d)), d.shape)
+    hot = (d > max(limit / 2, 0.5)).astype(np.uint8)
+    n, lab = cv2.connectedComponents(cv2.dilate(hot, np.ones((7, 7), np.uint8)))
+    ys, xs = np.nonzero(lab == lab[y, x]) if n > 1 and lab[y, x] else (np.array([y]), np.array([x]))
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1, float(d[y, x])
 
 
 def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Path, polygons_by_mask: dict) -> dict:
@@ -305,7 +329,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
 
     # 6. static areas stay static (outside every effect area)
     # Frame-wide light (ambient glow) legitimately changes everything a little; measure motion without it.
-    light_only = [e for e in effects if _full_mask(e) and _spills_light(e)]
+    light_only = [e for e in effects if _full_mask(e) and _is_light(e)]
     movers = [e for e in effects if e not in light_only]
     if any(_full_mask(e) for e in movers):
         items.append(_item("static", "Areas without effects stay still", "n/a", None, None,
@@ -319,10 +343,27 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
             if r:
                 union[r[1]:r[3], r[0]:r[2]] = 1
         still = union == 0
-        worst = max(float(np.abs(full[f] - full[samples[0]]).max(axis=2)[still].max(initial=0)) for f in samples)
+        diffs = {f: np.abs(full[f] - full[samples[0]]).max(axis=2) for f in samples}
+        wf = max(samples, key=lambda f: float(diffs[f][still].max(initial=0)))
+        worst = float(diffs[wf][still].max(initial=0))
+        detail = "measured without frame-wide light effects" if light_only else None
+        if worst > STATIC_MAX:
+            x0, y0, x1, y1, _ = _worst_static_region(diffs[wf], still, STATIC_MAX)
+            near = min(movers, key=lambda e: _dist_to_region(e, (x0, y0, x1, y1), W, H), default=None)
+            where = (f"worst area x {x0 / W:.2f}-{x1 / W:.2f}, y {y0 / H:.2f}-{y1 / H:.2f} of the frame "
+                     f"at t={wf / fps:.1f} s" + (f"; nearest effect: {_name(near)}" if near is not None else ""))
+            detail = where + ("; " + detail if detail else "")
+            pad = 24
+            cx0, cy0, cx1, cy1 = max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)
+            c = full[wf][cy0:cy1, cx0:cx1].astype(np.uint8).copy()
+            cv2.rectangle(c, (x0 - cx0, y0 - cy0), (x1 - cx0 - 1, y1 - cy0 - 1), (0, 0, 255), 1)
+            s = 240 / max(c.shape[:2])
+            c = cv2.resize(c, (max(1, int(c.shape[1] * s)), max(1, int(c.shape[0] * s))), interpolation=cv2.INTER_NEAREST)
+            path = out_dir / "qa_static_worst.jpg"
+            cv2.imwrite(str(path), c, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            crops.append({"effect": "static: worst area", "path": path, "t": round(wf / fps, 1)})
         items.append(_item("static", "Areas without effects stay still", "pass" if worst <= STATIC_MAX else "fail",
-                           round(worst, 2), f"<= {STATIC_MAX} (0-255)",
-                           "measured without frame-wide light effects" if light_only else None, blocking=True))
+                           round(worst, 2), f"<= {STATIC_MAX} (0-255)", detail, blocking=True))
 
     # 7. mask sanity: shapes vs polygons (feather merging neighbours)
     for e in effects:

@@ -601,7 +601,8 @@ def test_qa_detects_loop_pop_leak_and_static_change(ws, monkeypatch):
     assert _find(res, "Seamless loop: bad")[0]["status"] == "fail" and _find(res, "Seamless loop: bad")[0]["blocking"]
     assert _find(res, "Stays inside its mask: leak")[0]["status"] == "fail"
     assert _find(res, "Areas without effects stay still")[0]["status"] == "fail"
-    assert len(res["crops"]) == 2
+    assert len([c for c in res["crops"] if not c["effect"].startswith("static")]) == 2
+    assert any(c["effect"] == "static: worst area" for c in res["crops"])  # the static failure shows where
 
 
 def test_qa_invisible_and_detached_plume(ws):
@@ -1004,3 +1005,196 @@ def test_sway_setup_tool_replaces_tree_shimmer_and_measures(ws, monkeypatch, cap
     assert d["scene"]["wind"]["direction"] == [1.0, 0.0] and d["scene"]["wind"]["strength"] == pytest.approx(0.028)
     assert d["audio"]["layers"][0]["params"]["gust_source"] == "scene"
     assert d["scene"]["wind"]["gusts"]["rate"] == 0.1
+
+
+# ---------------------------------------------------------------- production-run fixes (Dec 2026)
+
+def _small_project(client, concept_name):
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    c = next(x for x in client.get("/api/concepts").json() if x["name"] == concept_name)
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    client.put(f"/api/projects/{pid}/config", json={"render": {"width": 320, "height": 180, "loop_seconds": 4, "fps": 12}})
+    client.post(f"/api/projects/{pid}/images/generate", json={"provider": "procedural", "count": 1})
+    run_one(claim_next())
+    img = next(a for a in client.get(f"/api/projects/{pid}").json()["assets"] if a["kind"] == "image")
+    client.post(f"/api/projects/{pid}/images/{img['id']}/approve")
+    return pid
+
+
+def test_partial_builds_keep_each_master_and_a_second_build_can_wait(client):
+    from app.models import Job
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    client.post(f"/api/projects/{pid}/preview", json={"parts": ["visual"], "seconds": 4})
+    first = claim_next()  # now running
+    r = client.post(f"/api/projects/{pid}/preview", json={"parts": ["audio"], "seconds": 4})
+    assert r.status_code == 200 and r.json()["queued_after"] == first  # waits behind the running build
+    assert client.post(f"/api/projects/{pid}/preview", json={}).status_code == 409  # only one may wait
+    assert run_one(first) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    with session() as db:
+        res = db.get(Job, first).result
+    assert res["partial"] and "audio" in res["missing"] and proj["state"] == "IMAGE_APPROVED"
+    assert [a for a in proj["assets"] if a["kind"] == "visual_master"]  # the rendered master was kept
+    assert run_one(claim_next()) == "done"  # the audio build now finds the kept master and makes the preview
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "PREVIEW_READY" and [a for a in proj["assets"] if a["kind"] == "preview"]
+
+
+def test_text_files_are_written_as_utf8():
+    from pathlib import Path
+    import ast
+    bad = []
+    for f in Path("app").rglob("*.py"):
+        for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            kws = {k.arg for k in node.keywords}
+            text_mode = name == "open" and any(isinstance(a, ast.Constant) and isinstance(a.value, str) and "w" in a.value
+                                               and "b" not in a.value for a in node.args[1:2])
+            if (name in ("write_text", "read_text") or text_mode) and "encoding" not in kws:
+                bad.append(f"{f}:{node.lineno}")
+    assert not bad, bad  # Windows defaults to cp1252: emoji in a description crashed the export
+
+
+def test_unexpected_errors_return_a_readable_message():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    def boom():
+        raise RuntimeError("emoji 🔥 broke something")
+    app.add_api_route("/api/_boom_test", boom)
+    app.router.routes.insert(0, app.router.routes.pop())  # before the SPA catch-all
+    r = TestClient(app, raise_server_exceptions=False).get("/api/_boom_test")
+    assert r.status_code == 500 and "RuntimeError: emoji 🔥 broke something" in r.json()["detail"]
+
+
+def test_file_layer_segments_speed_ride_and_recording_issues():
+    from app.media.mixing.mixer import _resample_speed, join_segments, level_ride
+    from app.quality.audio_check import recording_issues
+    sr = 8000
+    rng = np.random.default_rng(1)
+    y = rng.normal(0, 0.1, 60 * sr)
+    for t in (10.0, 20.0):  # clunks
+        y[int(t * sr):int(t * sr) + 160] += 1.5
+    y[30 * sr:35 * sr] *= 0.05  # quiet stretch
+    y[50 * sr:] *= np.linspace(1, 0.01, 10 * sr)  # fade-out at the end
+    iss = recording_issues(y, sr)
+    assert [round(t) for t in iss["transients"]] == [10, 20], iss
+    assert iss["quiet"] and 29.5 <= iss["quiet"][0][0] <= 31 and 34 <= iss["quiet"][0][1] <= 35.5
+    assert iss["fade_out"] is not None
+    clean = recording_issues(y, sr, segments=[[0, 9], [11, 19], [36, 48]])
+    assert clean == {"transients": [], "quiet": [], "fade_out": None}
+    st = np.stack([y, y], axis=1)
+    j = join_segments(st, sr, [[0, 9], [11, 19, 1.02]], crossfade_s=0.5)
+    assert abs(len(j) - (9 * sr + 8 * sr / 1.02 - 0.5 * sr)) < 50
+    assert len(_resample_speed(st[:sr], 0.98)) == pytest.approx(sr / 0.98, abs=2)
+    loud = np.concatenate([st[:10 * sr] * 0.2, st[:10 * sr]])
+    ridden = level_ride(loud, sr, 3.0)
+    g = ridden[np.abs(loud) > 1e-6] / loud[np.abs(loud) > 1e-6]
+    assert g.max() <= 10 ** (3 / 20) + 1e-6 and g.min() >= 10 ** (-3 / 20) - 1e-6
+
+
+def test_static_check_points_at_the_worst_area_and_ambient_glow_stays_in_its_mask(ws, monkeypatch):
+    from app.media.animation import effects as eff
+
+    class Stray(eff.Effect):  # flickers a small patch far outside its mask
+        def __call__(self, frame, f):
+            out = frame.copy()
+            h, w = out.shape[:2]
+            out[int(h * 0.83):int(h * 0.92), int(w * 0.87):int(w * 0.94)] += 0.05 * np.sin(eff.TAU * f / self.T)
+            return out
+
+    monkeypatch.setitem(eff.EFFECTS, "stray", Stray)
+    res = _qa(ws, [{"type": "stray", "id": "stray", "mask": {"rect": [0.05, 0.05, 0.2, 0.2], "feather": 0}}],
+              tmpname="qa_static")
+    st = _find(res, "Areas without effects stay still")[0]
+    assert st["status"] == "fail" and "worst area x 0.8" in st["detail"] and "y 0.8" in st["detail"], st
+    assert any(c["effect"] == "static: worst area" and c["path"].exists() for c in res["crops"])
+    # a masked ambient glow changes nothing outside its mask, and is checked like any other effect
+    res = _qa(ws, [{"type": "glow", "id": "room", "mask": {"rect": [0.3, 0.3, 0.6, 0.7], "feather": 0},
+                    "params": {"kind": "ambient", "amount": 0.2}}], tmpname="qa_amb")
+    assert _find(res, "Stays inside its mask: room")[0]["status"] == "pass"
+    assert _find(res, "Areas without effects stay still")[0]["status"] == "pass"
+
+
+def test_particles_follow_the_scene_wind_direction():
+    from app.media.animation.effects import Particles
+    h, w = 180, 320
+    mk = lambda p: Particles(w, h, 120, 10, p, np.ones((h, w), np.float32), 3, np.zeros((h, w, 3), np.float32))
+    p = {"kind": "snow", "count": 40, "wind": 0.3, "units": "frac"}
+    assert mk(p).wind_k.max() > 0  # + = to the right
+    left = {"_scene": {"wind": {"direction": [-1, 0], "strength": 0.03}}}
+    assert mk({**p, **left}).wind_k.max() <= 0 and mk({**p, **left}).wind_k.min() < 0
+    assert mk({**p, **left, "wind_source": "own"}).wind_k.max() > 0
+
+
+def test_upscale_gives_exact_16_9_sizes():
+    import cv2
+    from app.media.upscale import _resize_to_width, target_size
+    assert target_size(1920, 1080, 3840) == (3840, 2160)
+    assert target_size(1376, 768, 3840) == (3840, 2160)  # 1.7917: would round to 3840x2143
+    img = np.zeros((768, 1376, 3), np.uint8)
+    assert _resize_to_width(img, 3840).shape[:2] == (2160, 3840)
+    assert target_size(1000, 1000, 2000) == (2000, 2000)
+    assert cv2 is not None
+
+
+def test_eta_comes_from_the_measured_rate():
+    from app.media.rendering.render import RateMeter
+    m = RateMeter(window_s=120)
+    m.add(1, now=0)  # slow start-up frame
+    assert m.status(100) == "measuring speed…"
+    for i in range(1, 60):
+        m.add(1 + i * 2, now=100 + i * 6)  # then 20 frames/min
+    assert "20 frames/min" in m.status(200) and "10 min left" in m.status(200)
+
+
+def test_metadata_change_after_final_approval_needs_confirmation(client, monkeypatch):
+    from app.models import Project
+    from app.services import pipeline
+    from app.services import state_machine as sm
+    c = next(x for x in client.get("/api/concepts").json() if x["name"] == "Medieval Castle Library")
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    with session() as db:
+        p = db.get(Project, pid)
+        p.data = {**p.data, "metadata": {"title": "Calm night", "description": "Snow 🔥🌲🪐🔔", "tags": ["snow"],
+                                          "primary_keyword": "snow", "title_candidates": ["Calm night"]}}
+    monkeypatch.setattr(sm, "valid_approval", lambda db, p, stage, h=None: stage == "final")
+    monkeypatch.setattr(pipeline, "run_creative_qa", lambda db, p: None)
+    unchanged = client.get(f"/api/projects/{pid}").json()["data"]["metadata"]
+    assert client.put(f"/api/projects/{pid}/metadata", json=unchanged).status_code == 200  # no change: no reset
+    r = client.put(f"/api/projects/{pid}/metadata", json={"title": "Calm snowy night"})
+    assert r.status_code == 409 and "reopens the final review" in r.json()["detail"]
+    assert client.get(f"/api/projects/{pid}").json()["data"]["metadata"]["title"] == "Calm night"
+
+
+def test_playlist_is_only_suggested_when_it_exists_on_the_channel():
+    from app.publishing.metadata import template_metadata
+    from app.services.settings_store import DEFAULTS
+    concept = {"primary_keyword": "snow ambience", "name": "Snowy Village", "environment": "A village", "category": "relaxation"}
+    brand = DEFAULTS["brand"]
+    assert template_metadata(concept, 8, brand, [], {}).playlist is None
+    real = {**brand, "playlists": [{**brand["playlists"][2], "youtube_id": "PL123"}]}
+    assert template_metadata(concept, 8, real, [], {}).playlist == "Relaxing Escapes"
+
+
+def test_thumbnail_text_avoids_busy_areas_and_animated_masks():
+    from PIL import Image
+    from app.publishing.thumbnails import H, W, text_position
+    rng = np.random.default_rng(2)
+    a = np.full((H, W, 3), 40, np.uint8)
+    a[H // 2:, W // 2:] = rng.integers(0, 255, (H - H // 2, W - W // 2, 3))  # busy bottom-right
+    img = Image.fromarray(a)
+    pos, scores = text_position(img, 400, 86)
+    assert not pos.endswith("right") or pos.startswith("top"), scores
+    avoid = np.zeros((H, W), np.float32)
+    avoid[:H // 2, :] = 1  # candles and mug along the top
+    avoid[H // 2:, :W // 3] = 1
+    pos2, _ = text_position(img, 400, 86, avoid)
+    assert pos2 == "bottom-center"

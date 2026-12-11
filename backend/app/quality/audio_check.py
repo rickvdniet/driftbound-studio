@@ -8,6 +8,8 @@ from scipy.io import wavfile
 from app.media.rendering import ffmpeg as ff
 
 BACKGROUND_TYPES = {"noise", "wind", "ventilation", "drone", "hum"}  # beds that shouldn't cover the main sound
+TRANSIENT_DB = 12.0   # a 20 ms burst this far above the surrounding 2 s level counts as a clunk/knock
+QUIET_DB = 10.0       # a 2 s+ stretch this far below the recording's median level counts as a quiet stretch
 MIN_RECORDING_S = 300  # shorter recordings repeat often enough to be noticed over hours
 LOUDNESS_TOLERANCE = 1.5
 LRA_MAX = 15.0
@@ -68,6 +70,67 @@ def accent_events(cfg: dict, audio_cfg: dict, preview_s: float, fade_in_s: float
     if first < fade_in_s + 1:
         return {"level": "warn", "summary": summary, "detail": f"First event at {first:.1f} s falls in the fade-in"}
     return {"level": "ok", "summary": summary, "detail": f"first event in the preview at {first:.1f} s"}
+
+
+def _fmt(t: float) -> str:
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+def recording_issues(y: np.ndarray, sr: int, segments=None) -> dict:
+    """Find what makes a recording loop badly: loud transients (clunks), quiet stretches and a fade-out at the end.
+    y: mono samples. Times are in the original recording. With segments, only issues inside them count."""
+    hop = max(1, int(0.02 * sr))
+    n = len(y) // hop
+    if n < 100:
+        return {"transients": [], "quiet": [], "fade_out": None}
+    db = 10 * np.log10(np.mean(y[: n * hop].reshape(n, hop) ** 2, axis=1) + 1e-12)
+    t = (np.arange(n) + 0.5) * hop / sr
+    inside = np.ones(n, bool)
+    if segments:
+        inside = np.zeros(n, bool)
+        for sg in segments:
+            inside |= (t >= sg[0]) & (t <= sg[1])
+    med = float(np.median(db[inside])) if inside.any() else float(np.median(db))
+    # short bursts only: well above the level just before AND just after (a step into a louder or quieter
+    # part is not a clunk)
+    k4 = 20
+    mean = np.convolve(np.pad(db, (k4 + 5, k4 + 5), mode="edge"), np.ones(k4) / k4, mode="valid")
+    before, after = mean[: n], mean[2 * 5 + k4: 2 * 5 + k4 + n]
+    hits = np.nonzero((db - np.maximum(before, after) > TRANSIENT_DB) & inside & (db > med - 3))[0]
+    transients, last = [], -1e9
+    for i in hits:
+        if t[i] - last > 0.5:
+            transients.append(round(float(t[i]), 2))
+        last = t[i]
+    sec = int(1.0 / 0.02)
+    m1 = np.convolve(db, np.ones(sec) / sec, mode="same")
+    low = (m1 < med - QUIET_DB) & inside
+    quiet, i = [], 0
+    while i < n:
+        if low[i]:
+            j = i
+            while j < n and low[j]:
+                j += 1
+            if (j - i) * hop / sr >= 2.0:
+                quiet.append([round(float(t[i]), 1), round(float(t[j - 1]), 1)])
+            i = j
+        else:
+            i += 1
+    fade = None
+    end = np.nonzero(inside)[0]
+    if len(end) > 10 * sec:
+        tail = m1[end[-10 * sec]:end[-1] + 1]
+        if tail[-sec:].mean() < med - 6 and np.polyfit(np.arange(len(tail)), tail, 1)[0] < 0:
+            fade = round(float(t[end[-10 * sec]]), 1)
+    return {"transients": transients, "quiet": quiet, "fade_out": fade}
+
+
+def _decode_mono(path: Path, sr: int = 8000, max_s: int = 900) -> np.ndarray:
+    import subprocess
+    from app.config.settings import get_settings
+    raw = subprocess.run([get_settings().ffmpeg, "-v", "error", "-i", str(path), "-t", str(max_s), "-f", "f32le", "-ac", "1",
+                          "-ar", str(sr), "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.float32).astype(np.float64)
 
 
 def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recording_durations: dict[str, float],
@@ -177,6 +240,30 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
             if ev is None:
                 continue
             add(ev["level"], f"Accent '{cfg['id']}': {ev['summary']}", ev.get("detail"))
+
+    # Recordings: clunks, quiet stretches and fade-outs loop badly; list where they are so they can be cut out
+    for cfg, _, _ in stems:
+        if cfg.get("type") != "file" or not (cfg.get("params") or {}).get("path"):
+            continue
+        try:
+            iss = recording_issues(_decode_mono(Path(cfg["params"]["path"])), 8000, cfg["params"].get("segments"))
+        except Exception:
+            continue
+        found = []
+        if iss["transients"]:
+            more = f" (+{len(iss['transients']) - 12} more)" if len(iss["transients"]) > 12 else ""
+            found.append("loud transients at " + ", ".join(_fmt(x) for x in iss["transients"][:12]) + more)
+        if iss["quiet"]:
+            found.append("quiet stretches " + ", ".join(f"{_fmt(a)}-{_fmt(b)}" for a, b in iss["quiet"][:8]))
+        if iss["fade_out"] is not None:
+            found.append(f"fades out from {_fmt(iss['fade_out'])}")
+        where = "inside the selected segments" if cfg["params"].get("segments") else "in the recording"
+        if found:
+            add("warn", f"Recording '{cfg['id']}': {len(iss['transients'])} transient(s), {len(iss['quiet'])} quiet stretch(es)"
+                        f"{', fade-out' if iss['fade_out'] is not None else ''} {where}",
+                "; ".join(found) + ". Cut them out with params.segments [[start_s, end_s], ...] (times in the recording)")
+        else:
+            add("ok", f"Recording '{cfg['id']}': no clunks, quiet stretches or fade-out {where}", None)
 
     for lid, dur in recording_durations.items():
         if dur < 60:

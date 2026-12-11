@@ -53,7 +53,7 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
                                  f"Draw '{name}' in section 2 (Region masks), then rebuild.")
         mask = build_mask(spec, w, h, workspace)
         params = dict(e.get("params", {}))
-        if e["type"] == "sway":  # sway reads the scene wind + gust signal shared with the audio
+        if e["type"] in ("sway", "particles"):  # scene wind (+ gust signal shared with the audio)
             params["_scene"] = anim.get("_scene")
         if e["type"] == "video_overlay":  # clip path is workspace-relative in the config
             params["_abs_path"] = str((workspace / params["path"]).resolve())
@@ -183,6 +183,33 @@ def pick_encoder(preferred: str = "auto") -> str:
     return "libx264"
 
 
+class RateMeter:
+    """Frames per minute over the last ~2 minutes, ignoring worker start-up, for an ETA that doesn't jump around."""
+
+    def __init__(self, window_s: float = 120.0):
+        self.window, self.samples = window_s, []
+
+    def add(self, done: int, now: float | None = None):
+        now = time.time() if now is None else now
+        self.samples.append((now, done))
+        while len(self.samples) > 2 and now - self.samples[1][0] > self.window:
+            self.samples.pop(0)
+
+    def per_min(self) -> float | None:
+        if len(self.samples) < 2:
+            return None
+        (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
+        return (d1 - d0) / (t1 - t0) * 60 if t1 - t0 >= 5 and d1 > d0 else None
+
+    def status(self, remaining: int) -> str:
+        r = self.per_min()
+        if not r:
+            return "measuring speed…"
+        left = remaining / r
+        eta = f"~{left:.0f} min left" if left >= 2 else f"~{left * 60:.0f} s left"
+        return f"{r:.0f} frames/min · {eta}"
+
+
 def encode_frames(frames, out: Path, *, w: int, h: int, fps: int, total: int, encoder="libx264", crf=18,
                   preset="medium", progress: Progress | None = None, label="frame") -> float:
     """Pipe uint8 BGR frames straight into the encoder (no frame list in memory). Returns seconds taken."""
@@ -191,12 +218,13 @@ def encode_frames(frames, out: Path, *, w: int, h: int, fps: int, total: int, en
            "-movflags", "+faststart", "-an", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     t0 = time.time()
+    rate = RateMeter()
     try:
         for i, fr in enumerate(frames):
             proc.stdin.write(fr.tobytes())
+            rate.add(i + 1)
             if progress and i % max(1, fps) == 0:
-                el = time.time() - t0
-                progress((i + 1) / total, f"{label} {i + 1}/{total}, ~{el / (i + 1) * (total - i - 1):.0f}s left")
+                progress((i + 1) / total, f"{label} {i + 1}/{total} · {rate.status(total - i - 1)}")
         proc.stdin.close()
         err = proc.stderr.read().decode()
         if proc.wait() != 0:

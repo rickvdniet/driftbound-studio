@@ -85,7 +85,10 @@ def template_metadata(concept: dict, duration_h: float, brand: dict, attribution
         desc += ["", "The scene artwork and sounds were created with procedural and AI-assisted tools and edited by hand."]
     tags = fit_tags([pk, *concept.get("secondary_keywords", []), name.lower(), hours_label(duration_h).lower(),
                      concept.get("category", ""), "ambience", "ambient sounds", "relaxing sounds", "sleep sounds"])
-    playlist = next((p["name"] for p in brand.get("playlists", []) if concept.get("category") in p.get("categories", [])), None)
+    # Only playlists that exist on the channel (settings: brand.playlists[].youtube_id or "exists": true).
+    # The default list is a plan, not the channel, so without that the field stays empty.
+    real = [p for p in brand.get("playlists", []) if p.get("youtube_id") or p.get("exists")]
+    playlist = next((p["name"] for p in real if concept.get("category") in p.get("categories", [])), None)
     return Metadata(primary_keyword=pk, secondary_keywords=concept.get("secondary_keywords", []), title_candidates=cands,
                     title=cands[0][:TITLE_MAX], description="\n".join(desc)[:DESC_MAX_BYTES], tags=tags, playlist=playlist,
                     thumbnail_recommendation=concept.get("thumbnail_direction", ""), synthetic_disclosure=disclosure)

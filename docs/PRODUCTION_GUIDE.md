@@ -99,6 +99,13 @@ license name, creator, title, source URL and evidence. Preferred: your own recor
 to the description automatically). **Non-commercial or unclear licenses block final approval.** Never extract audio
 from YouTube videos. Freesound and Pixabay assets must be checked one by one; "royalty-free" does not mean unrestricted.
 
+**Cleaning a recording (file layers)**: `params.segments` `[[start_s, end_s], ...]` keeps only the clean parts
+(times in the original recording), joined with equal-power crossfades (`segment_crossfade_s`, default 0.5). A third
+value per segment, or `params.speed`, plays it at 0.98-1.02x (pitch and tempo together). `params.level_ride_db`
+(e.g. 3) evens out slow loudness changes by at most that many dB. Stereo balance: the layer's pan slider.
+The audio check lists loud transients (clunks), quiet stretches and a fade-out with their timestamps; with
+segments it only reports what is still inside them.
+
 ## Rendering
 1. Visual master: the approved image plus effects, rendered once (loop length × fps frames) to H.264 with closed GOPs.
 2. Final: `ffmpeg -stream_loop -1 -i master.mp4` with **stream copy** for video. Audio is synthesized chunk by chunk and piped into
@@ -122,7 +129,7 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Sway follows the wind | mean tip shift has the scene wind's sign (n/a without scene wind) | leans upwind |
 | Real displacement (sway) | peak tip shift (outer 15% of the crown) in output px and px @1920 | warn outside 1-4 px @1920 |
 | Lit windows (window_lights) | number lit over time | all lit at once |
-| Static areas | change outside all effect areas (frame-wide light excluded) | > 1.5 |
+| Static areas | change outside all effect areas (frame-wide light excluded); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
 | Brightness pumping | whole-frame mean range over the loop | > 3 (warn > 1) |
 | Audio | loudness, true peak, clipping, LRA, silence, stereo balance per 5 s, layer roles, accent events | errors |
@@ -142,10 +149,21 @@ Warnings: loudness target, loudness range, black or frozen frames in the master.
 Creative: usage rights for every used asset, loop seamlessness, perceptual-hash similarity to other projects, artwork
 reuse, metadata limits and health claims, thumbnail size. Final human approval is always required.
 
+**Builds**: building only "visual" or only "audio" keeps that master even when the other is missing; the job ends
+as "master ready, no preview yet" and the next build of the other part makes the preview. One build can wait
+behind a running one. Progress shows frames/min, an ETA from the measured speed, and when the worker last reported.
+
 ## SEO metadata
 Five title candidates and one recommended title (≤100 characters), a description (environment, sounds, use, duration, credits,
 AI-assistance note), and tags fitted to the 500-character limit. The playlist comes from the brand settings. Medical-claim words
 ("cures", "insomnia relief", ...) are flagged. Every edit is stored as a revision.
+
+**Playlists**: metadata suggests a playlist only when it exists on the channel: in Settings → Brand → playlists,
+add `"youtube_id": "PL..."` (or `"exists": true`) to it. **Thumbnail text** goes to the calmest corner away from
+animated masks ("auto"), or to the position chosen in section 8. **Metadata after final approval**: saving a real
+change asks first, because it reopens the final review. **Upload**: the "Upload privately" button only appears
+when Providers → `youtube_publisher` is `"youtube"` (see docs/YOUTUBE_SETUP.md); with the mock publisher, upload
+the exported package in YouTube Studio.
 
 ## Brand
 All brand values (names, tagline, palette, channel description, playlists, thumbnail rules, watermark) live in

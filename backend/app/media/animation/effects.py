@@ -111,7 +111,9 @@ class Particles(Effect):
     """Snow, rain, embers, dust, bubbles, underwater particles.
 
     params: kind(snow|rain|embers|dust|bubbles), count, size=[min,max], speed=[min,max] per s,
-            direction(down|up), wind per s, sway, color, opacity, depth_blur.
+            direction(down|up), wind per s (+ = to the right, - = to the left; with scene wind the scene's
+            direction wins and wind sets only the drift speed, unless wind_source: "own"), sway, color, opacity,
+            depth_blur.
             Lengths: fractions of frame width with "units": "frac", else px @1920 (see LENGTH_PARAMS).
     """
     TYPE = "particles"
@@ -142,6 +144,10 @@ class Particles(Effect):
         self.sway_ph = self.rng.uniform(0, TAU, n)
         self.sway = self.length("sway") * (0.4 + depth)
         wind = self.length("wind")
+        sw = (p.get("_scene") or {}).get("wind") if p.get("wind_source", "scene") == "scene" else None
+        if sw and abs(float((sw.get("direction") or [1, 0])[0])) > 1e-6:
+            # scene wind sets the direction; the particle's own "wind" keeps setting how strongly it drifts
+            wind = abs(wind) * float(np.sign(sw["direction"][0]))
         self.wind_k = np.round(wind * self.T / self.fps * depth / self.wspan)  # integer wraps horizontally
         self.alpha = (0.35 + 0.65 * depth) * float(p.get("opacity", 0.8))
         self.depth = depth
@@ -250,7 +256,8 @@ class Fog(Effect):
 
 class Glow(Effect):
     """Fireplace glow / candle flicker / subtle lighting variation inside the (blurred) mask.
-    params: kind(fire|candle|ambient), amount, color, radius (fraction of width)"""
+    params: kind(fire|candle|ambient), amount, color, radius (fraction of width; light spill around the mask for
+    fire/candle). An ambient glow stays inside its mask."""
 
     def setup(self):
         kind = self.p.get("kind", "fire")
@@ -259,8 +266,11 @@ class Glow(Effect):
         lo_hz = {"fire": 0.05, "candle": 0.1, "ambient": 1 / secs}[kind]
         self.sig = periodic_signal(self.T, self.rng, max(1, int(lo_hz * secs)), max(2, int(hi_hz * secs)),
                                    slope=0.7 if kind != "ambient" else 1.5)
-        rad = float(self.p.get("radius", 0.06)) * self.w
-        self.area = cv2.GaussianBlur(self.mask, (0, 0), max(1, rad))
+        if kind == "ambient":  # light breathing of an area: stays inside its (feathered) mask, no spill
+            self.area = self.mask.astype(np.float32).copy()
+        else:  # fire/candle light is cast around the source
+            rad = float(self.p.get("radius", 0.06)) * self.w
+            self.area = cv2.GaussianBlur(self.mask, (0, 0), max(1, rad))
         self.area /= self.area.max() + 1e-6
         self.color = hex2bgr(self.p.get("color", {"fire": "#FF9A40", "candle": "#FFC070", "ambient": "#FFFFFF"}[kind]))
         self.amount = float(self.p.get("amount", {"fire": 0.18, "candle": 0.12, "ambient": 0.03}[kind]))

@@ -26,7 +26,7 @@ def _run(cmd: list[str], timeout=8) -> str:
 
 def cpu_model() -> str:
     if sys.platform.startswith("linux"):
-        m = re.search(r"model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text(errors="ignore")) if Path("/proc/cpuinfo").exists() else None
+        m = re.search(r"model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")) if Path("/proc/cpuinfo").exists() else None
         if m:
             return m.group(1).strip()
     if sys.platform == "darwin":

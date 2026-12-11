@@ -31,12 +31,24 @@ def find_realesrgan() -> Path | None:
     return Path(w) if w else None
 
 
+def target_size(w: int, h: int, width: int) -> tuple[int, int]:
+    """Output size for an upscale to `width`: exact 16:9 (e.g. 3840x2160) when the source is (nearly) 16:9,
+    so rounding can't produce 3840x2161; otherwise the source's aspect, with an even height."""
+    if abs(w / h - 16 / 9) < 0.02:
+        return width, width * 9 // 16
+    return width, max(2, int(round(h * width / w / 2)) * 2)
+
+
 def _resize_to_width(img: np.ndarray, width: int) -> np.ndarray:
     h, w = img.shape[:2]
-    if w == width:
+    tw, th = target_size(w, h, width)
+    if (w, h) == (tw, th):
         return img
-    new = (width, int(round(h * width / w)))
-    return cv2.resize(img, new, interpolation=cv2.INTER_AREA if width < w else cv2.INTER_LANCZOS4)
+    s = max(tw / w, th / h)  # cover, then centre-crop the (at most a pixel or two of) excess
+    nw, nh = max(tw, int(round(w * s))), max(th, int(round(h * s)))
+    up = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LANCZOS4)
+    x0, y0 = (nw - tw) // 2, (nh - th) // 2
+    return up[y0:y0 + th, x0:x0 + tw]
 
 
 def upscale(src: Path, out: Path, target_width: int = 3840) -> dict:
@@ -67,4 +79,5 @@ def upscale(src: Path, out: Path, target_width: int = 3840) -> dict:
     sharp = np.clip(up + 0.35 * (up - blur), 0, 255).astype(np.uint8)
     cv2.imwrite(str(out), sharp)
     return {"method": "lanczos+unsharp (fallback: install Real-ESRGAN for better detail)", "license": None,
-            "from": list(img.shape[1::-1])}
+            "from": list(img.shape[1::-1]), "fallback": True,
+            "warning": "Real-ESRGAN not found: upscaled with Lanczos + sharpening (softer). See docs/SETUP.md."}

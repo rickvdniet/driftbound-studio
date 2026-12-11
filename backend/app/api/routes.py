@@ -329,6 +329,7 @@ def project(pid: str, db: Session = DB):
             "uploads": [ser(u) for u in db.scalars(select(Upload).where(Upload.project_id == pid))],
             "preview_approved": bool(sm.valid_approval(db, p, "preview", sm.preview_hash(p))),
             "estimated_output_bytes": est, "disk_free_bytes": wsp.disk_free_bytes(),
+            "publisher": settings_store.get(db, "providers").get("youtube_publisher", "mock"),
             "api_cost_eur": budget.api_spend(db, pid)}
 
 
@@ -346,11 +347,20 @@ def project_config(pid: str, body: ConfigIn, db: Session = DB):
     return ser(p)
 
 
+QUEUE_BEHIND = {"build_preview", "quick_preview"}  # one more may wait behind a running one ("run after current")
+
+
 def _job(db, typ, pid, payload):
-    running = db.scalar(select(Job).where(Job.project_id == pid, Job.type == typ, Job.status.in_(["queued", "running"])))
-    if running:
-        raise HTTPException(409, f"A {typ} job is already queued/running (#{running.id})")
-    return ser(enqueue(db, typ, pid, payload))
+    busy = db.scalars(select(Job).where(Job.project_id == pid, Job.type == typ, Job.status.in_(["queued", "running"]))).all()
+    queued = [j for j in busy if j.status == "queued"]
+    if busy and (typ not in QUEUE_BEHIND or queued):
+        j = queued[0] if queued else busy[0]
+        raise HTTPException(409, f"A {typ} job is already {j.status} (#{j.id})" +
+                            ("; one build can wait behind a running one, and one is already waiting" if typ in QUEUE_BEHIND else ""))
+    out = ser(enqueue(db, typ, pid, payload))
+    if busy:
+        out["queued_after"] = busy[0].id
+    return out
 
 
 @api.post("/projects/{pid}/images/generate")
@@ -498,6 +508,20 @@ def render(pid: str, body: dict, db: Session = DB):
     return _job(db, "render_final", pid, {"duration_s": body.get("duration_s")})
 
 
+@api.post("/projects/{pid}/thumbnails/regenerate")
+def regenerate_thumbnails(pid: str, body: dict, db: Session = DB):
+    """New thumbnail candidates with the text at `position` ("auto" = calmest place away from animated masks)."""
+    from app.publishing.thumbnails import POSITIONS
+    p = project_or_404(db, pid)
+    pos = body.get("position", "auto")
+    if pos != "auto" and pos not in POSITIONS:
+        err(ValueError(f"position must be auto or one of {', '.join(POSITIONS)}"))
+    if not p.data.get("final_asset_id"):
+        err(ValueError("Thumbnails are made from the final render; render the final first"))
+    pipeline.generate_thumbnails(db, p, settings_store.get(db, "brand"), position=pos)
+    return ser(p)
+
+
 @api.post("/projects/{pid}/thumbnails/{aid}/select")
 def select_thumb(pid: str, aid: int, db: Session = DB):
     p = project_or_404(db, pid)
@@ -509,9 +533,13 @@ def select_thumb(pid: str, aid: int, db: Session = DB):
 
 
 @api.put("/projects/{pid}/metadata")
-def put_metadata(pid: str, body: dict, db: Session = DB):
+def put_metadata(pid: str, body: dict, reopen_final: bool = False, db: Session = DB):
     p = project_or_404(db, pid)
-    return {"errors": pipeline.save_metadata(db, p, body), "metadata": p.data["metadata"]}
+    try:
+        errs = pipeline.save_metadata(db, p, body, reopen_final)
+    except pipeline.NeedsConfirmation as e:
+        err(e, 409)
+    return {"errors": errs, "metadata": p.data.get("metadata"), "state": p.state}
 
 
 @api.post("/projects/{pid}/approve-final")
@@ -531,6 +559,8 @@ def export(pid: str, db: Session = DB):
         return {"export_dir": wsp.rel(pipeline.export_package(db, p))}
     except pipeline.StageError as e:
         err(e)
+    except (OSError, UnicodeError) as e:  # disk full, file open elsewhere (Windows), encoding
+        err(RuntimeError(f"Export failed while writing files: {e}"), 500)
 
 
 @api.post("/projects/{pid}/upload")

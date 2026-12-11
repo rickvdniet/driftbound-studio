@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -253,6 +254,13 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         ctx.progress(0.72, "checking loop boundary")
         loop = rnd.loop_check(master, img, anim, w // 2, h // 2, fps, loop_s, wsp.ws())
         result.update(master=info, loop_check=loop)
+        # Keep the master as soon as it exists: a later step (audio, mux, QA) failing must not lose ~1 h of rendering.
+        with session() as db:
+            p = db.get(Project, project_id)
+            _replace_assets(db, project_id, ("visual_master",))
+            wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
+                         duration_s=loop_s, width=w, height=h, codec="h264", meta={"animation": anim, "loop_check": loop})
+            _set(p, loop_check=loop, preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
     if "audio" in parts:
         ctx.progress(0.75, "rendering audio stems and preview mix")
         # Preview = the first N seconds of the final video: fade-in, but no fade-out
@@ -282,9 +290,33 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                     pass
         result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4), audio_cfg=cfg)
         result["audio_check"]["built_at"] = datetime.now(timezone.utc).isoformat()
+        with session() as db:  # keep the audio as soon as it exists (same reason as the visual master)
+            p = db.get(Project, project_id)
+            _replace_assets(db, project_id, ("audio_mix", "audio_layer"))
+            for lid, path in stems:
+                wsp.register(db, path, kind="audio_layer", project_id=project_id, role="stem", provider="synth",
+                             model=lid, duration_s=seconds, meta={"layer_id": lid})
+            wsp.register(db, mix, kind="audio_mix", project_id=project_id, role="preview", provider="synth",
+                         duration_s=seconds, meta={"loudness": result["audio_loudness"], "gain_db": gain, "seed": audio_cfg.get("seed"),
+                                                   "audio": audio_cfg})
+            _set(p, audio_check=result["audio_check"])
+    missing = _missing_masters(project_id, anim, audio_cfg, gain)
+    if missing:
+        # Partial build: what was built is kept; the preview needs the other part too.
+        with session() as db:
+            p = db.get(Project, project_id)
+            from app.workers.worker import _previous_preview_still_valid
+            back = "PREVIEW_READY" if _previous_preview_still_valid(db, p) else "IMAGE_APPROVED"
+            built = " and ".join(x for x in ("visual", "audio") if x in parts)
+            msg = f"Done: {built} master ready, no preview yet. Still needed: {missing}. Build that part to get a preview."
+            sm.transition(db, p, back, note=msg)
+            budget.record_local_render(db, project_id, time.time() - t0, "partial preview build")
+        return {k: v for k, v in result.items() if k != "master"} | {
+            "partial": True, "message": msg, "missing": missing, "seconds": round(time.time() - t0, 1)}
+    with session() as db:
+        master = _latest_asset_path(db, project_id, "visual_master")
+        mix = _latest_asset_path(db, project_id, "audio_mix")
     ctx.progress(0.92, "muxing preview")
-    if not master or not master.exists() or not mix or not mix.exists():
-        raise StageError("Both a visual master and an audio mix are needed; build the missing part")
     preview = rnd.mux_preview(master, mix, d / "previews" / f"preview_{stamp}.mp4", seconds)
     ctx.progress(0.94, "qa_auto: checking the rendered frames")
     with session() as db:
@@ -295,31 +327,41 @@ def job_build_preview(ctx, project_id: str, payload: dict):
     result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts)
     with session() as db:
         p = db.get(Project, project_id)
-        for kind, role in (("visual_master", None), ("audio_mix", "preview"), ("audio_layer", "stem"), ("preview", None)):
-            if (kind == "visual_master" and "visual" not in parts) or (kind in ("audio_mix", "audio_layer") and "audio" not in parts):
-                continue
-            for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind)):
-                _try_delete_file(old.path)
-                db.delete(old)
-        if "visual" in parts:
-            wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
-                         duration_s=loop_s, width=w, height=h, codec="h264", meta={"animation": anim, "loop_check": result["loop_check"]})
-            _set(p, loop_check=result["loop_check"], preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
-        if "audio" in parts:
-            for lid, path in stems:
-                wsp.register(db, path, kind="audio_layer", project_id=project_id, role="stem", provider="synth",
-                             model=lid, duration_s=seconds, meta={"layer_id": lid})
-            wsp.register(db, mix, kind="audio_mix", project_id=project_id, role="preview", provider="synth",
-                         duration_s=seconds, meta={"loudness": result["audio_loudness"], "gain_db": gain, "seed": audio_cfg.get("seed")})
+        _replace_assets(db, project_id, ("preview",))
         wsp.register(db, preview, kind="preview", project_id=project_id, provider="driftbound", duration_s=seconds)
-        if "audio_check" in result:
-            _set(p, audio_check=result["audio_check"])
         qa = dict(result["qa_auto"], preview_hash=sm.preview_hash(p))
         _set(p, qa_auto=qa)
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
         budget.record_local_render(db, project_id, time.time() - t0, "preview build")
         sm.transition(db, p, "PREVIEW_READY", note="Representative 60 s preview ready")
     return {k: v for k, v in result.items() if k != "master"} | {"seconds": round(time.time() - t0, 1)}
+
+
+def _replace_assets(db, project_id: str, kinds: tuple):
+    for kind in kinds:
+        for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind)):
+            _try_delete_file(old.path)
+            db.delete(old)
+
+
+def _missing_masters(project_id: str, anim: dict, audio_cfg: dict, gain) -> str | None:
+    """What a preview still needs: a visual master built from the current animation and an audio mix built from
+    the current audio config (masters from an older config don't count). None when both are ready."""
+    with session() as db:
+        vm = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "visual_master")
+                        .order_by(Asset.id.desc())).first()
+        am = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "audio_mix")
+                        .order_by(Asset.id.desc())).first()
+        need = []
+        if not vm or not wsp.resolve(vm.path).exists():
+            need.append("visual (no visual master yet)")
+        elif (vm.meta or {}).get("animation") not in (None, anim):
+            need.append("visual (the master was built from an older animation)")
+        if not am or not wsp.resolve(am.path).exists():
+            need.append("audio (no audio mix yet)")
+        elif "audio" in (am.meta or {}) and am.meta["audio"] != audio_cfg:
+            need.append("audio (the mix was built from an older audio config)")
+        return ", ".join(need) or None
 
 
 def _peak_memory_mb() -> float | None:
@@ -433,15 +475,43 @@ def _final_hours(db: Session, p: Project) -> float:
     return (fa.duration_s / 3600) if fa and fa.duration_s else p.data["render"]["duration_hours"]
 
 
-def generate_thumbnails(db: Session, p: Project, brand: dict):
+def _thumbnail_avoid(p: Project):
+    """Union of the animated effects' masks (candles, mugs, fire...) at thumbnail size: text shouldn't cover them."""
+    from app.media.animation.masks import build_mask
+    anim = p.data.get("animation") or {}
+    out = np.zeros((th.H, th.W), np.float32)
+    for e in anim.get("effects", []):
+        spec = e.get("mask")
+        if isinstance(spec, str):
+            spec = (anim.get("masks") or {}).get(spec)
+        if not spec or e.get("enabled") is False:
+            continue
+        try:
+            m = build_mask(spec, th.W, th.H, wsp.ws())
+        except Exception:
+            continue
+        if float(m.mean()) < 0.6:  # skip frame-wide areas (sky, fog): they say nothing about where the subject is
+            out = np.maximum(out, m)
+    return out
+
+
+def generate_thumbnails(db: Session, p: Project, brand: dict, position: str | None = None):
     d = wsp.project_dir(p.id)
     img = _image_path(db, p)
+    position = position or p.data.get("thumbnail_text_position") or "auto"
     hours = _final_hours(db, p)
     text = f"{int(hours)} HOURS" if float(hours).is_integer() and hours >= 1 else None
+    regenerate = position is not None and p.data.get("thumbnail_asset_id")
     for old in db.scalars(select(Asset).where(Asset.project_id == p.id, Asset.kind == "thumbnail")):
-        old.role = "history" if old.role == "selected" else old.role
+        if regenerate:  # new candidates replace the old ones; the selected thumbnail stays until you pick another
+            old.role = old.role if old.role == "selected" else "history"
+        else:
+            old.role = "history" if old.role == "selected" else old.role
+    if position:
+        _set(p, thumbnail_text_position=position)
     first = None
-    for v in th.generate(img, d / "thumbnails", text=text, palette=brand["palette"]):
+    for v in th.generate(img, d / "thumbnails", text=text, palette=brand["palette"], position=position,
+                         avoid=_thumbnail_avoid(p), stamp=datetime.now().strftime("%Y%m%d_%H%M%S")):
         a = wsp.register(db, v["path"], kind="thumbnail", project_id=p.id, role="candidate", provider="driftbound",
                          meta={"variant": v["variant"], "note": v["note"]})
         first = first or a
@@ -462,9 +532,26 @@ def generate_metadata(db: Session, p: Project, use_llm=True):
                             thumbnail_asset_id=p.data.get("thumbnail_asset_id"), observation="generated (template)"))
 
 
-def save_metadata(db: Session, p: Project, meta: dict):
+class NeedsConfirmation(StageError):
+    pass
+
+
+def save_metadata(db: Session, p: Project, meta: dict, reopen_final: bool = False):
+    """Save metadata. The final approval covers the metadata, so changing it after approval reopens the final review;
+    that only happens with reopen_final=True (the dashboard asks first). Saving unchanged metadata changes nothing."""
     m = md.Metadata(**{**p.data.get("metadata", {}), **meta})
     m.tags = md.fit_tags(m.tags)
+    try:
+        old = md.Metadata(**p.data["metadata"]) if p.data.get("metadata") else None
+    except Exception:
+        old = None
+    if old is not None:
+        old.tags = md.fit_tags(old.tags)
+    if old is not None and m.model_dump() == old.model_dump():
+        return p.data.get("metadata_errors") or []
+    if sm.valid_approval(db, p, "final") and not reopen_final:
+        raise NeedsConfirmation("The final is approved and its approval includes the metadata. Saving this change "
+                                "reopens the final review: approve the final again before export/upload.")
     errs = md.validate(m)
     _set(p, metadata=m.model_dump(), metadata_errors=errs)
     db.add(MetadataRevision(project_id=p.id, title=m.title, description=m.description, tags=m.tags,
@@ -556,14 +643,14 @@ def export_package(db: Session, p: Project) -> Path:
     if thumb:
         shutil.copy2(wsp.resolve(thumb.path), d / "thumbnail.jpg")
     m = p.data["metadata"]
-    (d / "title.txt").write_text(m["title"])
-    (d / "description.txt").write_text(m["description"])
-    (d / "tags.txt").write_text(", ".join(m["tags"]))
-    (d / "metadata.json").write_text(json.dumps(m, indent=2))
-    (d / "manifest.json").write_text(json.dumps(manifest(db, p), indent=2, default=str))
+    (d / "title.txt").write_text(m["title"], encoding="utf-8")
+    (d / "description.txt").write_text(m["description"], encoding="utf-8")
+    (d / "tags.txt").write_text(", ".join(m["tags"]), encoding="utf-8")
+    (d / "metadata.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+    (d / "manifest.json").write_text(json.dumps(manifest(db, p), indent=2, default=str), encoding="utf-8")
     (d / "CHECKLIST.md").write_text(CHECKLIST.format(
         name=p.name, kids=settings_store.get(db, "publishing").get("made_for_kids_confirmed"),
-        disclosure=m.get("synthetic_disclosure", {}).get("reason"), playlist=m.get("playlist")))
+        disclosure=m.get("synthetic_disclosure", {}).get("reason"), playlist=m.get("playlist")), encoding="utf-8")
     if p.state == "APPROVED":
         sm.transition(db, p, "READY_FOR_UPLOAD", note="Upload package exported")
     _set(p, export_dir=wsp.rel(d))

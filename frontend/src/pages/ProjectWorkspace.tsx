@@ -3,6 +3,19 @@ import { Badge, Btn, Card, Field, JsonEdit, Loading, Progress, api, confirmThen,
 import { useData } from "../hooks/useData";
 import { file } from "../services/api";
 
+function Heartbeat({ job }: { job: any }) {
+  // Is the worker alive? Age of its last progress report, ticking every second.
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  if (job.status !== "running") return <div className="text-xs text-white/50">Waiting for the worker to pick this up…</div>;
+  const hb = job.heartbeat_at ?? job.started_at;
+  if (!hb) return null;
+  const age = Math.max(0, Math.round((now - Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(hb) ? hb : hb + "Z")) / 1000));
+  const tone = age > 300 ? "text-rose-300" : age > 90 ? "text-amber-200" : "text-white/50";
+  return <div className={`text-xs ${tone}`}>Worker last reported {age < 60 ? `${age} s` : `${Math.floor(age / 60)} min ${age % 60} s`} ago
+    {age > 300 ? " (it may have stopped: check the worker window)" : age > 90 ? " (a long step, like the loop check or QA, can be quiet for a few minutes)" : ""}</div>;
+}
+
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
 const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
@@ -29,7 +42,10 @@ export function ProjectWorkspace({ id }: { id: string }) {
         </div>
       </div>
       {running && <Card title={`Job #${running.id}: ${running.type}`} actions={<Btn kind="danger" onClick={() => confirmThen(`Cancel job #${running.id} (${running.type})? Progress so far is lost.`, () => api.post(`/jobs/${running.id}/cancel`).then(reload))}>Cancel job</Btn>}>
-        <Progress value={running.progress} label={running.message ?? running.status} /></Card>}
+        <Progress value={running.progress} label={running.message ?? running.status} />
+        <Heartbeat job={running} />
+        {p.jobs.filter((j: any) => j.status === "queued" && j.id !== running.id).map((j: any) =>
+          <div key={j.id} className="text-xs text-white/50">Next: job #{j.id} {j.type} {j.payload?.parts ? `(${j.payload.parts.join(" + ")})` : ""} runs after this one</div>)}</Card>}
       {d.last_error && !running && <Card title={`Last error (job #${d.last_error.job}${d.last_error.at ? `, ${new Date(d.last_error.at).toLocaleString()}` : ""})`}><div className="text-sm text-rose-300">{d.last_error.type}: {d.last_error.error}</div>
         <div className="mt-2"><Btn onClick={() => api.post(`/jobs/${d.last_error.job}/retry`).then(reload)}>Retry that stage</Btn></div></Card>}
 
@@ -85,6 +101,8 @@ function Images({ p, images, reload }: { p: any; images: any[]; reload: () => vo
               {a.width && a.width < 3840 && <Btn title="Sharper 1440p/4K output. Uses Real-ESRGAN if installed (see Settings), else Lanczos."
                 onClick={() => api.post(`/projects/${p.id}/images/${a.id}/upscale`, { target_width: 3840 }).then(reload)}>Upscale to 4K</Btn>}
               {a.meta?.upscale && <Badge tone={a.meta.upscale.method.startsWith("lanczos") ? "warn" : "ok"}>upscaled: {a.meta.upscale.method.split(" ")[0]}</Badge>}
+              {a.meta?.upscale?.method?.startsWith("lanczos") && <div className="w-full text-xs text-amber-200">
+                ! Fallback upscale (Lanczos + sharpening): Real-ESRGAN was not found, so this is softer than a real 4K upscale. See docs/SETUP.md to install it.</div>}
             </figcaption>
             {a.meta?.quality_note && <div className="px-2 pb-2 text-[11px] text-amber-200/80">{a.meta.quality_note}</div>}
           </figure>))}
@@ -179,6 +197,9 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
               </div>
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
+              {e.type === "particles" && e.params?.wind ? <div className="text-xs text-white/50">
+                wind {e.params.wind > 0 ? "→ to the right" : "← to the left"}{p.data?.scene?.wind && e.params?.wind_source !== "own"
+                  ? `; follows the scene wind (${(p.data.scene.wind.direction?.[0] ?? 1) >= 0 ? "→ right" : "← left"})` : ""}</div> : null}
             </div>))}
           <FootageImport p={p} reload={reload} />
           <div className="text-xs text-white/50">Loop length {p.data.render.loop_seconds} s. Changing effects after preview approval invalidates the approval.</div>
@@ -404,7 +425,9 @@ function Review({ p, thumbs, reload }: { p: any; thumbs: any[]; reload: () => vo
         <div className="grid gap-4 md:grid-cols-2"><QaList title="Technical" r={d.qa_technical} />{d.qa_creative && <QaList title="Creative & rights" r={d.qa_creative} />}</div>
         {final && final.duration_s <= 600 && <video controls className="mt-3 w-full max-w-xl rounded" src={file(final.path, final.id)} />}
       </Card>
-      <Card title="8 · Thumbnail">
+      <Card title="8 · Thumbnail" actions={<label className="text-xs">text position <select aria-label="Thumbnail text position" className={inputCls}
+          value={p.data.thumbnail_text_position ?? "auto"} onChange={(e) => api.post(`/projects/${p.id}/thumbnails/regenerate`, { position: e.target.value }).then(reload)}>
+          {["auto", "top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].map((x) => <option key={x}>{x}</option>)}</select></label>}>
         <div className="grid gap-3 md:grid-cols-3">
           {thumbs.map((t) => (
             <figure key={t.id} className={`rounded-lg border p-1 ${t.role === "selected" ? "border-gold" : "border-white/10"}`}>
@@ -419,7 +442,12 @@ function Review({ p, thumbs, reload }: { p: any; thumbs: any[]; reload: () => vo
         </div>
         <p className="mt-2 text-xs text-white/40">No A/B results exist yet; selection is your judgment.</p>
       </Card>
-      <Card title="9 · Metadata (SEO)" actions={<Btn onClick={async () => { const r = await api.put(`/projects/${p.id}/metadata`, meta); setMeta(r.metadata); reload(); }}>Save</Btn>}>
+      <Card title="9 · Metadata (SEO)" actions={<Btn onClick={async () => {
+        const approved = ["APPROVED", "READY_FOR_UPLOAD", "UPLOADED_PRIVATE", "PUBLISH_APPROVED", "SCHEDULED", "PUBLISHED"].includes(p.state);
+        const save = async (reopen: boolean) => { const r = await api.put(`/projects/${p.id}/metadata${reopen ? "?reopen_final=true" : ""}`, meta); setMeta(r.metadata); reload(); };
+        if (!approved) return save(false);
+        await confirmThen("The final is already approved, and that approval includes the metadata.\n\nSaving these changes reopens the final review: you'll need to approve the final again before export or upload.\n\nSave anyway?", () => save(true));
+      }}>Save</Btn>}>
         {meta && <div className="grid gap-3 lg:grid-cols-2">
           <div className="flex flex-col gap-2">
             <Field label={`Title (${meta.title.length}/100)`}><input className={inputCls} value={meta.title} onChange={(e) => setMeta({ ...meta, title: e.target.value })} /></Field>
@@ -436,7 +464,10 @@ function Review({ p, thumbs, reload }: { p: any; thumbs: any[]; reload: () => vo
         <div className="flex flex-wrap gap-2">
           {p.state === "FINAL_REVIEW" && <Btn kind="primary" onClick={() => api.post(`/projects/${p.id}/approve-final`).then(reload)}>Approve final content</Btn>}
           {["APPROVED", "READY_FOR_UPLOAD", "UPLOADED_PRIVATE", "PUBLISHED", "SCHEDULED"].includes(p.state) && <Btn onClick={async () => { const r = await api.post(`/projects/${p.id}/export`); alert(`Package written to workspace/${r.export_dir}`); reload(); }}>Export YouTube upload package</Btn>}
-          {p.state === "READY_FOR_UPLOAD" && <Btn kind="primary" onClick={() => confirmThen("Upload as PRIVATE to the configured channel?", () => api.post(`/projects/${p.id}/upload`).then(reload))}>Upload privately</Btn>}
+          {p.state === "READY_FOR_UPLOAD" && p.publisher === "youtube" && <Btn kind="primary" onClick={() => confirmThen("Upload as PRIVATE to the configured channel?", () => api.post(`/projects/${p.id}/upload`).then(reload))}>Upload privately</Btn>}
+          {p.state === "READY_FOR_UPLOAD" && p.publisher !== "youtube" && <span className="text-xs text-amber-200">
+            YouTube upload is not connected (publisher: {p.publisher ?? "mock"}), so nothing is uploaded from here. Upload the exported package
+            in YouTube Studio, or connect the channel (docs/YOUTUBE_SETUP.md) and set Providers → youtube_publisher to "youtube".</span>}
           {p.state === "UPLOADED_PRIVATE" && <PublishControls p={p} reload={reload} />}
         </div>
         {d.export_dir && <p className="mt-2 text-xs text-white/50">Package: workspace/{d.export_dir} (MP4, thumbnail, title, description, tags, manifest, CHECKLIST.md)</p>}

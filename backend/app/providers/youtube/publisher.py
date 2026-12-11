@@ -48,7 +48,7 @@ class YouTubePublisher:
         c = Credentials.from_authorized_user_file(str(s.youtube_token_file), self.scopes)
         if c.expired and c.refresh_token:
             c.refresh(Request())
-            s.youtube_token_file.write_text(c.to_json())
+            s.youtube_token_file.write_text(c.to_json(), encoding="utf-8")
             s.youtube_token_file.chmod(0o600)
         return c
 

@@ -40,7 +40,37 @@ def _save(img: Image.Image, out: Path):
     return out
 
 
-def generate(src: Path, out_dir: Path, *, text: str | None, palette: dict, exposure=1.08, contrast=1.12) -> list[dict]:
+POSITIONS = ("top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right")
+MARGIN = 60
+
+
+def _box(pos: str, tw: float, th: float) -> tuple[int, int]:
+    v, h = pos.split("-")
+    x = {"left": MARGIN, "center": (W - tw) / 2, "right": W - tw - MARGIN}[h]
+    y = {"top": MARGIN - 10, "bottom": H - th - MARGIN - 30}[v]
+    return int(x), int(y)
+
+
+def text_position(img: Image.Image, tw: float, th: float, avoid=None) -> tuple[str, dict]:
+    """The calmest of six standard places for the text: least detail (edges), and away from areas to avoid
+    (animated masks: candles, mugs, fire). Returns (position, scores)."""
+    import cv2
+    g = np.asarray(img.convert("L"), np.float32)
+    detail = np.abs(cv2.Sobel(g, cv2.CV_32F, 1, 0)) + np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1))
+    scores = {}
+    for pos in POSITIONS:
+        x, y = _box(pos, tw, th)
+        x0, y0, x1, y1 = max(0, x - 20), max(0, y - 10), min(W, int(x + tw) + 20), min(H, int(y + th) + 30)
+        sc = float(detail[y0:y1, x0:x1].mean())
+        if avoid is not None:
+            sc += 400.0 * float(avoid[y0:y1, x0:x1].mean())  # any overlap with an animated subject dominates
+        scores[pos] = round(sc, 1)
+    return min(scores, key=scores.get), scores
+
+
+def generate(src: Path, out_dir: Path, *, text: str | None, palette: dict, exposure=1.08, contrast=1.12,
+             position: str = "auto", avoid=None, stamp: str = "") -> list[dict]:
+    """position: "auto" (calmest place, away from `avoid`, an HxW 0..1 array) or one of POSITIONS."""
     img = Image.open(src).convert("RGB")
     fx, fy = _focus(img)
     gold = palette.get("muted_gold", "#D9C9A0")
@@ -58,13 +88,17 @@ def generate(src: Path, out_dir: Path, *, text: str | None, palette: dict, expos
         d = ImageDraw.Draw(c)
         font = ImageFont.load_default(size=86)
         tw = d.textlength(text, font=font)
-        x, y = W - tw - 60, H - 150
+        th = 86
+        pos = position if position in POSITIONS else text_position(a, tw, th, avoid)[0]
+        x, y = _box(pos, tw, th)
         d.text((x + 3, y + 3), text, font=font, fill=(12, 21, 40))
         d.text((x, y), text, font=font, fill=gold)
-    variants.append(("text_overlay", c, f"Minimal text overlay: '{text}'" if text else "Same as A (no text configured)"))
+    variants.append(("text_overlay", c, f"Minimal text overlay: '{text}' ({pos}{', auto' if position not in POSITIONS else ''})"
+                     if text else "Same as A (no text configured)"))
     out = []
     for name, im, note in variants:
-        p = _save(im, out_dir / f"thumb_{name}.jpg")
-        im.resize((320, 180), Image.LANCZOS).save(out_dir / f"thumb_{name}_small.jpg", quality=85)
+        base = f"thumb_{name}{'_' + stamp if stamp else ''}"  # unique names: Windows can't overwrite open files
+        p = _save(im, out_dir / f"{base}.jpg")
+        im.resize((320, 180), Image.LANCZOS).save(out_dir / f"{base}_small.jpg", quality=85)
         out.append({"path": p, "variant": name, "note": note, "bytes": p.stat().st_size})
     return out

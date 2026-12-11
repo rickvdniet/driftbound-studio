@@ -198,7 +198,7 @@ def main():
         print(f"\nDry run: nothing saved. Pivot check: {out_dir / 'pivot_check.jpg'}")
         return
 
-    (out_dir / "config_before.json").write_text(json.dumps({k: data.get(k) for k in ("animation", "audio", "scene")}, indent=1))
+    (out_dir / "config_before.json").write_text(json.dumps({k: data.get(k) for k in ("animation", "audio", "scene")}, indent=1), encoding="utf-8")
     with session() as db:
         p = db.get(Project, pid)
         pipeline.update_config(db, p, animation=anim, audio=audio, scene=scene)

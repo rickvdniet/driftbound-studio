@@ -30,6 +30,8 @@ DEFAULTS: dict[str, dict] = {
         ),
         "channel_keywords": ["sleep sounds", "ambience", "relaxing sounds", "study ambience", "space ambience"],
         "thumbnail_guidelines": "One clear focal point, cinematic contrast, minimal text (max 3 words), no claims.",
+        # Planned playlists. Metadata suggests one only after you mark it as real on the channel:
+        # add "youtube_id": "PL..." (or "exists": true) to it in Settings.
         "playlists": [
             {"name": "Deep Sleep Worlds", "description": "Long, calm environments for falling and staying asleep.", "categories": ["sleep"]},
             {"name": "Focus & Study Ambience", "description": "Steady background worlds for reading, studying and work.", "categories": ["study", "focus"]},

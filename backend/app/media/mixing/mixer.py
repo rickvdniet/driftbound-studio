@@ -14,8 +14,59 @@ REFERENCE_LUFS = -20.0  # imported recordings are leveled to this before their g
 MIX_VERSION = 3  # bump when mixer output changes for the same config (invalidates cached master gain)  # fixed chunk size => preview and final are sample-identical over the overlap
 
 
+def _resample_speed(x: np.ndarray, speed: float) -> np.ndarray:
+    """Play x at `speed` (0.98-1.02: pitch and tempo change together, like a slightly faster/slower tape)."""
+    from fractions import Fraction
+    speed = float(np.clip(speed, 0.98, 1.02))
+    if abs(speed - 1) < 1e-6:
+        return x
+    fr = Fraction(1 / speed).limit_denominator(400)
+    return signal.resample_poly(x, fr.numerator, fr.denominator, axis=0)
+
+
+def join_segments(clip: np.ndarray, sr: int, segments, crossfade_s: float = 0.5, speed: float = 1.0) -> np.ndarray:
+    """Cut [start_s, end_s(, speed)] pieces out of a recording and join them with equal-power crossfades."""
+    pieces = []
+    for sg in segments:
+        a, b = int(max(0, sg[0]) * sr), int(min(len(clip) / sr, sg[1]) * sr)
+        if b - a < sr // 10:
+            continue
+        pieces.append(_resample_speed(clip[a:b], sg[2] if len(sg) > 2 else speed))
+    if not pieces:
+        raise ValueError("segments select nothing from the recording; use [start_s, end_s] pairs within its length")
+    out = pieces[0]
+    for nxt in pieces[1:]:
+        x = int(min(crossfade_s * sr, len(out) // 2, len(nxt) // 2))
+        if x < 1:
+            out = np.concatenate([out, nxt])
+            continue
+        t = np.linspace(0, np.pi / 2, x)[:, None]
+        out = np.concatenate([out[:-x], out[-x:] * np.cos(t) + nxt[:x] * np.sin(t), nxt[x:]])
+    return out
+
+
+def level_ride(clip: np.ndarray, sr: int, max_db: float, window_s: float = 8.0) -> np.ndarray:
+    """Slow automatic level ride: evens out loudness changes over ~window_s, never more than +-max_db."""
+    if max_db <= 0 or len(clip) < 2 * sr:
+        return clip
+    hop = sr // 2
+    n = len(clip) // hop
+    rms = np.sqrt(np.mean(clip[: n * hop].reshape(n, hop, -1) ** 2, axis=(1, 2)) + 1e-12)
+    db = 20 * np.log10(rms)
+    k = max(1, int(window_s * sr / hop))
+    smooth = np.convolve(np.pad(db, (k // 2, k - 1 - k // 2), mode="edge"), np.ones(k) / k, mode="valid")
+    gain_db = np.clip(np.median(db) - smooth, -max_db, max_db)
+    g = 10 ** (np.interp(np.arange(len(clip)), np.arange(n) * hop + hop / 2, gain_db) / 20)
+    return clip * g[:, None]
+
+
 class FileLoopLayer(Layer):
-    """Imported (licensed) recording, looped with an equal-power crossfade and a seeded start offset."""
+    """Imported (licensed) recording, looped with an equal-power crossfade and a seeded start offset.
+
+    params: path, crossfade_s (loop seam), segments [[start_s, end_s] or [start_s, end_s, speed], ...] to keep only
+    clean parts (joined with equal-power crossfades of segment_crossfade_s), speed (0.98-1.02, default for all
+    segments), level_ride_db (slow automatic level ride, max +-dB; 0 = off), norm_db (override auto-level).
+    Stereo balance: the layer's "pan" (-1 left .. +1 right)."""
 
     def setup(self):
         path, xf = Path(self.p["path"]), self.p.get("crossfade_s", 3.0)
@@ -30,6 +81,12 @@ class FileLoopLayer(Layer):
             lufs = ff.loudness(path, duration=120)["integrated_lufs"]
             norm = 0.0 if lufs is None else float(np.clip(REFERENCE_LUFS - lufs, -12, 40))
         clip *= 10 ** (norm / 20)
+        if self.p.get("segments"):
+            clip = join_segments(clip, self.sr, self.p["segments"], float(self.p.get("segment_crossfade_s", 0.5)),
+                                 float(self.p.get("speed", 1.0)))
+        elif self.p.get("speed", 1.0) != 1.0:
+            clip = _resample_speed(clip, float(self.p["speed"]))
+        clip = level_ride(clip, self.sr, float(self.p.get("level_ride_db", 0)))
         x = int(min(xf * self.sr, len(clip) // 3))
         if x > 0:
             t = np.linspace(0, np.pi / 2, x)[:, None]
