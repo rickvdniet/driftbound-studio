@@ -65,12 +65,15 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
 
 def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
     """Effects in drawing order: pan layers first (lower z first, right above the base image), then every
-    other effect in list order. Effects with "attach_to": <pan layer id> are built on that layer's strip
+    other effect in list order, then glass reflections on top of everything. Effects with "attach_to": <pan layer id> are built on that layer's strip
     (their mask in strip coordinates) and drawn by the layer, so they move with it."""
     cfgs = [(i, e) for i, e in enumerate(anim.get("effects", [])) if e.get("enabled", True)]
     pans, others, attached = {}, [], []
     for i, e in cfgs:
         if e.get("attach_to"):
+            if e["type"] == "glass_reflection":
+                raise ValueError(f"Glass reflection '{e.get('id', e['type'])}' cannot be attached to a pan layer: "
+                                 "it reflects the room, so it stays still on the glass")
             attached.append((i, e))
             continue
         obj = _make_effect(e, i, anim, w, h, T, fps, workspace, base, _effect_mask(e, anim, w, h, workspace), w)
@@ -95,7 +98,8 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
         mask = build_mask(spec, pan.ws, pan.hs, workspace)  # polygons normalized to the strip, not the frame
         pan.children.append(_make_effect(e, i, anim, pan.ws, pan.hs, T, fps, workspace, strip_rgb, mask, w))
     ordered = sorted(pans.values(), key=lambda o: float((o.cfg.get("params") or {}).get("z", 0)))
-    return ordered + others
+    on_top = [o for o in others if o.cfg["type"] == "glass_reflection"]
+    return ordered + [o for o in others if o.cfg["type"] != "glass_reflection"] + on_top
 
 GRAIN_SIGMA = 1.4
 GRAIN_NORM = 2 * np.sqrt(np.pi) * GRAIN_SIGMA  # std of blurred unit white noise is 1 / (2 sqrt(pi) sigma)

@@ -381,6 +381,8 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     # Frame-wide light (ambient glow) legitimately changes everything a little; measure motion without it.
     light_only = [e for e in effects if _full_mask(e) and _is_light(e)]
     movers = [e for e in effects if e not in light_only]
+    # static overlays (glass reflection) never change over time: their area is checked like the rest
+    movers = [e for e in movers if not getattr(e, "STATIC", False)]
     if any(_full_mask(e) for e in movers):
         items.append(_item("static", "Areas without effects stay still", "n/a", None, None,
                            "A moving effect covers the full frame, so there is no static area to check"))

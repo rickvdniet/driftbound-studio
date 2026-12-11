@@ -1397,3 +1397,101 @@ def test_two_pan_layers_on_one_mask_draw_in_z_order(ws):
     eff = build_effects(base, anim, 320, 180, 60, 10, ws)
     assert [e.cfg["id"] for e in eff] == ["near", "far"]
     assert abs(compose_frame(base, eff, 7, 60, anim).astype(int)[130, 160, 0] - 255) <= 2
+
+
+# ---------------------------------------------------------------- glass reflection + particle streaks
+
+def _glass_base(w=480, h=270):
+    x = np.linspace(0, 1, w, dtype=np.float32)
+    base = np.zeros((h, w, 3), np.float32)
+    base[:] = (0.1 + 0.8 * (x > 0.75))[None, :, None]  # bright lamp on the far right of the room
+    return base
+
+
+def test_glass_reflection_is_a_static_flipped_blurred_screen_on_top(ws):
+    from app.media.rendering.render import build_effects, compose_frame
+    path = _pan_strip(ws)
+    base = _glass_base()
+    win = {"rect": [0.1, 0.2, 0.5, 0.8], "feather": 0}
+    anim = {"masks": {"window": win}, "effects": [
+        {"type": "glass_reflection", "id": "glass", "mask": "window", "params": {"tint": "#FFB070"}},
+        {"type": "particles", "id": "snow", "mask": "window", "params": {"kind": "snow", "count": 60}},
+        {**_pan_cfg(path), "mask": "window"}]}
+    eff = build_effects(base, anim, 480, 270, 60, 10, ws)
+    assert [e.cfg["id"] for e in eff] == ["valley", "snow", "glass"]  # on top of pan layers and particles
+    g = eff[-1]
+    # static: the same contribution every frame, cached once
+    c0 = g.contrib.copy()
+    a, b = g(base.copy(), 0), g(base.copy(), 37)
+    assert np.array_equal(a, b) and np.array_equal(g.contrib, c0)
+    # flipped: the lamp on the right of the room shows on the LEFT of the glass; screen only brightens
+    assert c0[135, 60].mean() > c0[135, 230].mean()
+    assert (a >= base - 1e-6).all() and np.abs(a - base)[:, 250:].max() < 1e-6  # nothing outside the mask
+    assert c0.max() <= 0.10 + 1e-6                                              # default opacity 0.10
+    assert c0[135, 60, 2] > c0[135, 60, 0]                                      # warm tint: more red than blue
+    # moving layers behind it still move; the reflection over them does not
+    fr = [compose_frame(base, eff, f, 60, anim) for f in (0, 30)]
+    assert np.abs(fr[0].astype(int) - fr[1]).max() > 0
+    with pytest.raises(ValueError):
+        build_effects(base, {"effects": [{**_pan_cfg(path)}, {"type": "glass_reflection", "attach_to": "valley"}]},
+                      480, 270, 60, 10, ws)
+
+
+def test_glass_reflection_blur_is_resolution_independent():
+    from app.media.animation.effects import EFFECTS
+    prof = []
+    for w, h in [(480, 270), (960, 540)]:
+        base = _glass_base(w, h)
+        e = EFFECTS["glass_reflection"](w, h, 60, 10, {"opacity": 1.0}, np.ones((h, w), np.float32), 1, base)
+        row = e.contrib[h // 2, :, 0]
+        prof.append(np.interp(np.linspace(0, 1, 200), np.linspace(0, 1, w), row))
+    assert np.abs(prof[0] - prof[1]).max() < 0.02
+
+
+def _one_flake(streak, wind=0.0):
+    from app.media.animation.effects import EFFECTS
+    w, h = 400, 400
+    p = {"kind": "snow", "count": 1, "size": [3, 3], "speed": [120, 120], "sway": 0, "wind": wind, "opacity": 1.0,
+         "depth_blur": 0, "streak": streak}
+    return EFFECTS["particles"](w, h, 120, 12, p, np.ones((h, w), np.float32), 5, np.zeros((h, w, 3), np.float32))
+
+
+def test_particle_streak_stretches_along_velocity_and_fades():
+    e0, e = _one_flake(0), _one_flake(2.0)
+    assert e0.tail_pad == 0 and e.tail_pad > 0
+    f = next(f for f in range(120) if 150 < e.positions(f)[1][0] < 350)
+    x, y = (float(v[0]) for v in e.positions(f))
+    vx, vy = (float(v[0]) for v in e.velocities(f))
+    assert abs(vx) < 1e-9 and vy > 0  # falling straight down
+    L = 2.0 * vy
+    img = e(np.zeros((400, 400, 3), np.float32), f)[..., 0]
+    ys, xs = np.nonzero(img > 0.02)
+    assert ys.min() < y - 0.7 * L and ys.max() < y + 8     # tail reaches up behind the flake, not ahead
+    assert xs.max() - xs.min() < 16                        # only stretched along the velocity
+    head, mid, end = (img[int(round(y - t * L)), int(round(x))] for t in (0.0, 0.5, 0.9))
+    assert head > mid > end                                # alpha falls off along the streak
+    round_ = e0(np.zeros((400, 400, 3), np.float32), f)[..., 0]
+    assert (round_ > 0.02).sum() < (img > 0.02).sum()
+
+
+def test_particle_streak_follows_wind_and_loops_seamlessly(ws):
+    import cv2
+    from app.media.rendering.render import loop_check
+    e = _one_flake(3.0, wind=4000)
+    vx, vy = e.velocities(10)
+    assert vx[0] > 0 and vy[0] > 0  # tail points up-left, against the motion
+    img = ws / "base_streak.png"
+    cv2.imwrite(str(img), np.full((90, 160, 3), 30, np.uint8))
+    for kind in ("snow", "embers"):
+        r = loop_check(None, img, {"effects": [{"type": "particles", "params": {"kind": kind, "streak": 2, "wind": 30}}]},
+                       160, 90, 12, 4, ws)
+        assert r["seamless"], (kind, r)
+
+
+def test_qa_treats_glass_reflection_as_static_but_visible(ws):
+    res = _qa(ws, [{"type": "glass_reflection", "id": "glass", "mask": {"rect": [0.1, 0.1, 0.5, 0.6], "feather": 0},
+                    "params": {"opacity": 0.3}}], tmpname="qa_glass")
+    assert _find(res, "Visible: glass")[0]["status"] == "pass"
+    assert _find(res, "Seamless loop: glass")[0]["status"] == "pass"
+    assert _find(res, "Stays inside its mask: glass")[0]["status"] == "pass"
+    assert _find(res, "Areas without effects stay still")[0]["status"] == "pass"  # its area is checked too

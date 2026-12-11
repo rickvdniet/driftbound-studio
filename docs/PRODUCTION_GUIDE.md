@@ -18,7 +18,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | Effect | Use for | Key params |
 |---|---|---|
 | `particles` kind `rain` | rain outside windows | count, speed [per s], size, angle, opacity |
-| `particles` kind `snow` / `dust` / `embers` / `bubbles` | snow, floating particles, fire embers, underwater | count, speed, size, sway, wind, direction, color |
+| `particles` kind `snow` / `dust` / `embers` / `bubbles` | snow, floating particles, fire embers, underwater | count, speed, size, sway, wind, direction, color, streak (default 0: round; e.g. 1.5 stretches each particle along its velocity into a tail of 1.5 x its speed in px per frame, fading out along the tail; rain keeps its own streaks) |
 | `window_droplets` | rain on glass (refraction + sliding drops) | count, sliders, radius, slide_speed |
 | `stars` | twinkle of new and existing stars, optional drift | count, twinkle, drift_wraps (0 = still), radius |
 | `fog` kind `fog` / `clouds` | mist, slowly moving clouds | density, scale, speed, color |
@@ -29,6 +29,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `smoke` | chimney smoke: thin wisp that always starts at the source, rises, bends, fades out | source [x,y] (normalized; or bottom-centre of the mask), height, width [base, top], bend, rise, opacity, color, turbulence, wiggle, wavelength, wisps, fade_start |
 | `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
+| `glass_reflection` | a faint mirror image of the room on window glass: the base image flipped horizontally, blurred, screen-blended into the mask; static and always drawn on top of every other effect (pan layers, snow, rain), never attached to a pan layer | radius (blur sigma as a fraction of the frame width, default 0.025 = 48 px @1920), opacity (0.10), tint (optional colour, e.g. "#FFB070"), tint_amount (0.35) |
 | `pan_layer` | parallax for window views: a horizontally seamless RGBA strip (far valley, mountains, passing landscape) slides behind a mask such as `window`; imported via "Pan layer" with license | tiles_per_loop (whole number ≥ 1, default 1), direction (+1 = moves right, −1 = left), y_offset (top of the strip) and scale (strip height), both fractions of the frame height, opacity, z (order among pan layers) |
 | `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
 
@@ -161,7 +162,7 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Real displacement (sway) | peak tip shift (outer 15% of the crown) in output px and px @1920 | warn outside 1-4 px @1920 |
 | Real displacement (pan_layer) | horizontal speed measured from the rendered strip (phase correlation), px/s @1920, vs the speed the settings imply | sign wrong or off by > 5% |
 | Lit windows (window_lights) | number lit over time (also for lights attached to a pan layer) | all lit at once |
-| Static areas | change outside all effect areas (frame-wide light excluded; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
+| Static areas | change outside all effect areas (frame-wide light excluded; a glass reflection never moves, so its area is still checked; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
 | Brightness pumping | whole-frame mean range over the loop | > 3 (warn > 1) |
 | Audio | loudness, true peak, clipping, LRA, silence, stereo balance per 5 s, layer roles, accent events | errors |

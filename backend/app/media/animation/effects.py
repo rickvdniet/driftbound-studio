@@ -115,12 +115,22 @@ class Particles(Effect):
     params: kind(snow|rain|embers|dust|bubbles), count, size=[min,max], speed=[min,max] per s,
             direction(down|up), wind per s (+ = to the right, - = to the left; with scene wind the scene's
             direction wins and wind sets only the drift speed, unless wind_source: "own"), sway, color, opacity,
-            depth_blur.
+            depth_blur, streak (0 = round particles; > 0 stretches each particle along its velocity into a tail
+            of streak x its speed in px/frame, fading to nothing at the end; rain keeps its own fixed streaks).
             Lengths: fractions of frame width with "units": "frac", else px @1920 (see LENGTH_PARAMS).
     """
     TYPE = "particles"
 
     def setup(self):
+        self.streak = max(0.0, float(self.p.get("streak", 0.0))) if self.p.get("kind", "snow") != "rain" else 0.0
+        self.tail_pad = 0.0  # off-frame room for tails, so a tail never vanishes while still in view
+        self._layout()
+        if self.streak > 0:
+            # the room needed depends on the final (integer-wrap) speeds: lay out again once with that room
+            self.tail_pad = 1.1 * self.streak * float(np.hypot(*self.max_velocity()))
+            self._layout()
+
+    def _layout(self):
         p, w, h = self.p, self.w, self.h
         self.kind = p.get("kind", "snow")
         n = int(p.get("count", 400))
@@ -131,9 +141,10 @@ class Particles(Effect):
         else:
             self.bx0, self.bx1, self.by0, self.by1 = 0, w, 0, h
         r = self.ref
-        self.margin = 30 * r
-        self.span = (self.by1 - self.by0) + 60 * r
-        self.wspan = (self.bx1 - self.bx0) + 80 * r
+        self.margin = 30 * r + self.tail_pad
+        self.span = (self.by1 - self.by0) + 2 * self.margin
+        self.xpad = 40 * r + self.tail_pad
+        self.wspan = (self.bx1 - self.bx0) + 2 * self.xpad
         depth = self.rng.uniform(0, 1, n) ** 1.5  # many far, few near
         smin, smax = self.length("size")
         vmin, vmax = self.length("speed")
@@ -141,7 +152,7 @@ class Particles(Effect):
         speeds = vmin + (vmax - vmin) * depth
         self.k = np.array([self.cycles(v, self.span) for v in speeds])
         self.y0 = self.rng.uniform(0, self.span, n)
-        self.x0 = self.rng.uniform(self.bx0 - 40 * r, self.bx1 + 40 * r, n)
+        self.x0 = self.rng.uniform(self.bx0 - self.xpad, self.bx1 + self.xpad, n)
         self.sway_m = self.rng.integers(1, 6, n)
         self.sway_ph = self.rng.uniform(0, TAU, n)
         self.sway = self.length("sway") * (0.4 + depth)
@@ -165,11 +176,25 @@ class Particles(Effect):
         travel = (self.y0 + self.k * self.span * ph) % self.span
         y = self.by0 + (travel if self.down else self.span - travel) - self.margin
         x = (self.x0 + self.wind_k * self.wspan * ph + self.sway * np.sin(TAU * self.sway_m * ph + self.sway_ph))
-        x = (x - self.bx0 + 40 * self.ref) % self.wspan + self.bx0 - 40 * self.ref
+        x = (x - self.bx0 + self.xpad) % self.wspan + self.bx0 - self.xpad
         return x, y
+
+    def velocities(self, f):
+        """Exact per-particle velocity (px/frame) at frame f: the time derivative of positions()."""
+        ph = f / self.T
+        vy = self.k * self.span / self.T * (1 if self.down else -1)
+        vx = (self.wind_k * self.wspan + self.sway * TAU * self.sway_m * np.cos(TAU * self.sway_m * ph + self.sway_ph)) / self.T
+        return vx, np.broadcast_to(vy, vx.shape)
+
+    def max_velocity(self):
+        """Upper bound of |vx| and |vy| (px/frame) over the loop."""
+        return (float(np.max(np.abs(self.wind_k * self.wspan) + self.sway * TAU * self.sway_m)) / self.T,
+                float(np.max(self.k * self.span)) / self.T)
 
     def __call__(self, frame, f):
         x, y = self.positions(f)
+        if self.streak > 0:
+            vx, vy = self.velocities(f)
         ph = f / self.T
         out = frame
         for g in range(3):
@@ -181,7 +206,8 @@ class Particles(Effect):
             if self.kind == "embers":
                 a = a * (0.6 + 0.4 * np.sin(TAU * self.flick_k[sel] * ph + self.flick_ph[sel]))
                 a = a * np.clip((y[sel] - self.by0) / (self.span * 0.6), 0, 1)  # fade out while rising
-            for xi, yi, si, ai in zip(x[sel], y[sel], self.size[sel], a):
+            vsel = zip(vx[sel], vy[sel]) if self.streak > 0 else iter(lambda: (0.0, 0.0), None)
+            for xi, yi, si, ai, (vxi, vyi) in zip(x[sel], y[sel], self.size[sel], a, vsel):
                 if self.kind == "rain":
                     L = 6 * self.ref + si * 10
                     dx, dy = np.sin(self.angle) * L, np.cos(self.angle) * L
@@ -189,6 +215,8 @@ class Particles(Effect):
                              float(ai), max(1, int(si * 0.6)), cv2.LINE_AA, shift=2)
                 elif self.kind == "bubbles":
                     cv2.circle(layer, (int(xi * 4), int(yi * 4)), int(si * 4), float(ai), 1, cv2.LINE_AA, shift=2)
+                elif self.streak > 0:
+                    self._tail(layer, xi, yi, si, ai, vxi, vyi)
                 else:
                     cv2.circle(layer, (int(xi * 4), int(yi * 4)), max(1, int(si * 2)), float(ai), -1, cv2.LINE_AA, shift=2)
             blur = ((2 - g) * float(self.p.get("depth_blur", 1.2)) + 0.6) * self.ref
@@ -196,6 +224,22 @@ class Particles(Effect):
             layer *= self.mask
             out = out * (1 - layer[..., None] * 0.15) + layer[..., None] * self.color  # light occlusion + add
         return out
+
+
+    def _tail(self, layer, x, y, size, alpha, vx, vy):
+        """Particle stretched backwards along its velocity: streak x speed px long, alpha falling to 0 at the end.
+        Drawn from the tail end to the head, so the brighter part always lies on top."""
+        L = self.streak * float(np.hypot(vx, vy))
+        r = max(1, int(size * 2))
+        if L < 0.5:
+            cv2.circle(layer, (int(x * 4), int(y * 4)), r, float(alpha), -1, cv2.LINE_AA, shift=2)
+            return
+        ux, uy = vx / np.hypot(vx, vy), vy / np.hypot(vx, vy)
+        n = int(min(24, max(2, np.ceil(L / max(size * 0.5, 0.5)))))  # steps no longer than ~half a particle
+        for i in range(n, -1, -1):
+            t = i / n
+            px, py = x - ux * L * t, y - uy * L * t
+            cv2.circle(layer, (int(px * 4), int(py * 4)), r, float(alpha * (1 - t)), -1, cv2.LINE_AA, shift=2)
 
 
 class Stars(Effect):
@@ -931,6 +975,44 @@ class PanLayer(Effect):
         return out
 
 
+class GlassReflection(Effect):
+    """A faint, soft mirror image of the room on window glass: the base image flipped horizontally, blurred,
+    and screen-blended into the mask. Static (it reflects the room, so it does not move with pan layers) and
+    always drawn on top of every other effect, so it lies over the landscape, snow and rain behind the glass.
+
+    params: radius (blur, gaussian sigma as a fraction of the frame width, default 0.025 = 48 px @1920),
+            opacity (0.10), tint (optional colour, e.g. "#FFB070" for a warm room), tint_amount (0.35)
+    """
+    TYPE = "glass_reflection"
+    STATIC = True  # QA: does not change over time, so it does not hide motion elsewhere
+
+    def setup(self):
+        p, w, h = self.p, self.w, self.h
+        sigma = float(p.get("radius", 0.025)) * self.frame_w
+        src = np.ascontiguousarray(self.base[:, ::-1]).astype(np.float32)
+        # blur at reduced size (sigma ~8 px there): same look, a fraction of the cost of a 50-100 px kernel
+        f = max(1.0, sigma / 8.0)
+        small = cv2.resize(src, (max(2, int(round(w / f))), max(2, int(round(h / f)))), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (0, 0), sigma / f) if sigma > 0 else small
+        src = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
+        if p.get("tint"):
+            t = float(p.get("tint_amount", 0.35))
+            src = src * ((1 - t) + t * hex2bgr(p["tint"]))
+        k = (self.mask * float(p.get("opacity", 0.10)) * self.intensity)[..., None]
+        self.contrib = np.clip(src, 0, 1) * k  # cached once: the effect is static
+        ys, xs = np.nonzero(self.mask > 0.01)
+        self.roi = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1) if len(xs) else None
+
+    def __call__(self, frame, f):
+        if self.roi is None:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        out = frame.copy()
+        reg, c = frame[y0:y1, x0:x1], self.contrib[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = reg + c - reg * c  # screen: 1 - (1 - frame)(1 - reflection)
+        return out
+
+
 EFFECTS = {
     "video_overlay": VideoOverlay,
     "smoke": Smoke,
@@ -938,5 +1020,5 @@ EFFECTS = {
     "window_lights": WindowLights,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
-    "pan_layer": PanLayer,
+    "pan_layer": PanLayer, "glass_reflection": GlassReflection,
 }

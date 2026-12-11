@@ -17,7 +17,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights"];
+const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -200,6 +200,10 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                       <option value="">(frame)</option>{anim.effects.filter((x: any) => x.type === "pan_layer").map((x: any) => <option key={x.id}>{x.id}</option>)}</select></label>}
                 <Btn kind="danger" onClick={() => put(anim.effects.filter((_: any, j: number) => j !== i))}>Remove</Btn>
               </div>
+              {e.type === "particles" && (e.params?.streak ?? 0) > 0 && e.params?.kind !== "rain" ? <div className="text-xs text-white/50">
+                streak {e.params.streak}: each particle gets a fading tail of {e.params.streak} × its speed per frame</div> : null}
+              {e.type === "glass_reflection" && <div className="text-xs text-white/50">
+                static mirror image of the room on the glass, drawn on top of everything (pan layers, snow); blur radius {e.params?.radius ?? 0.025} of the width, opacity {e.params?.opacity ?? 0.1}</div>}
               {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
