@@ -10,7 +10,7 @@ preview approval and everything after it. A full render then refuses to start un
 You can rebuild assets on their own: "Rebuild audio only" and "Rebuild visuals only" keep the other part.
 
 ## Animation (procedural, default)
-The camera stays still. Every effect is **seamless by construction** over the loop length (default 60 s):
+The camera stays still. Every effect is **seamless by construction** over the loop length (`render.loop_seconds`, default 60 s, set per project with "loop" in section 3):
 - Particles (rain, snow, embers, dust, bubbles) travel a whole number of screen heights per loop. Speeds are rounded to the nearest whole-number value.
 - Flicker and twinkle use exactly periodic spectra.
 - Slow fields (fog, clouds, caustics, water shimmer, vegetation sway) use *two-phase flow*: two offset copies crossfade with constant contrast, so any slow drift speed loops without a seam and without playing in reverse.
@@ -55,6 +55,11 @@ after the base image (lower `z` first), below every other effect (snow, fog and 
 The import checks that the right edge continues into the left edge and warns when it does not.
 Strip widths are rounded to whole pixels per resolution, so the preview and the final differ by less than 0.1%
 in speed; the motion is otherwise identical.
+
+**Several pan layers on one mask** (e.g. far mountains and nearer hills in the same window): import each strip
+into the same mask and give the far layer the lower `z`; layers are drawn lower `z` first, whatever their order
+in the list (equal `z` falls back to list order, and the editor warns). Each layer has its own derived speed,
+so for parallax let the near layer travel more per loop (more tiles, or a larger scale).
 
 **Attaching effects to a pan layer.** Set `"attach_to": "<pan layer id>"` on another effect (the "attach to"
 select in section 3) and it is drawn on the strip, so it moves with it, e.g. `window_lights` in the houses of
@@ -103,12 +108,12 @@ Master: profile low-pass, loudness target (sleep ≈ −20 LUFS, focus ≈ −18
 rules), soft limiter at the true-peak ceiling, fade in and out.
 
 **Loudness and reproducibility.** The preview job measures the raw mix once, computes a master gain, and caches it per audio-config
-hash. The final render uses the same seeds, chunk size and gain, so its first 60 s are sample-identical to the
+hash. The final render uses the same seeds, chunk size and gain, so its first loop (`render.loop_seconds`) is sample-identical to the
 approved preview (`test_audio_determinism_and_chunking`).
 Procedural layers never repeat, so an 8-hour video has no audible loop. Imported recordings loop with an equal-power
 crossfade and a seeded start offset.
 
-Previews: per-layer stems (play together with mute/solo), a 60 s mix, and an optional 10-minute "long audio check".
+Previews: per-layer stems (play together with mute/solo), a mix one loop long, and an optional 10-minute "long audio check".
 
 ## Licensed recordings
 Synthesis is weakest for birdsong, real crackling fire, streams and specific trains. Import recordings with:
@@ -129,6 +134,15 @@ segments it only reports what is still inside them.
    AAC 192 kbps, 48 kHz. `-t` sets the exact duration and `+faststart` makes it web-optimized. Memory use stays flat.
 3. Disk check before starting: the estimate is master size × repeats + audio bitrate × duration, plus a margin.
 Durations offered: 30 s, 1 min, 10 min, 1, 2, 3, 4 and 8 h (YouTube's limit is 12 h; verify yours).
+
+**Loop length.** `render.loop_seconds` (2-600 s, a whole number of frames at the project fps; "loop" in section 3)
+is the length of the one visual master. Every effect, the gust signal and the pan layers are periodic in it.
+The preview build renders one full loop, muxes a preview of the same length (the loop seam is in what you
+approve), runs the loop check over it, and qa_auto samples frames spread over the whole loop (0, 5, 15, 30, 45 and
+58 s for 60 s; scaled for other lengths). The audio gain is measured over one loop (at least 60 s). The final
+render repeats that master by stream copy, so the 8-hour video uses the same loop. A longer loop (e.g. 180 s)
+hides repetition better and takes about 3x as long to build as 60 s. Changing it invalidates an approved
+preview, and the old visual master is no longer used: rebuild the visuals (a longer audio mix is fine).
 
 ## Automatic preview QA (qa_auto)
 Every preview build ends with an automatic check of the rendered frames (before encoding, half resolution,

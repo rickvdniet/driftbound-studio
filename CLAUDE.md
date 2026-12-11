@@ -29,6 +29,6 @@ cd frontend && npm run build                          # type-check + build
 ```
 
 ## Conventions
-- Determinism: audio renders in fixed 1 s chunks with seeded layers. The final's first 60 s equal the approved preview.
+- Determinism: audio renders in fixed 1 s chunks with seeded layers. The final's first `render.loop_seconds` equal the approved preview (one full loop).
 - Any time-varying visual must be periodic in the loop length (integer cycles or two-phase flow). Check with `loop_check`.
 - Config changes after an approval must call `state_machine.invalidate_from`.

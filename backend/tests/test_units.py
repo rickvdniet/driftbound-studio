@@ -1323,3 +1323,77 @@ def test_pan_strip_import_adds_layer_and_flags_a_bad_wrap(client, ws):
     assert any("seam" in w for w in res.json()["warnings"]) and res.json()["effect_id"] == "valley_2"
     assert client.post(f"/api/projects/{pid}/pan-layer/import", files={"file": ("x.png", good)},
                        data={"license": lic, "direction": "2"}).status_code == 400
+
+
+# ---------------------------------------------------------------- configurable loop length
+
+def test_loop_length_drives_preview_masters_and_qa_samples(client):
+    from sqlalchemy import select
+    from app.models import Asset, Project
+    from app.quality.qa_auto import sample_frames
+    from app.services import pipeline
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    # validation: a whole number of frames, within limits
+    assert client.put(f"/api/projects/{pid}/config", json={"render": {"loop_seconds": 1000}}).status_code == 400
+    assert client.put(f"/api/projects/{pid}/config", json={"render": {"loop_seconds": 6.04}}).status_code == 400
+    assert client.put(f"/api/projects/{pid}/config", json={"render": {"loop_seconds": 6}}).status_code == 200
+    client.post(f"/api/projects/{pid}/preview", json={"parts": ["visual", "audio"]})  # no seconds: one full loop
+    assert run_one(claim_next()) == "done"
+    with session() as db:
+        p = db.get(Project, pid)
+        kinds = {a.kind: a for a in db.scalars(select(Asset).where(Asset.project_id == pid))}
+        assert kinds["visual_master"].duration_s == 6 and kinds["preview"].duration_s == 6
+        assert kinds["audio_mix"].duration_s == 6
+        assert p.data["preview_render"]["loop_seconds"] == 6 and p.data["audio_gain"]["measure_s"] == 60
+        assert p.data["qa_auto"]["items"]
+    # changing the loop length makes the old master unusable (a visual rebuild is needed, audio is long enough)
+    client.put(f"/api/projects/{pid}/config", json={"render": {"loop_seconds": 3}})
+    with session() as db:
+        p = db.get(Project, pid)
+        miss = pipeline._missing_masters(pid, pipeline.anim_cfg(p), pipeline.audio_cfg_of(p), None, 3.0, 3.0)
+    assert "visual" in miss and "6 s loop" in miss and "audio" not in miss.split("visual")[0]
+    # QA samples spread over the whole loop
+    assert sample_frames(60 * 30, 30, 60) == [0, 150, 450, 900, 1350, 1740, 1799]
+    assert sample_frames(180 * 30, 30, 180) == [0, 450, 1350, 2700, 4050, 5220, 5399]
+
+
+def test_gain_is_measured_over_a_long_loop(client):
+    from app.models import Project
+    from app.services import pipeline
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    with session() as db:
+        p = db.get(Project, pid)
+        assert pipeline.gain_measure_seconds(p) == 60
+        p.data = {**p.data, "render": {**p.data["render"], "loop_seconds": 180}}
+        assert pipeline.gain_measure_seconds(p) == 180
+        assert pipeline.preview_seconds(p.data["render"]) == 180 and pipeline.preview_seconds(p.data["render"], {"seconds": 600}) == 600
+
+
+def test_two_pan_layers_on_one_mask_draw_in_z_order(ws):
+    import cv2
+    from app.media.rendering.render import build_effects, compose_frame
+    for name, color in (("far.png", (255, 0, 0)), ("near.png", (0, 0, 255))):
+        img = np.zeros((100, 400, 4), np.uint8)
+        img[:, :, :3] = color
+        img[50 if name == "near.png" else 0:, :, 3] = 255  # near: lower half opaque; far: fully opaque
+        cv2.imwrite(str(ws / name), img)
+    win = {"rect": [0.2, 0.2, 0.8, 0.8], "feather": 0}
+    far = {"type": "pan_layer", "id": "far", "mask": "window", "params": {"path": "far.png", "y_offset": 0.2, "scale": 0.6, "z": 0}}
+    near = {"type": "pan_layer", "id": "near", "mask": "window",
+            "params": {"path": "near.png", "y_offset": 0.2, "scale": 0.6, "z": 1, "tiles_per_loop": 2, "direction": 1}}
+    base = np.full((180, 320, 3), 0.5, np.float32)
+    for order in ([near, far], [far, near]):  # list order must not matter: z decides
+        anim = {"effects": order, "masks": {"window": win}}
+        eff = build_effects(base, anim, 320, 180, 60, 10, ws)
+        assert [e.cfg["id"] for e in eff] == ["far", "near"]
+        fr = compose_frame(base, eff, 7, 60, anim).astype(int)
+        assert abs(fr[60, 160, 0] - 255) <= 2 and fr[60, 160, 2] <= 2    # top of the window: far layer (blue in BGR)
+        assert abs(fr[130, 160, 2] - 255) <= 2 and fr[130, 160, 0] <= 2  # lower half: near layer in front
+        assert eff[0].speed_1920() != eff[1].speed_1920()                # each has its own derived speed
+    # swapping z puts the far layer in front everywhere
+    anim = {"effects": [far | {"params": far["params"] | {"z": 2}}, near], "masks": {"window": win}}
+    eff = build_effects(base, anim, 320, 180, 60, 10, ws)
+    assert [e.cfg["id"] for e in eff] == ["near", "far"]
+    assert abs(compose_frame(base, eff, 7, 60, anim).astype(int)[130, 160, 0] - 255) <= 2

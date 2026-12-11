@@ -107,6 +107,24 @@ def _geometry(project: Project) -> dict:
     return {k: r[k] for k in ("width", "height", "fps", "loop_seconds")}
 
 
+LOOP_MIN_S, LOOP_MAX_S = 2, 600
+
+
+def check_loop_seconds(r: dict):
+    """The loop is one visual master; every effect is periodic in it, so it must be a whole number of frames."""
+    loop_s, fps = float(r["loop_seconds"]), float(r["fps"])
+    if not LOOP_MIN_S <= loop_s <= LOOP_MAX_S:
+        raise StageError(f"Loop length must be between {LOOP_MIN_S} and {LOOP_MAX_S} s (got {loop_s:g} s)")
+    if abs(loop_s * fps - round(loop_s * fps)) > 1e-6:
+        raise StageError(f"Loop length {loop_s:g} s is not a whole number of frames at {fps:g} fps")
+
+
+def preview_seconds(r: dict, payload: dict | None = None) -> float:
+    """The preview covers one full loop by default, so the loop seam is part of what gets approved."""
+    s = (payload or {}).get("seconds")
+    return float(s) if s else float(r["loop_seconds"])
+
+
 def _check_geometry(project: Project):
     built = project.data.get("preview_render")
     if built and built != _geometry(project):
@@ -132,6 +150,7 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
     if audio is not None:
         _set(project, audio=audio)
     if render is not None:
+        check_loop_seconds({**project.data["render"], **render})
         before = _geometry(project)
         _set(project, render={**project.data["render"], **render})
         if _geometry(project) != before and sm.valid_approval(db, project, "preview"):
@@ -204,34 +223,41 @@ def job_generate_images(ctx, project_id: str, payload: dict):
     return {"assets": ids}
 
 
+def gain_measure_seconds(project: Project) -> float:
+    return max(60.0, float(project.data["render"]["loop_seconds"]))
+
+
 def _audio_gain(db, project: Project, sr: int, profile: dict, tmp: Path) -> float:
-    """Measure the raw mix once (60 s, gain 0) and derive the master gain for the target loudness.
-    Cached per audio-config hash so the approved preview and the final render use the same gain."""
+    """Measure the raw mix once (one loop, at least 60 s, gain 0) and derive the master gain for the target
+    loudness. Cached per audio-config hash and measuring length, so the approved preview and the final render
+    use the same gain."""
     h = sm.config_hash(audio_cfg_of(project), MIX_VERSION, profile)  # profile: target loudness changes invalidate it
+    measure_s = gain_measure_seconds(project)
     cache = project.data.get("audio_gain") or {}
-    if cache.get("hash") == h:
+    if cache.get("hash") == h and cache.get("measure_s", 60) == measure_s:
         return cache["gain_db"]
     cfg = dict(audio_cfg_of(project), master_gain_db=0.0, fade_in_s=0, fade_out_s=0)
-    render_wav(cfg, 60, tmp, sr, profile=profile)
+    render_wav(cfg, measure_s, tmp, sr, profile=profile)
     L = ff.loudness(tmp)
     tmp.unlink(missing_ok=True)
     if L["integrated_lufs"] is None:
         raise StageError("Mix is silent; enable at least one audible layer")
     gain = round(profile["target_lufs"] - L["integrated_lufs"], 2)
-    _set(project, audio_gain={"hash": h, "gain_db": gain, "measured_raw": L})
+    _set(project, audio_gain={"hash": h, "gain_db": gain, "measured_raw": L, "measure_s": measure_s})
     return gain
 
 
 def job_build_preview(ctx, project_id: str, payload: dict):
     """Build (or rebuild only the requested parts of) the visual master and audio preview, then mux a preview."""
     parts = set(payload.get("parts", ["visual", "audio"]))
-    seconds = float(payload.get("seconds", 60))
     with session() as db:
         p = db.get(Project, project_id)
         if not sm.valid_approval(db, p, "image"):
             raise StageError("Approve the visual direction (image) first")
         img = _image_path(db, p)
         r, rs = p.data["render"], settings_store.get(db, "render")
+        check_loop_seconds(r)
+        seconds = preview_seconds(r, payload)
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         sm.transition(db, p, "BUILDING_MASTERS", note=f"parts={sorted(parts)}")
         anim, audio_cfg = anim_cfg(p), audio_cfg_of(p)
@@ -300,7 +326,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                          duration_s=seconds, meta={"loudness": result["audio_loudness"], "gain_db": gain, "seed": audio_cfg.get("seed"),
                                                    "audio": audio_cfg})
             _set(p, audio_check=result["audio_check"])
-    missing = _missing_masters(project_id, anim, audio_cfg, gain)
+    missing = _missing_masters(project_id, anim, audio_cfg, gain, loop_s, seconds)
     if missing:
         # Partial build: what was built is kept; the preview needs the other part too.
         with session() as db:
@@ -333,7 +359,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         _set(p, qa_auto=qa)
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
         budget.record_local_render(db, project_id, time.time() - t0, "preview build")
-        sm.transition(db, p, "PREVIEW_READY", note="Representative 60 s preview ready")
+        sm.transition(db, p, "PREVIEW_READY", note=f"Preview ready: {seconds:g} s (loop {loop_s:g} s)")
     return {k: v for k, v in result.items() if k != "master"} | {"seconds": round(time.time() - t0, 1)}
 
 
@@ -344,7 +370,7 @@ def _replace_assets(db, project_id: str, kinds: tuple):
             db.delete(old)
 
 
-def _missing_masters(project_id: str, anim: dict, audio_cfg: dict, gain) -> str | None:
+def _missing_masters(project_id: str, anim: dict, audio_cfg: dict, gain, loop_s: float, seconds: float) -> str | None:
     """What a preview still needs: a visual master built from the current animation and an audio mix built from
     the current audio config (masters from an older config don't count). None when both are ready."""
     with session() as db:
@@ -357,10 +383,14 @@ def _missing_masters(project_id: str, anim: dict, audio_cfg: dict, gain) -> str 
             need.append("visual (no visual master yet)")
         elif (vm.meta or {}).get("animation") not in (None, anim):
             need.append("visual (the master was built from an older animation)")
+        elif vm.duration_s is not None and abs(float(vm.duration_s) - loop_s) > 1e-3:
+            need.append(f"visual (the master is a {float(vm.duration_s):g} s loop; the loop length is now {loop_s:g} s)")
         if not am or not wsp.resolve(am.path).exists():
             need.append("audio (no audio mix yet)")
         elif "audio" in (am.meta or {}) and am.meta["audio"] != audio_cfg:
             need.append("audio (the mix was built from an older audio config)")
+        elif am.duration_s is not None and float(am.duration_s) < seconds - 1e-3:  # longer is fine: the mux trims
+            need.append(f"audio (the mix is {float(am.duration_s):g} s; the preview is now {seconds:g} s)")
         return ", ".join(need) or None
 
 
@@ -428,7 +458,9 @@ def job_render_final(ctx, project_id: str, payload: dict):
             raise StageError("Duration exceeds the YouTube limit")
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         gain = (p.data.get("audio_gain") or {}).get("gain_db")
-        if (p.data.get("audio_gain") or {}).get("hash") != sm.config_hash(audio_cfg_of(p), MIX_VERSION, profile):
+        ag = p.data.get("audio_gain") or {}
+        if ag.get("hash") != sm.config_hash(audio_cfg_of(p), MIX_VERSION, profile) or \
+                ag.get("measure_s", 60) != gain_measure_seconds(p):
             raise StageError("Audio gain is stale; rebuild the preview")
         audio_cfg = dict(audio_cfg_of(p), master_gain_db=gain)
         master = _latest_asset_path(db, project_id, "visual_master")

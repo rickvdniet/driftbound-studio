@@ -178,6 +178,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
       <label className="text-xs">output <select aria-label="Output resolution" className={inputCls} value={p.data.render.height}
         onChange={async (e) => { const h = +e.target.value; await api.put(`/projects/${p.id}/config`, { render: { width: Math.round(h * 16 / 9), height: h } }); reload(); }}>
         <option value={1080}>1080p</option><option value={1440}>1440p (recommended)</option><option value={2160}>4K (slow to build)</option></select></label>
+      <LoopLength p={p} reload={reload} />
       <label className="text-xs" title="Subtle grain against banding in dark gradients. More grain = bigger files (0.002 ≈ 2x, 0.005 ≈ 8x the size)">grain
         <input aria-label="Film grain" type="range" min={0} max={0.01} step={0.001} defaultValue={anim.grain ?? 0}
           onMouseUp={async (e) => { await api.put(`/projects/${p.id}/config`, { animation: { ...anim, grain: +(e.target as HTMLInputElement).value } }); reload(); }} /> {anim.grain ?? 0}</label></>}>
@@ -221,6 +222,22 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
   );
 }
 
+function LoopLength({ p, reload }: { p: any; reload: () => void }) {
+  const r = p.data.render;
+  const [msg, setMsg] = useState("");
+  return (
+    <label className="text-xs" title="Length of the seamless visual loop. Every effect repeats exactly once per loop; the preview shows one full loop and the final repeats it. Longer loops hide repetition better but take proportionally longer to build. Changing it invalidates an approved preview.">
+      loop <input aria-label="Loop length in seconds" className={`${inputCls} w-16`} type="number" min={2} max={600} step={1} defaultValue={r.loop_seconds}
+        key={r.loop_seconds}
+        onBlur={async (e) => {
+          const v = +e.target.value;
+          if (v === r.loop_seconds) return;
+          try { await api.put(`/projects/${p.id}/config`, { render: { loop_seconds: v } }); setMsg(""); reload(); }
+          catch (x: any) { setMsg(String(x.message ?? x)); e.target.value = String(r.loop_seconds); }
+        }} /> s{msg && <span className="ml-1 text-amber-200">{msg}</span>}</label>
+  );
+}
+
 /** Speed of a pan layer is derived: one loop moves tiles_per_loop x the rendered strip width. */
 function panSpeed1920(params: any, render: { width: number; height: number; loop_seconds: number }) {
   const aspect = +params.strip_aspect;
@@ -236,6 +253,8 @@ function PanLayerControls({ p, e, set }: { p: any; e: any; set: (params: any) =>
   const okDir = pr.direction === 1 || pr.direction === -1 || pr.direction === undefined;
   const v = panSpeed1920(pr, p.data.render);
   const kids = p.data.animation.effects.filter((x: any) => x.attach_to === e.id).map((x: any) => x.id ?? x.type);
+  const sameZ = p.data.animation.effects.filter((x: any) => x !== e && x.type === "pan_layer" && x.enabled !== false && e.enabled !== false
+    && x.mask === e.mask && +(x.params?.z ?? 0) === +(pr.z ?? 0)).map((x: any) => x.id);
   return (
     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
       <label>tiles per loop <input aria-label="Tiles per loop" className={`${inputCls} w-14`} type="number" min={1} step={1} defaultValue={tiles}
@@ -247,6 +266,9 @@ function PanLayerControls({ p, e, set }: { p: any; e: any; set: (params: any) =>
         {` · one loop = ${tiles} × strip width`}</span>
       {!okTiles && <span className="text-amber-200">tiles per loop must be a whole number ≥ 1, or the loop jumps</span>}
       {!okDir && <span className="text-amber-200">direction must be +1 or −1</span>}
+      <label title="Drawing order among pan layers: lower z is drawn first (further away)">z <input aria-label="Pan layer z" className={`${inputCls} w-14`} type="number" step={1} defaultValue={pr.z ?? 0}
+        onBlur={(ev) => set({ ...pr, z: +ev.target.value })} /></label>
+      {sameZ.length > 0 && <span className="text-amber-200">same z as {sameZ.join(", ")} on mask "{e.mask}": list order decides; give the far layer the lower z</span>}
       {kids.length > 0 && <span className="text-white/50">carries: {kids.join(", ")}</span>}
     </div>
   );
@@ -390,7 +412,7 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
     <Card title="5 · Representative preview" actions={<>
       <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
         onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
-      <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual", "audio"] }).then(reload)}>Build preview (60 s)</Btn>
+      <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual", "audio"] }).then(reload)}>Build preview ({p.data.render.loop_seconds} s, one loop)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"] }).then(reload)}>Rebuild audio only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual"] }).then(reload)}>Rebuild visuals only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"], seconds: 600 }).then(reload)} title="Check variation and loop points">Long audio check (10 min)</Btn>

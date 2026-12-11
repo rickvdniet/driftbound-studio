@@ -12,7 +12,7 @@ import numpy as np
 from app.media.animation.effects import REFERENCE_WIDTH, Shimmer
 from app.media.rendering.render import build_effects, compose_frame, fit_image
 
-SAMPLE_S = (0, 5, 15, 30, 45, 58)
+SAMPLE_S = (0, 5, 15, 30, 45, 58)  # for a 60 s loop; longer/shorter loops scale these (see sample_frames)
 LOOP_RATIO_MAX = 2.0          # region jump at the loop point vs normal frame-to-frame change
 VISIBLE_MIN = 0.25            # mean |diff| (0..255) in the effect's region, effect on vs off
 PLUME_SOURCE_MIN = 0.10       # plume opacity just above its source, every sampled frame
@@ -99,6 +99,13 @@ def local_displacement(ref_u8: np.ndarray, cur_u8: np.ndarray, where: np.ndarray
     flow = cv2.calcOpticalFlowFarneback(ref_u8, cur_u8, None, 0.5, 3, 9, 3, 5, 1.1, 0)
     mag = np.hypot(flow[..., 0], flow[..., 1])[where]
     return float(np.percentile(mag, 95)) if mag.size else 0.0
+
+
+def sample_frames(T: int, fps: int, loop_s: float) -> list[int]:
+    """Sampled frames spread over the whole loop (0, 5, 15, 30, 45, 58 s for a 60 s loop, scaled for others),
+    plus the last frame."""
+    k = loop_s / 60.0
+    return sorted({min(T - 1, int(round(s * k * fps))) for s in SAMPLE_S} | {T - 1})
 
 
 def pan_speed(e, fps: int) -> dict:
@@ -201,7 +208,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     base = fit_image(image_path, W, H, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
     effects = build_effects(base, anim_q, W, H, T, fps, workspace)
     items, crops = [], []
-    samples = sorted({min(T - 1, int(round(s * fps))) for s in SAMPLE_S if s < loop_s} | {T - 1})
+    samples = sample_frames(T, fps, loop_s)
     comp = lambda f, eff=effects: compose_frame(base, eff, f, T, anim_q)
     full = {f: comp(f).astype(np.float32) for f in samples}
     base_u8 = np.clip(base * 255 + 0.5, 0, 255).astype(np.float32)

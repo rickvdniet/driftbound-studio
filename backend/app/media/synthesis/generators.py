@@ -2,8 +2,8 @@
 
 Every layer is a stateful, seeded stream: render(n) returns float32 (n, 2) and keeps filter state and
 pending events between calls, so 8 hours can be generated chunk by chunk with constant memory.
-Determinism: the mixer always pulls fixed-size chunks, so the first 60 s of a final render are
-sample-identical to the approved 60 s preview.
+Determinism: the mixer always pulls fixed-size chunks, so the first loop (render.loop_seconds) of a
+final render is sample-identical to the approved preview, which is one loop long.
 """
 import numpy as np
 from scipy import signal

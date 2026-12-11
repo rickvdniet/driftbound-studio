@@ -343,7 +343,10 @@ class ConfigIn(BaseModel):
 @api.put("/projects/{pid}/config")
 def project_config(pid: str, body: ConfigIn, db: Session = DB):
     p = project_or_404(db, pid)
-    pipeline.update_config(db, p, body.animation, body.audio, body.render, body.scene)
+    try:
+        pipeline.update_config(db, p, body.animation, body.audio, body.render, body.scene)
+    except pipeline.StageError as e:
+        err(e)
     return ser(p)
 
 
@@ -552,7 +555,7 @@ def build_preview(pid: str, body: dict, db: Session = DB):
     p = project_or_404(db, pid)
     if not sm.valid_approval(db, p, "image"):
         raise HTTPException(400, "Approve an image first")
-    return _job(db, "build_preview", pid, {"parts": body.get("parts", ["visual", "audio"]), "seconds": body.get("seconds", 60)})
+    return _job(db, "build_preview", pid, {"parts": body.get("parts", ["visual", "audio"]), "seconds": body.get("seconds")})
 
 
 @api.post("/projects/{pid}/preview/approve")
