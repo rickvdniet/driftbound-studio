@@ -101,6 +101,36 @@ def local_displacement(ref_u8: np.ndarray, cur_u8: np.ndarray, where: np.ndarray
     return float(np.percentile(mag, 95)) if mag.size else 0.0
 
 
+def pan_speed(e, fps: int) -> dict:
+    """Measured horizontal speed of a pan layer from its rendered pixels (phase correlation between frames),
+    in px/s of this frame and px/s @1920, next to the speed the settings imply."""
+    x0, y0, x1, y1 = e.roi
+    T, w = e.T, e.w
+    expect = e.dir * e.travel_px() / (T / fps)  # px/s at this resolution
+    # step between compared frames: shift of ~10% of the visible width (well inside phase correlation's range)
+    k = int(max(1, min(T // 4, np.floor(0.1 * (x1 - x0) * T / max(e.travel_px(), 1e-6)))))
+    win = cv2.createHanningWindow((x1 - x0, y1 - y0), cv2.CV_32F)
+    gray = lambda f: cv2.cvtColor(e.band(f)[0].astype(np.float32), cv2.COLOR_BGR2GRAY)
+    shifts = []
+    for f in (0, T // 3, 2 * T // 3):
+        (dx, _), resp = cv2.phaseCorrelate(gray(f), gray(f + k), win)
+        if resp > 0.05:
+            shifts.append(dx / k * fps)
+    meas = float(np.median(shifts)) if shifts else None
+    s = REFERENCE_WIDTH / w
+    return {"measured": meas, "measured_1920": None if meas is None else meas * s, "expected": expect,
+            "expected_1920": expect * s, "step_frames": k}
+
+
+def window_lights_item(e, T: int, fps: int):
+    levels = np.stack([e.levels(f) for f in range(0, T, max(1, fps // 2))])
+    lit = (levels > 0.5).sum(axis=1)
+    cap = max(1, int(np.ceil(e.n / 3)))
+    st = "fail" if lit.max() >= e.n else ("warn" if lit.max() > cap + 1 or lit.min() < 1 else "pass")
+    return _item("strength", f"Lit windows over time: {_name(e)}", st, f"{int(lit.min())}-{int(lit.max())} of {e.n}",
+                 f"1 to ~{cap}, never all", None, blocking=True, effect=_name(e))
+
+
 def _item(group, check, status, measured=None, target=None, detail=None, blocking=False, effect=None):
     return {"group": group, "check": check, "status": status, "measured": measured, "target": target,
             "detail": detail, "blocking": bool(blocking and status == "fail"), "effect": effect}
@@ -319,13 +349,26 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                                f"setting: {set_1920:.1f} px @1920 at the very tip (amplitude x wind force {e.force:.2f}); "
                                "the measured average over the outer crown is lower", effect=_name(e)))
         elif t == "window_lights":
-            levels = np.stack([e.levels(f) for f in range(0, T, max(1, fps // 2))])
-            lit = (levels > 0.5).sum(axis=1)
-            cap = max(1, int(np.ceil(e.n / 3)))
-            st = "fail" if lit.max() >= e.n else ("warn" if lit.max() > cap + 1 or lit.min() < 1 else "pass")
-            items.append(_item("strength", f"Lit windows over time: {_name(e)}", st,
-                               f"{int(lit.min())}-{int(lit.max())} of {e.n}", f"1 to ~{cap}, never all",
-                               None, blocking=True, effect=_name(e)))
+            items.append(window_lights_item(e, T, fps))
+        elif t == "pan_layer":
+            if e.roi is None:
+                items.append(_item("strength", f"Real displacement: {_name(e)}", "fail", "not visible", None,
+                                   "The strip does not overlap its mask: check y_offset, scale and the mask",
+                                   blocking=True, effect=_name(e)))
+                continue
+            sp = pan_speed(e, fps)
+            m, x = sp["measured_1920"], sp["expected_1920"]
+            ok = m is not None and np.sign(m) == np.sign(x) and abs(m - x) <= max(0.05 * abs(x), 0.3)
+            st = "warn" if m is None else ("pass" if ok else "fail")
+            items.append(_item("strength", f"Real displacement: {_name(e)}", st,
+                               "not measurable (too little detail in the strip)" if m is None else
+                               f"{m:+.1f} px/s @1920 ({sp['measured']:+.1f} px/s at {W} px wide, QA resolution)",
+                               f"{x:+.1f} px/s @1920 (= {e.tiles} x strip width per loop; + = to the right), within 5%",
+                               f"travel per loop {e.travel_px() * REFERENCE_WIDTH / W:.0f} px @1920; "
+                               f"measured over steps of {sp['step_frames']} frames", blocking=True, effect=_name(e)))
+            for c in e.children:
+                if (getattr(c, "cfg", {}) or {}).get("type") == "window_lights":
+                    items.append(window_lights_item(c, T, fps))
 
     # 6. static areas stay static (outside every effect area)
     # Frame-wide light (ambient glow) legitimately changes everything a little; measure motion without it.

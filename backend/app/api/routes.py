@@ -424,6 +424,71 @@ async def import_video(pid: str, file: UploadFile = File(...), license: str = Fo
     return {"asset": ser(a), "evaluation": ev}
 
 
+def strip_seam_check(img) -> dict:
+    """How well the strip's right edge continues into its left edge: jump across the wrap vs the typical
+    column-to-column step inside the strip (both on colour weighted by alpha, 0..255)."""
+    import numpy as np
+    a = img[..., 3:4].astype(np.float32) / 255 if img.shape[2] == 4 else 1.0
+    c = img[..., :3].astype(np.float32) * a
+    steps = np.abs(np.diff(c, axis=1)).mean(axis=(0, 2))
+    typical = float(np.median(steps)) + 0.5
+    wrap = float(np.abs(c[:, 0] - c[:, -1]).mean())
+    ratio = wrap / typical
+    return {"wrap_jump": round(wrap, 2), "typical_step": round(typical, 2), "ratio": round(ratio, 2), "ok": ratio <= 3.0}
+
+
+@api.post("/projects/{pid}/pan-layer/import")
+async def import_pan_strip(pid: str, file: UploadFile = File(...), license: str = Form(...), mask: str = Form("window"),
+                           layer_id: str = Form("pan_layer"), tiles_per_loop: int = Form(1), direction: int = Form(-1),
+                           y_offset: float = Form(0.3), scale: float = Form(0.4), db: Session = DB):
+    """Horizontally seamless RGBA strip (PNG) → asset with provenance + a pan_layer effect behind a mask."""
+    import cv2
+    import numpy as np
+    from app.licensing.licenses import evaluate
+    p = project_or_404(db, pid)
+    if tiles_per_loop < 1:
+        raise HTTPException(400, "tiles_per_loop must be a whole number of 1 or more")
+    if direction not in (1, -1):
+        raise HTTPException(400, "direction must be +1 (moves right) or -1 (moves left)")
+    lic = json.loads(license)
+    ev = evaluate(lic)
+    data = await file.read(200_000_001)
+    if len(data) > 200_000_000:
+        raise HTTPException(413, "strip too large (max 200 MB)")
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 3:
+        raise HTTPException(400, "Not a readable colour image; use an RGBA PNG")
+    h, w = img.shape[:2]
+    if w < 2 * h:
+        raise HTTPException(400, f"The strip is {w}x{h}; a pan strip should be at least twice as wide as it is tall")
+    seam = strip_seam_check(img)
+    warnings = [] if seam["ok"] else [
+        f"The right edge does not continue into the left edge (jump {seam['wrap_jump']} vs typical "
+        f"{seam['typical_step']}): the wrap will show as a vertical seam moving through the window"]
+    if img.shape[2] != 4:
+        warnings.append("The strip has no alpha channel: it fills the whole strip area (no sky shows through)")
+    elif int(img[..., 3].min()) == 255:
+        warnings.append("The alpha channel is fully opaque: nothing behind the strip will show through")
+    d = wsp.project_dir(pid) / "animations" / "strips"
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / wsp.safe_filename(f"{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{file.filename or 'strip.png'}")
+    out.write_bytes(data)
+    a = wsp.register(db, out, kind="pan_strip", project_id=pid, role="selected", provider="licensed_import",
+                     width=w, height=h, license={**lic, "imported_at": datetime.now(timezone.utc).isoformat()},
+                     commercial_ok=ev["commercial"], meta={"evaluation": ev, "seam": seam})
+    anim = dict(p.data["animation"])
+    ids = {e.get("id") for e in anim.get("effects", [])}
+    eid, n = layer_id or "pan_layer", 2
+    while eid in ids:
+        eid, n = f"{layer_id}_{n}", n + 1
+    anim["effects"] = anim.get("effects", []) + [{
+        "type": "pan_layer", "id": eid, "mask": mask or None, "seed": a.id,
+        "params": {"path": a.path, "asset_id": a.id, "strip_aspect": round(w / h, 5), "tiles_per_loop": tiles_per_loop,
+                   "direction": direction, "y_offset": y_offset, "scale": scale, "opacity": 1.0, "z": 0}}]
+    pipeline.update_config(db, p, animation=anim)
+    return {"asset": ser(a), "evaluation": ev, "effect_id": eid, "seam": seam, "warnings": warnings}
+
+
 @api.post("/projects/{pid}/audio/import")
 async def import_audio(pid: str, file: UploadFile = File(...), license: str = Form(...), layer_id: str = Form("recording"),
                        gain_db: float = Form(-12), db: Session = DB):

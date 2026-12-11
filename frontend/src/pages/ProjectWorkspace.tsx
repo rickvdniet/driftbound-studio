@@ -193,8 +193,13 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                 <label className="text-xs">intensity <input type="range" min={0} max={2} step={0.05} defaultValue={e.params?.intensity ?? 1}
                   onMouseUp={(ev) => setFx(i, { params: { ...e.params, intensity: +(ev.target as HTMLInputElement).value } })} /></label>
                 <label className="text-xs">seed <input className={`${inputCls} w-16`} type="number" defaultValue={e.seed} onBlur={(ev) => setFx(i, { seed: +ev.target.value })} /></label>
+                {e.type !== "pan_layer" && anim.effects.some((x: any) => x.type === "pan_layer") &&
+                  <label className="text-xs" title="Attached effects are drawn on the pan strip and move with it; their mask is in strip coordinates (0-1 across the strip)">attach to
+                    <select aria-label="Attach to pan layer" className={inputCls} value={e.attach_to ?? ""} onChange={(ev) => setFx(i, { attach_to: ev.target.value || undefined })}>
+                      <option value="">(frame)</option>{anim.effects.filter((x: any) => x.type === "pan_layer").map((x: any) => <option key={x.id}>{x.id}</option>)}</select></label>}
                 <Btn kind="danger" onClick={() => put(anim.effects.filter((_: any, j: number) => j !== i))}>Remove</Btn>
               </div>
+              {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
               {e.type === "particles" && e.params?.wind ? <div className="text-xs text-white/50">
@@ -202,6 +207,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                   ? `; follows the scene wind (${(p.data.scene.wind.direction?.[0] ?? 1) >= 0 ? "→ right" : "← left"})` : ""}</div> : null}
             </div>))}
           <FootageImport p={p} reload={reload} />
+          <PanStripImport p={p} reload={reload} />
           <div className="text-xs text-white/50">Loop length {p.data.render.loop_seconds} s. Changing effects after preview approval invalidates the approval.</div>
         </div>
         <div>
@@ -212,6 +218,74 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
         </div>
       </div>
     </Card>
+  );
+}
+
+/** Speed of a pan layer is derived: one loop moves tiles_per_loop x the rendered strip width. */
+function panSpeed1920(params: any, render: { width: number; height: number; loop_seconds: number }) {
+  const aspect = +params.strip_aspect;
+  if (!aspect) return null;
+  const stripW1920 = aspect * (+(params.scale ?? 0.5)) * 1920 * render.height / render.width;
+  return (params.direction === 1 ? 1 : -1) * (+(params.tiles_per_loop ?? 1)) * stripW1920 / render.loop_seconds;
+}
+
+function PanLayerControls({ p, e, set }: { p: any; e: any; set: (params: any) => void }) {
+  const pr = e.params ?? {};
+  const tiles = pr.tiles_per_loop ?? 1;
+  const okTiles = Number.isInteger(+tiles) && +tiles >= 1;
+  const okDir = pr.direction === 1 || pr.direction === -1 || pr.direction === undefined;
+  const v = panSpeed1920(pr, p.data.render);
+  const kids = p.data.animation.effects.filter((x: any) => x.attach_to === e.id).map((x: any) => x.id ?? x.type);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+      <label>tiles per loop <input aria-label="Tiles per loop" className={`${inputCls} w-14`} type="number" min={1} step={1} defaultValue={tiles}
+        onBlur={(ev) => set({ ...pr, tiles_per_loop: Math.max(1, Math.round(+ev.target.value)) })} /></label>
+      <label>direction <select aria-label="Pan direction" className={inputCls} value={pr.direction ?? -1} onChange={(ev) => set({ ...pr, direction: +ev.target.value })}>
+        <option value={-1}>← moves left</option><option value={1}>→ moves right</option></select></label>
+      <span className={okTiles && okDir ? "text-white/60" : "text-amber-200"}>
+        {v === null ? "speed: unknown (strip aspect missing; re-import the strip)" : `${Math.abs(v).toFixed(1)} px/s @1920 ${v >= 0 ? "→" : "←"}`}
+        {` · one loop = ${tiles} × strip width`}</span>
+      {!okTiles && <span className="text-amber-200">tiles per loop must be a whole number ≥ 1, or the loop jumps</span>}
+      {!okDir && <span className="text-amber-200">direction must be +1 or −1</span>}
+      {kids.length > 0 && <span className="text-white/50">carries: {kids.join(", ")}</span>}
+    </div>
+  );
+}
+
+function PanStripImport({ p, reload }: { p: any; reload: () => void }) {
+  const masks = Object.keys(p.data.animation.masks ?? {});
+  const [f, setF] = useState<File | null>(null);
+  const [mask, setMask] = useState(masks.includes("window") ? "window" : masks[0] ?? "");
+  const [id, setId] = useState("valley");
+  const [lic, setLic] = useState({ name: "user-owned", creator: "", source_url: "" });
+  const [msg, setMsg] = useState<string[]>([]);
+  return (
+    <details className="rounded-md border border-gold/30 p-2">
+      <summary className="cursor-pointer text-sm text-gold">+ Pan layer (parallax landscape behind a window)</summary>
+      <p className="mt-1 text-xs text-white/60">An RGBA PNG strip whose right edge continues into its left edge. It slides behind the mask and
+        travels exactly a whole number of strip widths per loop, so the loop is seamless. Set height and position with scale and y_offset (fractions of the frame height) in the parameters.</p>
+      <div className="mt-2 grid gap-2 md:grid-cols-2">
+        <Field label="Strip (RGBA PNG)"><input type="file" accept="image/png" onChange={(e) => setF(e.target.files?.[0] ?? null)} className="text-sm" /></Field>
+        <Field label="Show inside mask"><select className={inputCls} value={mask} onChange={(e) => setMask(e.target.value)}>
+          {masks.map((m) => <option key={m}>{m}</option>)}</select></Field>
+        <Field label="Layer id"><input className={inputCls} value={id} onChange={(e) => setId(e.target.value)} /></Field>
+        <Field label="License"><select className={inputCls} value={lic.name} onChange={(e) => setLic({ ...lic, name: e.target.value })}>
+          {["user-owned", "CC0-1.0", "pexels-license", "pixabay-content-license", "custom"].map((x) => <option key={x}>{x}</option>)}</select></Field>
+        <Field label="Creator"><input className={inputCls} value={lic.creator} onChange={(e) => setLic({ ...lic, creator: e.target.value })} /></Field>
+        <Field label="Source URL"><input className={inputCls} value={lic.source_url} onChange={(e) => setLic({ ...lic, source_url: e.target.value })} /></Field>
+        <div className="self-end"><Btn kind="primary" disabled={!f || !mask} onClick={async () => {
+          const fd = new FormData(); fd.append("file", f!); fd.append("mask", mask); fd.append("layer_id", id);
+          fd.append("license", JSON.stringify({ ...lic, title: f!.name, source: lic.source_url }));
+          const r = await api.post(`/projects/${p.id}/pan-layer/import`, fd);
+          const notes = [...r.warnings];
+          if (!r.evaluation.ok) notes.push("Publication is blocked until rights are clear: " + r.evaluation.issues.join("; "));
+          setMsg(notes);
+          reload();
+        }}>Import & add pan layer</Btn></div>
+      </div>
+      {msg.map((m) => <p key={m} className="mt-1 text-xs text-amber-200">{m}</p>)}
+      {!masks.length && <p className="mt-1 text-xs text-amber-200">Draw a mask first (e.g. "window" over the glass).</p>}
+    </details>
   );
 }
 

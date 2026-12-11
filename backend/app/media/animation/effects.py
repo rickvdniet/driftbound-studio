@@ -82,7 +82,9 @@ class Effect:
 
     def __init__(self, w, h, T, fps, params, mask, seed, base):
         self.w, self.h, self.T, self.fps, self.p = w, h, T, fps, params
-        self.ref = w / REFERENCE_WIDTH  # built-in pixel constants are defined on a 1920-wide frame
+        # Effects attached to a pan layer run on the strip canvas; their lengths still refer to the output frame.
+        self.frame_w = int(params.get("_frame_w", w))
+        self.ref = self.frame_w / REFERENCE_WIDTH  # built-in pixel constants are defined on a 1920-wide frame
         self.mask = mask
         self.m3 = mask[..., None]
         self.rng = np.random.default_rng(seed)
@@ -99,7 +101,7 @@ class Effect:
         if v is None:
             v, k = LENGTH_PARAMS[self.TYPE][name], self.ref
         else:
-            k = self.w if self.p.get("units") == "frac" else self.ref
+            k = self.frame_w if self.p.get("units") == "frac" else self.ref
         return tuple(float(x) * k for x in v) if isinstance(v, (list, tuple)) else float(v) * k
 
     def cycles(self, px_per_s, span):
@@ -817,6 +819,118 @@ class Sway(Effect):
         return out
 
 
+def load_strip(path: str, height: int) -> tuple[np.ndarray, np.ndarray]:
+    """Read an RGBA strip and scale it to `height` rows, wrap-aware (the left edge continues the right edge).
+    Returns (premultiplied BGR float32 (Hs, Ws, 3), alpha float32 (Hs, Ws))."""
+    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise ValueError(f"pan layer strip not readable: {path}")
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
+    elif img.shape[2] == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+    img = img.astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
+    sh, sw = img.shape[:2]
+    hs = max(2, int(height))
+    ws = max(2, int(round(sw * hs / sh)))
+    a = img[..., 3:4]
+    prem = np.concatenate([img[..., :3] * a, a], axis=2)  # premultiplied: no dark fringes when scaling
+    tiled = np.concatenate([prem, prem, prem], axis=1)  # resize three copies, keep the middle: seamless wrap
+    interp = cv2.INTER_AREA if hs < sh else cv2.INTER_CUBIC
+    big = cv2.resize(tiled, (3 * ws, hs), interpolation=interp)[:, ws:2 * ws]
+    return np.ascontiguousarray(big[..., :3]), np.ascontiguousarray(np.clip(big[..., 3], 0, 1))
+
+
+class PanLayer(Effect):
+    """A horizontally seamless RGBA strip (e.g. a far valley, mountains, a passing landscape) that slides
+    behind a mask such as a window: parallax for window views.
+
+    Speed is derived, never free: in one loop the strip travels exactly tiles_per_loop x its rendered width,
+    so the picture at the end of the loop equals the start (seamless by construction). The strip wraps around
+    horizontally and is sampled with sub-pixel (cubic) interpolation, so slow layers glide instead of stepping
+    1 px at a time. Drawn right after the base image (lower z first), below every other effect.
+
+    params: path (workspace-relative RGBA PNG, set by the import), tiles_per_loop (int >= 1, default 1),
+            direction (+1 = moves right on screen, -1 = left), y_offset (top of the strip, fraction of the
+            frame height), scale (strip height, fraction of the frame height), opacity (0..1), z (order among
+            pan layers). Effects with "attach_to": <this id> are drawn on the strip and move with it.
+    """
+    TYPE = "pan_layer"
+
+    def setup(self):
+        p, w, h = self.p, self.w, self.h
+        tiles = p.get("tiles_per_loop", 1)
+        if int(tiles) != tiles or int(tiles) < 1:
+            raise ValueError(f"pan_layer: tiles_per_loop must be a whole number >= 1 (got {tiles}); "
+                             "a fraction would make the loop jump")
+        d = p.get("direction", -1)
+        if d not in (1, -1):
+            raise ValueError(f"pan_layer: direction must be +1 (moves right) or -1 (moves left), got {d}")
+        self.tiles, self.dir = int(tiles), int(d)
+        self.opacity = float(p.get("opacity", 1.0)) * self.intensity
+        self.y0 = int(round(float(p.get("y_offset", 0.0)) * h))
+        self.prem, self.alpha = load_strip(p["_abs_path"], round(float(p.get("scale", 0.5)) * h))
+        self.hs, self.ws = self.alpha.shape
+        self.children = []  # effects attached to this layer, set by the renderer (strip coordinates)
+        # where the layer can show: mask bounding box ∩ strip rows
+        ys, xs = np.nonzero(self.mask > 0.02)
+        r0, r1 = max(0, self.y0), min(h, self.y0 + self.hs)
+        if not len(xs) or r1 <= r0:
+            self.roi = None
+            return
+        y0m, y1m = max(int(ys.min()), r0), min(int(ys.max()) + 1, r1)
+        if y1m <= y0m:
+            self.roi = None
+            return
+        self.roi = (int(xs.min()), y0m, int(xs.max()) + 1, y1m)
+
+    # px per loop at this resolution, and the same expressed in px/s on a 1920-wide frame
+    def travel_px(self) -> float:
+        return float(self.tiles * self.ws)
+
+    def speed_1920(self) -> float:
+        return self.dir * self.travel_px() * REFERENCE_WIDTH / self.w / (self.T / self.fps)
+
+    def offset(self, f: int) -> float:
+        """Screen shift (px, float) of the strip at frame f; exactly 0 modulo the strip width at f = T."""
+        return self.dir * self.travel_px() * ((f % self.T) / self.T)
+
+    def strip_at(self, f: int) -> tuple[np.ndarray, np.ndarray]:
+        """The strip at frame f with attached effects applied (premultiplied BGR, alpha)."""
+        if not self.children:
+            return self.prem, self.alpha
+        a = self.alpha[..., None]
+        rgb = np.where(a > 1e-4, self.prem / np.maximum(a, 1e-4), 0.0).astype(np.float32)
+        for c in self.children:
+            rgb = c(rgb, f)
+        return (rgb * a).astype(np.float32), self.alpha
+
+    def band(self, f: int) -> tuple[np.ndarray, np.ndarray]:
+        """Premultiplied BGR and alpha of the strip as placed on screen at frame f, over the roi."""
+        x0, y0, x1, y1 = self.roi
+        prem, alpha = self.strip_at(f)
+        rgba = np.concatenate([prem, alpha[..., None]], axis=2)
+        xs = (np.arange(x0, x1, dtype=np.float64) - self.offset(f)) % self.ws
+        map_x = np.broadcast_to(xs.astype(np.float32), (y1 - y0, x1 - x0))
+        map_y = np.broadcast_to(np.arange(y0 - self.y0, y1 - self.y0, dtype=np.float32)[:, None], (y1 - y0, x1 - x0))
+        # BORDER_WRAP closes the strip into a ring; rows are integer, so the vertical wrap gets weight 0
+        out = cv2.remap(rgba, np.ascontiguousarray(map_x), np.ascontiguousarray(map_y), cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_WRAP)
+        a = np.clip(out[..., 3], 0, 1)
+        return np.clip(out[..., :3], 0, a[..., None]), a  # cubic overshoot must not exceed the alpha
+
+    def __call__(self, frame, f):
+        if self.roi is None:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        prem, a = self.band(f)
+        k = (self.mask[y0:y1, x0:x1] * self.opacity)
+        out = frame.copy()
+        reg = frame[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = reg * (1 - (a * k)[..., None]) + prem * k[..., None]
+        return out
+
+
 EFFECTS = {
     "video_overlay": VideoOverlay,
     "smoke": Smoke,
@@ -824,4 +938,5 @@ EFFECTS = {
     "window_lights": WindowLights,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
+    "pan_layer": PanLayer,
 }

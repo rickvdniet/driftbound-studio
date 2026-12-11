@@ -39,29 +39,63 @@ def fit_image(path: Path, w: int, h: int, mode: str = "cover", focus=(0.5, 0.5))
     return out.astype(np.float32) / 255.0
 
 
-def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
-    effects = []
-    for i, e in enumerate(anim.get("effects", [])):
-        if not e.get("enabled", True):
-            continue
-        spec = e.get("mask")
-        if isinstance(spec, str):  # named mask defined on the project
-            name, spec = spec, anim.get("masks", {}).get(spec)
-            if spec is None and e["type"] == "video_overlay":
-                # Falling back to the full frame would scale the clip to the whole picture (and cost GBs of RAM).
-                raise ValueError(f"The footage overlay uses mask '{name}', which isn't drawn in this project yet. "
-                                 f"Draw '{name}' in section 2 (Region masks), then rebuild.")
-        mask = build_mask(spec, w, h, workspace)
-        params = dict(e.get("params", {}))
-        if e["type"] in ("sway", "particles"):  # scene wind (+ gust signal shared with the audio)
-            params["_scene"] = anim.get("_scene")
-        if e["type"] == "video_overlay":  # clip path is workspace-relative in the config
-            params["_abs_path"] = str((workspace / params["path"]).resolve())
-        obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
-        obj.cfg = e  # QA reports and measures per effect
-        effects.append(obj)
-    return effects
+def _effect_mask(e: dict, anim: dict, w, h, workspace: Path):
+    spec = e.get("mask")
+    if isinstance(spec, str):  # named mask defined on the project
+        name, spec = spec, anim.get("masks", {}).get(spec)
+        if spec is None and e["type"] in ("video_overlay", "pan_layer"):
+            # Falling back to the full frame would scale the clip to the whole picture (and cost GBs of RAM),
+            # or slide a landscape over the whole artwork.
+            raise ValueError(f"The {e['type'].replace('_', ' ')} '{e.get('id', e['type'])}' uses mask '{name}', "
+                             f"which isn't drawn in this project yet. Draw '{name}' in section 2 (Region masks), then rebuild.")
+    return build_mask(spec, w, h, workspace)
 
+
+def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, base, mask, frame_w: int):
+    params = dict(e.get("params", {}))
+    params["_frame_w"] = frame_w
+    if e["type"] in ("sway", "particles"):  # scene wind (+ gust signal shared with the audio)
+        params["_scene"] = anim.get("_scene")
+    if e["type"] in ("video_overlay", "pan_layer"):  # asset path is workspace-relative in the config
+        params["_abs_path"] = str((workspace / params["path"]).resolve())
+    obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
+    obj.cfg = e  # QA reports and measures per effect
+    return obj
+
+
+def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
+    """Effects in drawing order: pan layers first (lower z first, right above the base image), then every
+    other effect in list order. Effects with "attach_to": <pan layer id> are built on that layer's strip
+    (their mask in strip coordinates) and drawn by the layer, so they move with it."""
+    cfgs = [(i, e) for i, e in enumerate(anim.get("effects", [])) if e.get("enabled", True)]
+    pans, others, attached = {}, [], []
+    for i, e in cfgs:
+        if e.get("attach_to"):
+            attached.append((i, e))
+            continue
+        obj = _make_effect(e, i, anim, w, h, T, fps, workspace, base, _effect_mask(e, anim, w, h, workspace), w)
+        if e["type"] == "pan_layer":
+            pans[e.get("id") or f"pan_layer_{i}"] = obj
+        else:
+            others.append(obj)
+    for i, e in attached:
+        pan = pans.get(e["attach_to"])
+        if pan is None:
+            raise ValueError(f"Effect '{e.get('id', e['type'])}' is attached to '{e['attach_to']}', "
+                             "which is not an enabled pan layer in this project")
+        if e["type"] == "pan_layer":
+            raise ValueError("A pan layer cannot be attached to another pan layer")
+        a = pan.alpha[..., None]
+        strip_rgb = np.where(a > 1e-4, pan.prem / np.maximum(a, 1e-4), 0.0).astype(np.float32)
+        spec = e.get("mask")
+        if isinstance(spec, str):
+            spec = anim.get("masks", {}).get(spec)
+        if spec and spec.get("feather", 0.01):  # feather stays a fraction of the FRAME width, as everywhere
+            spec = {**spec, "feather": float(spec.get("feather", 0.01)) * w / pan.ws}
+        mask = build_mask(spec, pan.ws, pan.hs, workspace)  # polygons normalized to the strip, not the frame
+        pan.children.append(_make_effect(e, i, anim, pan.ws, pan.hs, T, fps, workspace, strip_rgb, mask, w))
+    ordered = sorted(pans.values(), key=lambda o: float((o.cfg.get("params") or {}).get("z", 0)))
+    return ordered + others
 
 GRAIN_SIGMA = 1.4
 GRAIN_NORM = 2 * np.sqrt(np.pi) * GRAIN_SIGMA  # std of blurred unit white noise is 1 / (2 sqrt(pi) sigma)

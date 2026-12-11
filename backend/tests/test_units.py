@@ -190,6 +190,8 @@ def test_every_effect_loops_seamlessly(ws):
         if t in ("video_overlay", "smoke", "steam"):  # need a clip / a source point; covered by their own tests
             continue
         params = {"kind": "rain", "speed": [300, 600]} if t == "particles" else {}
+        if t == "pan_layer":
+            params = {"path": _pan_strip(ws), "tiles_per_loop": 2, "direction": 1}
         r = loop_check(None, img, {"effects": [{"type": t, "params": params}]}, 160, 90, 12, 4, ws)
         assert r["seamless"], (t, r)
 
@@ -1198,3 +1200,126 @@ def test_thumbnail_text_avoids_busy_areas_and_animated_masks():
     avoid[H // 2:, :W // 3] = 1
     pos2, _ = text_position(img, 400, 86, avoid)
     assert pos2 == "bottom-center"
+
+
+# ---------------------------------------------------------------- pan layer (parallax in window views)
+
+def _pan_strip(ws, name="pan_strip.png", w=800, h=200):
+    import cv2
+    x = np.arange(w)
+    ridge = (100 + 40 * np.sin(2 * np.pi * x / w * 2) + 15 * np.sin(2 * np.pi * x / w * 5)).astype(int)
+    rng = np.random.default_rng(3)
+    tex = cv2.GaussianBlur(rng.uniform(0, 255, (h, w)).astype(np.float32), (0, 0), 2)
+    img = np.zeros((h, w, 4), np.uint8)
+    for i in range(w):
+        img[ridge[i]:, i, :3] = np.clip(tex[ridge[i]:, i, None] * 0.6 + [40, 70, 50], 0, 255)
+        img[ridge[i]:, i, 3] = 255
+    cv2.imwrite(str(ws / name), img)
+    return name
+
+
+def _pan_cfg(path, **kw):
+    p = {"path": path, "tiles_per_loop": 1, "direction": -1, "y_offset": 0.3, "scale": 0.45, "opacity": 1.0}
+    p.update(kw)
+    return {"type": "pan_layer", "id": "valley", "mask": {"rect": [0.25, 0.2, 0.75, 0.75], "feather": 0}, "params": p}
+
+
+def test_pan_layer_loops_seamlessly_and_moves_at_the_derived_speed(ws):
+    from app.media.rendering.render import build_effects, compose_frame
+    path = _pan_strip(ws)
+    for tiles, d in [(1, -1), (2, 1)]:
+        anim = {"effects": [_pan_cfg(path, tiles_per_loop=tiles, direction=d)]}
+        base = np.full((270, 480, 3), 0.4, np.float32)
+        T = 120
+        (pan,) = build_effects(base, anim, 480, 270, T, 20, ws)
+        assert np.array_equal(compose_frame(base, [pan], 0, T, anim), compose_frame(base, [pan], T, T, anim))
+        assert abs(pan.offset(T // 2) - d * tiles * pan.ws / 2) < 1e-9  # travel per loop = tiles x strip width
+    # sub-pixel: a slow layer (1/4 px per frame) changes every frame instead of jumping 1 px every 4 frames
+    anim = {"effects": [_pan_cfg(path)]}
+    (pan,) = build_effects(np.zeros((270, 480, 3), np.float32), anim, 480, 270, 10_000, 20, ws)
+    T = int(round(4 * pan.ws))
+    (pan,) = build_effects(np.zeros((270, 480, 3), np.float32), anim, 480, 270, T, 20, ws)
+    base = np.full((270, 480, 3), 0.4, np.float32)
+    fr = [pan(base, f) for f in range(5)]
+    assert all(np.abs(fr[i + 1] - fr[i]).max() > 0.01 for i in range(4))
+
+
+def test_pan_layer_motion_is_the_same_at_preview_and_final_resolution(ws):
+    from app.media.rendering.render import build_effects
+    path = _pan_strip(ws)
+    anim = {"effects": [_pan_cfg(path)]}
+    sp = []
+    for w, h in [(960, 540), (1920, 1080)]:
+        (pan,) = build_effects(np.zeros((h, w, 3), np.float32), anim, w, h, 600, 30, ws)
+        sp.append(pan.speed_1920())
+        assert pan.roi[1] >= round(0.3 * h) and pan.roi[3] <= round(0.75 * h)  # clipped to strip rows ∩ mask
+    assert sp[0] < 0 and abs(sp[0] - sp[1]) / abs(sp[1]) < 0.005
+
+
+def test_pan_layer_rejects_fractional_tiles_and_bad_direction(ws):
+    from app.media.rendering.render import build_effects
+    path = _pan_strip(ws)
+    base = np.zeros((90, 160, 3), np.float32)
+    for kw in ({"tiles_per_loop": 1.5}, {"tiles_per_loop": 0}, {"direction": 0.5}):
+        with pytest.raises(ValueError):
+            build_effects(base, {"effects": [_pan_cfg(path, **kw)]}, 160, 90, 60, 10, ws)
+
+
+def test_pan_layer_draws_first_and_carries_attached_effects(ws):
+    from app.media.rendering.render import build_effects
+    path = _pan_strip(ws)
+    win = {"polygons": [[[0.10, 0.80], [0.12, 0.80], [0.12, 0.88], [0.10, 0.88]],
+                        [[0.60, 0.85], [0.62, 0.85], [0.62, 0.93], [0.60, 0.93]]], "feather": 0}
+    anim = {"effects": [
+        {"type": "glow", "id": "lamp", "mask": {"rect": [0.0, 0.0, 0.1, 0.1], "feather": 0}, "params": {"kind": "ambient"}},
+        {"type": "window_lights", "id": "far_houses", "attach_to": "valley", "mask": win, "params": {"min_area_px": 4}},
+        _pan_cfg(path, z=1), {**_pan_cfg(path, z=0), "id": "far"}]}
+    eff = build_effects(np.zeros((270, 480, 3), np.float32), anim, 480, 270, 120, 20, ws)
+    assert [e.cfg["id"] for e in eff] == ["far", "valley", "lamp"]  # pan layers first, lower z first
+    valley = eff[1]
+    assert [c.cfg["id"] for c in valley.children] == ["far_houses"] and valley.children[0].n == 2
+    # the attached lights live on the strip: lit pixels move with it
+    lw = valley.children[0]
+    f = next(f for f in range(120) if lw.levels(f).max() > 0.9)
+    lit, plain = valley.strip_at(f)[0], valley.prem
+    assert np.abs(lit - plain).max() > 0.05
+    with pytest.raises(ValueError):
+        build_effects(np.zeros((90, 160, 3), np.float32),
+                      {"effects": [{"type": "glow", "attach_to": "nope", "params": {}}]}, 160, 90, 60, 10, ws)
+
+
+def test_qa_reports_pan_layer_loop_speed_and_keeps_the_static_check(ws):
+    path = _pan_strip(ws)
+    res = _qa(ws, [_pan_cfg(path, tiles_per_loop=1, direction=1)], tmpname="qa_pan")
+    assert _find(res, "Seamless loop: valley")[0]["status"] == "pass"
+    disp = _find(res, "Real displacement: valley")[0]
+    assert disp["status"] == "pass", disp
+    assert disp["measured"].startswith("+")  # moves to the right
+    # the pan layer's window is excluded; the rest of the frame stays still
+    assert _find(res, "Areas without effects stay still")[0]["status"] == "pass"
+
+
+def test_pan_strip_import_adds_layer_and_flags_a_bad_wrap(client, ws):
+    import cv2
+    c = client.get("/api/concepts").json()[0]
+    client.post(f"/api/concepts/{c['id']}/status", json={"status": "approved"})
+    pid = client.post(f"/api/concepts/{c['id']}/to-project").json()["id"]
+    lic = json.dumps({"name": "user-owned", "creator": "Owner"})
+    good = cv2.imencode(".png", cv2.imread(str(ws / _pan_strip(ws)), cv2.IMREAD_UNCHANGED))[1].tobytes()
+    res = client.post(f"/api/projects/{pid}/pan-layer/import", files={"file": ("valley.png", good)},
+                      data={"license": lic, "mask": "window", "layer_id": "valley", "tiles_per_loop": "2"})
+    assert res.status_code == 200, res.text
+    assert res.json()["seam"]["ok"] and not res.json()["warnings"]
+    fx = client.get(f"/api/projects/{pid}").json()["data"]["animation"]["effects"][-1]
+    assert fx["type"] == "pan_layer" and fx["id"] == "valley" and fx["mask"] == "window"
+    assert fx["params"]["tiles_per_loop"] == 2 and fx["params"]["strip_aspect"] == 4.0
+    # a strip whose ends don't match is accepted, with a warning; ids stay unique
+    bad = np.zeros((100, 400, 4), np.uint8)
+    bad[:, :, 3] = 255
+    bad[:, :, 1] = np.linspace(0, 255, 400).astype(np.uint8)[None, :]
+    res = client.post(f"/api/projects/{pid}/pan-layer/import", files={"file": ("ramp.png", cv2.imencode(".png", bad)[1].tobytes())},
+                      data={"license": lic, "layer_id": "valley"})
+    assert res.status_code == 200 and not res.json()["seam"]["ok"]
+    assert any("seam" in w for w in res.json()["warnings"]) and res.json()["effect_id"] == "valley_2"
+    assert client.post(f"/api/projects/{pid}/pan-layer/import", files={"file": ("x.png", good)},
+                       data={"license": lic, "direction": "2"}).status_code == 400

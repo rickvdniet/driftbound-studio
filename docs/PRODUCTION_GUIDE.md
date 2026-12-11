@@ -29,6 +29,7 @@ The camera stays still. Every effect is **seamless by construction** over the lo
 | `smoke` | chimney smoke: thin wisp that always starts at the source, rises, bends, fades out | source [x,y] (normalized; or bottom-centre of the mask), height, width [base, top], bend, rise, opacity, color, turbulence, wiggle, wavelength, wisps, fade_start |
 | `window_lights` | distant house windows lighting up one by one: each separate polygon in the mask gets its own staggered, irregular schedule (never all at once) | rise_s (3), fade_s (4), hold_s [2, 10], events [1, 2] per window per loop, amount (0.35), color |
 | `steam` | steam from a mug/teapot: soft short curls from the rim | same as smoke (defaults: shorter, 2 wisps, warm white) |
+| `pan_layer` | parallax for window views: a horizontally seamless RGBA strip (far valley, mountains, passing landscape) slides behind a mask such as `window`; imported via "Pan layer" with license | tiles_per_loop (whole number ≥ 1, default 1), direction (+1 = moves right, −1 = left), y_offset (top of the strip) and scale (strip height), both fractions of the frame height, opacity, z (order among pan layers) |
 | `video_overlay` | real footage (fire, candles, water) blended into a mask; imported via "Real footage overlay" with license | blend (screen/add/normal), opacity, suppress (dims the painted original), black_point, brightness, crossfade_s |
 
 **Scene wind** (`data.scene.wind`, set via the config API or `python -m app.cli.sway_setup`):
@@ -44,6 +45,22 @@ stars (radius), window droplets (radius, slide_speed) and shimmer (amplitude, sp
 fractions of the frame width (e.g. a speed of 0.026 is 50 px/s on a 1920-wide frame). Values without `units` are read as
 pixels of a 1920-wide frame. Either way the 960 px frame preview, the half-resolution QA and the 1440p/4K final show the
 same motion and sizes. Existing projects were converted automatically using their own render width.
+
+**Pan layers.** The speed is derived, not set: in one loop the strip travels exactly `tiles_per_loop` × its
+rendered width, so the end of the loop equals the start. The editor shows the resulting px/s @1920
+(e.g. a strip of aspect 6:1 at scale 0.3 is 1944 px wide on a 1920×1080 frame; 1 tile in a 60 s loop = 32.4 px/s).
+For a slower layer, use a lower scale or a longer loop; for a faster one, more tiles. The strip wraps around and is
+sampled with sub-pixel (cubic) interpolation, so slow layers glide without 1-px steps. Pan layers are drawn right
+after the base image (lower `z` first), below every other effect (snow, fog and glows stay in front).
+The import checks that the right edge continues into the left edge and warns when it does not.
+Strip widths are rounded to whole pixels per resolution, so the preview and the final differ by less than 0.1%
+in speed; the motion is otherwise identical.
+
+**Attaching effects to a pan layer.** Set `"attach_to": "<pan layer id>"` on another effect (the "attach to"
+select in section 3) and it is drawn on the strip, so it moves with it, e.g. `window_lights` in the houses of
+a passing village. Its mask is in **strip coordinates**: polygons from 0 to 1 across the strip's width and
+height (write them in the mask JSON; the mask editor draws on the frame). Feather stays a fraction of the frame
+width. Attached effects get their own QA rows where they apply (e.g. "Lit windows over time").
 
 All effects also take `intensity`, `seed` and `mask`.
 **Masks**: draw polygons on the approved image (normalized coordinates, so the mask is independent of resolution), import a PNG
@@ -128,8 +145,9 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Sway is coherent | shift along the bend direction of 6 blocks (low/mid/top x left/right of the trunk), each correlated with the tips | mid/top r < 0.8, or tips not moving most |
 | Sway follows the wind | mean tip shift has the scene wind's sign (n/a without scene wind) | leans upwind |
 | Real displacement (sway) | peak tip shift (outer 15% of the crown) in output px and px @1920 | warn outside 1-4 px @1920 |
-| Lit windows (window_lights) | number lit over time | all lit at once |
-| Static areas | change outside all effect areas (frame-wide light excluded); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
+| Real displacement (pan_layer) | horizontal speed measured from the rendered strip (phase correlation), px/s @1920, vs the speed the settings imply | sign wrong or off by > 5% |
+| Lit windows (window_lights) | number lit over time (also for lights attached to a pan layer) | all lit at once |
+| Static areas | change outside all effect areas (frame-wide light excluded; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
 | Brightness pumping | whole-frame mean range over the loop | > 3 (warn > 1) |
 | Audio | loudness, true peak, clipping, LRA, silence, stereo balance per 5 s, layer roles, accent events | errors |

@@ -85,7 +85,7 @@ def technical(video: Path, *, expected_s: float, w: int, h: int, profile: dict, 
 def creative(db: Session, project: Project, meta: Metadata | None, thumb: Asset | None) -> Report:
     r = Report()
     assets = list(db.scalars(select(Asset).where(Asset.project_id == project.id)))
-    used = [a for a in assets if a.role in ("approved", "selected") or a.kind in ("audio_licensed", "video_clip")]
+    used = [a for a in assets if a.role in ("approved", "selected") or a.kind in ("audio_licensed", "video_clip", "pan_strip")]
     for a in used:
         ev = evaluate_asset(a)
         r.check(ev["ok"], f"Usage rights established: {a.kind} #{a.id}", detail=ev["issues"])
