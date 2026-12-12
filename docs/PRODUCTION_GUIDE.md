@@ -193,6 +193,17 @@ Spec: `docs/AI_REVIEW_INTEGRATION.md` (sections 1-3 built). Prompt template: `do
   `scale` 1.0 is the full output resolution (default: 960 px wide, like the GET); `crop` is in frame fractions.
   Overrides are validated like a config save. The GET `frame-preview?t=` is unchanged.
 
+## Licence evidence per asset
+For assets whose rights rest on terms rather than a known licence (e.g. strips or images you made in ChatGPT), record
+the evidence with **Edit licence** (project page: Provenance; or the Asset library), `PATCH /api/assets/{id}/license`
+`{commercial_ok, source, tool, evidence_text, evidence_url}`, or for several assets at once:
+`python -m app.cli.record_license <project> <asset ids> --tool ChatGPT --source user-generated --commercial-ok
+--evidence-text "..." --evidence-url https://...` (add `--dry-run` first). The fields are merged into the asset's
+licence (an asset without a licence name gets "custom", which needs the evidence), the previous licence is kept in
+`meta.license_history`, the rights are evaluated again and, if the project's final QA already ran, its creative QA
+is refreshed. No render, metadata or project state changes. Not built yet: inheriting evidence through
+`license.derived_from_asset`.
+
 ## QA
 Technical (blocking unless noted): streams present, H.264/AAC, resolution, 16:9, 48 kHz stereo, duration, A/V stream
 alignment, clean decode over a loop boundary, true peak, YouTube size and duration limits, no silence in the first 10 min.

@@ -1620,3 +1620,92 @@ def test_review_prompt_fills_the_template(client):
     assert "loop 4 s" in text and "Not available yet" in text and "No earlier reviews" in text
     assert "MODE: REVIEW" in client.get(f"/api/projects/{pid}/review-prompt").json()["prompt"]
     assert client.get(f"/api/projects/{pid}/review-prompt?mode=publish").status_code == 422
+
+
+# ---------------------------------------------------------------- licence evidence per asset (section 9)
+
+def test_license_evidence_patch_fixes_rights_and_refreshes_only_creative_qa(client, ws):
+    import cv2
+    from app.models import Project
+    from app.services import pipeline
+    from app.services import workspace as wsp
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    strip = wsp.project_dir(pid) / "animations" / "strips" / "valley.png"
+    strip.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(strip), np.zeros((20, 80, 4), np.uint8))
+    with session() as db:
+        a = wsp.register(db, strip, kind="pan_strip", project_id=pid, role="selected", provider="licensed_import",
+                         license={"name": "custom", "title": "valley.png"}, commercial_ok=None)
+        aid = a.id
+        p = db.get(Project, pid)
+        pipeline.run_creative_qa(db, p)  # as if the final QA had run
+        db.commit()
+    check = f"Usage rights established: pan_strip #{aid}"
+    before = client.get(f"/api/projects/{pid}").json()
+    assert any(e["check"] == check for e in before["data"]["qa_creative"]["errors"])
+
+    body = {"tool": "ChatGPT", "source": "user-generated", "commercial_ok": True,
+            "evidence_text": "Generated in ChatGPT. OpenAI Terms of Use: the user owns the Output.",
+            "evidence_url": "https://openai.com/policies/eu-terms-of-use/"}
+    r = client.patch(f"/api/assets/{aid}/license", json=body)
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["evaluation"]["ok"] and res["evaluation"]["commercial"] is True
+    assert res["asset"]["commercial_ok"] is True
+    lic = res["asset"]["license"]
+    assert lic["tool"] == "ChatGPT" and lic["source"] == "user-generated" and lic["name"] == "custom" and lic["title"] == "valley.png"
+    assert lic["evidence"] == {"text": body["evidence_text"], "url": body["evidence_url"]}
+    assert res["asset"]["meta"]["license_history"][-1]["license"] == {"name": "custom", "title": "valley.png"}
+    after = client.get(f"/api/projects/{pid}").json()
+    assert not any(e["check"] == check for e in after["data"]["qa_creative"]["errors"])
+    # nothing else changes: state, render, metadata, animation
+    assert after["state"] == before["state"]
+    for k in ("render", "animation", "audio"):
+        assert after["data"][k] == before["data"][k]
+    assert after["data"].get("metadata") == before["data"].get("metadata")
+    # validation
+    assert client.patch(f"/api/assets/{aid}/license", json={"evidence_url": "openai.com"}).status_code == 422
+    assert client.patch(f"/api/assets/{aid}/license", json={}).status_code == 422
+    assert client.patch("/api/assets/999999/license", json={"tool": "x"}).status_code == 404
+    # withdrawing commercial use makes the check fail again
+    r = client.patch(f"/api/assets/{aid}/license", json={"commercial_ok": False})
+    assert not r.json()["evaluation"]["ok"] and r.json()["asset"]["commercial_ok"] is False
+
+
+def test_license_evidence_does_not_create_a_final_qa(client, ws):
+    import cv2
+    from app.services import workspace as wsp
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    f = wsp.project_dir(pid) / "animations" / "strips" / "early.png"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(f), np.zeros((20, 80, 4), np.uint8))
+    with session() as db:
+        aid = wsp.register(db, f, kind="pan_strip", project_id=pid, role="selected", provider="licensed_import", license={}).id
+        db.commit()
+    r = client.patch(f"/api/assets/{aid}/license", json={"commercial_ok": True, "evidence_text": "made by me"})
+    assert r.status_code == 200 and r.json()["qa_creative"] is None and r.json()["evaluation"]["ok"]
+    assert "qa_creative" not in client.get(f"/api/projects/{pid}").json()["data"]
+
+
+def test_record_license_cli_checks_project_and_records(client, ws, capsys):
+    import cv2
+    from app.cli.record_license import main
+    from app.models import Asset
+    from app.services import workspace as wsp
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    f = wsp.project_dir(pid) / "animations" / "strips" / "cli.png"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(f), np.zeros((20, 80, 4), np.uint8))
+    with session() as db:
+        aid = wsp.register(db, f, kind="pan_strip", project_id=pid, role="selected", provider="licensed_import", license={}).id
+    args = [pid, str(aid), "--tool", "ChatGPT", "--source", "user-generated", "--commercial-ok",
+            "--evidence-text", "Generated in ChatGPT.", "--evidence-url", "https://openai.com/policies/eu-terms-of-use/"]
+    assert main(args + ["--dry-run"]) == 0
+    with session() as db:
+        assert db.get(Asset, aid).license == {}
+    assert main(["sleeping-near-saturn-does-not-exist", str(aid)]) == 1
+    assert main(args) == 0
+    with session() as db:
+        a = db.get(Asset, aid)
+        assert a.license["tool"] == "ChatGPT" and a.commercial_ok is True and a.meta["evaluation"]["ok"]
+    assert "rights OK" in capsys.readouterr().out

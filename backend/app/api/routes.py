@@ -780,6 +780,28 @@ def review_prompt(pid: str, mode: str = "review", db: Session = DB):
 
 # ---------------------------------------------------------------- assets & files
 
+class LicenseEvidenceIn(BaseModel):
+    commercial_ok: bool | None = None
+    source: str | None = None         # e.g. "user-generated"
+    tool: str | None = None           # e.g. "ChatGPT"
+    evidence_text: str | None = None  # e.g. the terms that grant the rights
+    evidence_url: str | None = None
+    name: str | None = None           # license name; when the asset has none, "custom" is used
+
+
+@api.patch("/assets/{aid}/license")
+def patch_asset_license(aid: int, body: LicenseEvidenceIn, db: Session = DB):
+    """Record usage-rights evidence on an asset, re-evaluate its rights and refresh the project's creative QA.
+    Changes nothing else: no render, metadata or state change."""
+    a = db.get(Asset, aid)
+    if not a:
+        raise HTTPException(404, "asset not found")
+    try:
+        return pipeline.record_license_evidence(db, a, body.model_dump(exclude_none=True))
+    except pipeline.StageError as e:
+        raise HTTPException(422, str(e))
+
+
 @api.get("/assets")
 def assets(kind: str | None = None, project_id: str | None = None, q: str | None = None, db: Session = DB):
     s = select(Asset).order_by(Asset.id.desc()).limit(500)

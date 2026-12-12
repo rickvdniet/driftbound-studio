@@ -607,6 +607,50 @@ def select_thumbnail(db: Session, p: Project, asset_id: int):
     run_creative_qa(db, p)
 
 
+def record_license_evidence(db: Session, a: Asset, fields: dict) -> dict:
+    """Merge rights evidence into an asset's license (keeping the previous license in meta.license_history), set
+    commercial_ok, re-run the rights evaluation and, when the project already has a final QA, its creative part.
+    fields: commercial_ok, source, tool, evidence_text, evidence_url, name (all optional)."""
+    from app.licensing.licenses import evaluate_asset
+    if not fields:
+        raise StageError("Nothing to record: send at least one of commercial_ok, source, tool, evidence_text, evidence_url")
+    url = fields.get("evidence_url")
+    if url is not None and not url.startswith(("https://", "http://")):
+        raise StageError("evidence_url must be an http(s) link")
+    before = dict(a.license or {})
+    lic = dict(before)
+    for k in ("source", "tool", "name"):
+        if k in fields:
+            lic[k] = fields[k]
+    if "commercial_ok" in fields:
+        lic["commercial_use"] = bool(fields["commercial_ok"])
+    if "evidence_text" in fields or "evidence_url" in fields:
+        old = lic.get("evidence")
+        ev = dict(old) if isinstance(old, dict) else ({"previous": old} if old else {})
+        if "evidence_text" in fields:
+            ev["text"] = fields["evidence_text"]
+        if "evidence_url" in fields:
+            ev["url"] = fields["evidence_url"]
+        lic["evidence"] = ev
+    if not lic.get("name"):
+        lic["name"] = "custom"  # rights rest on the stored evidence, not on a known license
+    lic["evidence_recorded_at"] = datetime.now(timezone.utc).isoformat()
+    a.license = lic
+    if "commercial_ok" in fields:
+        a.commercial_ok = bool(fields["commercial_ok"])
+    evaluation = evaluate_asset(a)
+    history = list((a.meta or {}).get("license_history") or []) + [{"at": lic["evidence_recorded_at"], "license": before}]
+    a.meta = {**(a.meta or {}), "evaluation": evaluation, "license_history": history[-10:]}
+    qa = None
+    p = db.get(Project, a.project_id) if a.project_id else None
+    if p is not None and p.data.get("qa_creative") is not None:  # only refresh a final QA that already ran
+        run_creative_qa(db, p)
+        qa = p.data["qa_creative"]
+    db.flush()
+    return {"asset": {c.name: getattr(a, c.name) for c in a.__table__.columns if c.name in ("id", "kind", "license", "commercial_ok", "meta")},
+            "evaluation": evaluation, "qa_creative": qa}
+
+
 def run_creative_qa(db: Session, p: Project):
     thumb = db.get(Asset, p.data.get("thumbnail_asset_id")) if p.data.get("thumbnail_asset_id") else None
     meta = md.Metadata(**p.data["metadata"]) if p.data.get("metadata") else None

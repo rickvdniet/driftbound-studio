@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge, Btn, Card, Field, JsonEdit, Loading, Progress, api, confirmThen, eur, fmtBytes, inputCls, stateTone } from "../components/ui";
+import { LicenseCell } from "../components/LicenseEditor";
 import { useData } from "../hooks/useData";
 import { file } from "../services/api";
 
@@ -59,7 +60,7 @@ export function ProjectWorkspace({ id }: { id: string }) {
       </>}
       {p.preview_approved && <RenderStage p={p} reload={reload} />}
       {d.qa_technical && <Review p={p} thumbs={assets("thumbnail").filter((t: any) => t.role !== "history")} reload={reload} />}
-      <Provenance p={p} />
+      <Provenance p={p} reload={reload} />
     </div>
   );
 }
@@ -621,14 +622,14 @@ function PublishControls({ p, reload }: { p: any; reload: () => void }) {
   );
 }
 
-function Provenance({ p }: { p: any }) {
+function Provenance({ p, reload }: { p: any; reload: () => void }) {
   const [open, setOpen] = useState(false);
   return (
     <Card title="Provenance, approvals & history" actions={<><Btn onClick={() => setOpen(!open)}>{open ? "Hide" : "Show"}</Btn><a className="self-center text-sm text-gold hover:underline" href={`/api/projects/${p.id}/manifest`} target="_blank" rel="noreferrer">Manifest JSON</a></>}>
       {open && <div className="grid gap-4 xl:grid-cols-2">
         <div className="overflow-x-auto"><table><thead><tr><th>Asset</th><th>Role</th><th>Provider / model</th><th>License</th><th>SHA-256</th><th>Cost</th></tr></thead><tbody>
           {p.assets.map((a: any) => <tr key={a.id}><td>{a.kind} #{a.id}</td><td>{a.role}</td><td>{a.provider} {a.model && <span className="text-white/40">/ {a.model}</span>}</td>
-            <td>{a.license?.name ?? (a.provider === "synth" || a.provider === "driftbound" ? "original" : "–")}</td><td className="font-mono text-[10px]">{a.sha256?.slice(0, 12)}</td><td>{eur(a.cost_eur)}</td></tr>)}
+            <td><LicenseCell a={a} reload={reload} /></td><td className="font-mono text-[10px]">{a.sha256?.slice(0, 12)}</td><td>{eur(a.cost_eur)}</td></tr>)}
         </tbody></table></div>
         <div>
           <table><thead><tr><th>Approval</th><th>Decision</th><th>Valid</th><th>When</th></tr></thead><tbody>

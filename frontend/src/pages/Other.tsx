@@ -1,18 +1,19 @@
 import { useState } from "react";
 import { Badge, Btn, Card, Field, JsonEdit, Loading, Stat, api, eur, fmtBytes, fmtNum, inputCls, stateTone } from "../components/ui";
+import { LicenseCell } from "../components/LicenseEditor";
 import { useData } from "../hooks/useData";
 import { file } from "../services/api";
 
 export function Assets() {
   const [kind, setKind] = useState("");
   const [q, setQ] = useState("");
-  const { data, error } = useData<any[]>(`/assets?${kind ? `kind=${kind}&` : ""}${q ? `q=${encodeURIComponent(q)}` : ""}`);
+  const { data, error, reload } = useData<any[]>(`/assets?${kind ? `kind=${kind}&` : ""}${q ? `q=${encodeURIComponent(q)}` : ""}`);
   return (
     <div className="flex flex-col gap-4">
       <h1 className="text-2xl font-semibold">Asset library</h1>
       <div className="flex flex-wrap gap-2">
         <select aria-label="Kind" className={inputCls} value={kind} onChange={(e) => setKind(e.target.value)}>
-          <option value="">all kinds</option>{["image", "visual_master", "audio_layer", "audio_licensed", "audio_mix", "preview", "thumbnail", "final_video"].map((k) => <option key={k}>{k}</option>)}</select>
+          <option value="">all kinds</option>{["image", "pan_strip", "video_clip", "visual_master", "audio_layer", "audio_licensed", "audio_mix", "preview", "thumbnail", "final_video"].map((k) => <option key={k}>{k}</option>)}</select>
         <input aria-label="Search" className={inputCls} placeholder="search prompt, provider, license…" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       {!data ? <Loading error={error} /> : <Card><div className="overflow-x-auto"><table>
@@ -23,7 +24,7 @@ export function Assets() {
             <td>{a.kind} <span className="text-white/40">{a.role}</span></td>
             <td><a className="hover:underline" href={`#projects/${a.project_id}`}>{a.project_id}</a></td>
             <td>{a.provider}<div className="max-w-xs truncate text-[11px] text-white/40" title={a.prompt ?? ""}>{a.model} {a.prompt}</div></td>
-            <td>{a.license?.name ?? "original"} {a.commercial_ok === false && <Badge tone="bad">non-commercial</Badge>}</td>
+            <td><LicenseCell a={a} reload={reload} /></td>
             <td>{fmtBytes(a.size_bytes)}</td>
             <td className="font-mono text-[10px]">{a.sha256?.slice(0, 10)} {a.duplicate_count > 1 && <Badge tone="warn">×{a.duplicate_count} duplicate</Badge>}</td>
             <td>{eur(a.cost_eur)}</td></tr>))}
