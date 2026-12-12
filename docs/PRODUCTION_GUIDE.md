@@ -175,6 +175,24 @@ the fade-in (change the layer's seed to move its start point).
 Not automatic (phase 2): whether a plume clears a structure above it, window bars, and plausibility rules need
 mask roles. Approval, rendering, hand-drawn masks and licensed audio are never changed automatically.
 
+## AI review (Claude in Chrome)
+Spec: `docs/AI_REVIEW_INTEGRATION.md` (sections 1-3 built). Prompt template: `docs/prompts/video_review.md`.
+- **Copy AI review prompt** (section 5, with a Review/Apply choice) copies the template with this project's facts
+  filled in (`GET /api/projects/{pid}/review-prompt?mode=review|apply`). Paste it into Claude in Chrome on the Studio tab.
+  The facts also list which Studio features of the spec are not built yet, so the review uses its fallbacks.
+- **Effect catalog**: `GET /api/effects` lists every effect type, each parameter (type, default, range, unit), and what
+  it does not support. It is built from the `PARAMS` schema on each effect class in `effects.py`; a test checks that
+  every parameter the renderer reads is in the schema. Add new parameters there.
+- **Config validation**: `PUT /api/projects/{pid}/config` returns 422 for unknown effect types, unknown or misspelled
+  parameters (with a "did you mean"), wrong types and out-of-range values. Only problems a save *introduces* are
+  rejected: a problem already stored keeps saving and comes back in `config_warnings`. List them for all projects with
+  `cd backend` then `python -m app.cli.check_configs` (read-only; safe while a render runs).
+- **Frame preview with overrides**: `POST /api/projects/{pid}/frame-preview`
+  `{"t": 60, "overrides": {"effects": {"snow": {"streak": 2.0}}, "add_effects": [...], "masks": {...}, "grain": 0},
+  "crop": [x0, y0, x1, y1], "scale": 1.0, "format": "png"}` renders one frame with temporary settings and saves nothing.
+  `scale` 1.0 is the full output resolution (default: 960 px wide, like the GET); `crop` is in frame fractions.
+  Overrides are validated like a config save. The GET `frame-preview?t=` is unchanged.
+
 ## QA
 Technical (blocking unless noted): streams present, H.264/AAC, resolution, 16:9, 48 kHz stereo, duration, A/V stream
 alignment, clean decode over a loop boundary, true peak, YouTube size and duration limits, no silence in the first 10 min.

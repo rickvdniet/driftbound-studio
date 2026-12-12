@@ -1495,3 +1495,128 @@ def test_qa_treats_glass_reflection_as_static_but_visible(ws):
     assert _find(res, "Seamless loop: glass")[0]["status"] == "pass"
     assert _find(res, "Stays inside its mask: glass")[0]["status"] == "pass"
     assert _find(res, "Areas without effects stay still")[0]["status"] == "pass"  # its area is checked too
+
+
+# ---------------------------------------------------------------- AI review integration (sections 1-3)
+
+def _params_read_by_code() -> dict:
+    """Every params key each effect class reads (p.get / p[...] / self.length), straight from the source."""
+    import ast
+    from pathlib import Path
+    tree = ast.parse(Path("app/media/animation/effects.py").read_text(encoding="utf-8"))
+    out = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        keys = set()
+        for n in ast.walk(node):
+            target, key = None, None
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.args and isinstance(n.args[0], ast.Constant):
+                if n.func.attr == "get":
+                    target, key = n.func.value, n.args[0].value
+                elif n.func.attr == "length":
+                    keys.add(n.args[0].value)
+            elif isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant):
+                target, key = n.value, n.slice.value
+            if target is not None and ((isinstance(target, ast.Name) and target.id in ("p", "params"))
+                                       or (isinstance(target, ast.Attribute) and target.attr == "p")):
+                keys.add(key)
+        out[node.name] = {k for k in keys if isinstance(k, str) and not k.startswith("_")}
+    return out
+
+
+def test_effect_catalog_lists_every_param_the_renderer_reads(client):
+    from app.media.animation import effects as fx
+    from app.media.animation.catalog import COMMON_PARAMS
+    read = _params_read_by_code()
+    for t, cls in fx.EFFECTS.items():
+        schema = set(cls.PARAMS) | set(COMMON_PARAMS)
+        used = set().union(*(read.get(c.__name__, set()) for c in cls.__mro__ if c.__name__ != "object"))
+        assert used - {"units"} <= schema, (t, sorted(used - schema))
+        assert ("units" in cls.PARAMS) == (t in fx.LENGTH_PARAMS), t  # "units" only where lengths can be px or frac
+    cat = client.get("/api/effects").json()
+    types = {e["type"]: e for e in cat["effects"]}
+    assert set(types) == set(fx.EFFECTS)
+    g = types["glass_reflection"]
+    assert g["needs_mask"] and g["params"]["opacity"]["default"] == 0.1 and g["params"]["radius"]["unit"] == "frac"
+    assert g["not_supported"] and "intensity" in g["params"]
+    assert {"grain", "fit", "focus"} <= set(cat["animation"]) and "loop_seconds" in cat["render"]
+
+
+def test_every_preset_and_default_config_passes_validation():
+    from app.media.animation.catalog import validate_animation
+    from app.services import scenes
+    from app.services.concepts import SEED, default_project_config, template_concept
+    assert validate_animation({"effects": [dict(v, id=k) for k, v in scenes.FX.items()]}) == []
+    for row in SEED:
+        cfg = default_project_config(template_concept(row))
+        assert validate_animation(cfg["animation"]) == [], row[0]
+
+
+def test_config_put_rejects_new_typos_and_bad_values_but_keeps_stored_ones(client):
+    from app.models import Project
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    anim = client.get(f"/api/projects/{pid}").json()["data"]["animation"]
+    assert client.put(f"/api/projects/{pid}/config", json={"animation": anim}).status_code == 200  # today's config saves
+    eff = anim["effects"][0]
+    bad = {**anim, "effects": [{**eff, "params": {**(eff.get("params") or {}), "opactiy": 0.5}}] + anim["effects"][1:]}
+    r = client.put(f"/api/projects/{pid}/config", json={"animation": bad})
+    assert r.status_code == 422 and "opactiy" in r.json()["detail"] and "/api/effects" in r.json()["detail"]
+    snow = {"type": "particles", "id": "snow", "params": {"kind": "snow", "opacity": 3}}
+    r = client.put(f"/api/projects/{pid}/config", json={"animation": {**anim, "effects": anim["effects"] + [snow]}})
+    assert r.status_code == 422 and "snow.opacity: must be at most 1" in r.json()["detail"]
+    r = client.put(f"/api/projects/{pid}/config", json={"animation": {**anim, "effects": anim["effects"] + [{"type": "lava"}]}})
+    assert r.status_code == 422 and "unknown effect type 'lava'" in r.json()["detail"]
+    # a problem already stored (e.g. from before validation existed) does not block saving; it is reported
+    legacy = {**anim, "effects": anim["effects"] + [{"type": "fog", "id": "mist", "params": {"softness": 0.4}}]}
+    with session() as db:
+        p = db.get(Project, pid)
+        p.data = {**p.data, "animation": legacy}
+        db.commit()
+    r = client.put(f"/api/projects/{pid}/config", json={"animation": legacy})
+    assert r.status_code == 200 and r.json()["config_warnings"][0]["param"] == "softness"
+    r = client.put(f"/api/projects/{pid}/config", json={"animation": {**legacy, "grain": 0.001}})
+    assert r.status_code == 200
+    worse = {**legacy, "effects": legacy["effects"][:-1] + [{"type": "fog", "id": "mist", "params": {"softness": 0.4, "density": 9}}]}
+    assert client.put(f"/api/projects/{pid}/config", json={"animation": worse}).status_code == 422
+
+
+def test_frame_preview_post_overrides_crop_scale_without_saving(client):
+    import cv2
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    before = client.get(f"/api/projects/{pid}").json()["data"]
+    fx_ids = [e["id"] for e in before["animation"]["effects"]]
+    url = f"/api/projects/{pid}/frame-preview"
+    dec = lambda r: cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    a = client.post(url, json={"t": 1})
+    assert a.status_code == 200 and a.headers["content-type"] == "image/png" and a.headers["x-render-size"] == "320x180"
+    full = client.post(url, json={"t": 1, "scale": 1.0, "crop": [0.25, 0.5, 0.75, 1.0], "format": "jpg"})
+    assert full.status_code == 200 and dec(full).shape[:2] == (90, 160) and full.headers["content-type"] == "image/jpeg"
+    off = client.post(url, json={"t": 1, "overrides": {"effects": {fx_ids[0]: {"enabled": False}}, "grain": 0}})
+    add = client.post(url, json={"t": 1, "overrides": {"add_effects": [{"type": "glass_reflection", "id": "glass",
+                                                                         "params": {"opacity": 0.5}}]}})
+    assert off.status_code == add.status_code == 200
+    assert np.abs(dec(a).astype(int) - dec(add)).max() > 0
+    assert client.get(f"/api/projects/{pid}").json()["data"] == before  # nothing saved
+    assert client.get(f"{url}?t=1").status_code == 200                  # GET unchanged
+    bad = [{"t": 1, "overrides": {"effects": {"nope": {"opacity": 1}}}},
+           {"t": 1, "overrides": {"effects": {fx_ids[0]: {"opactiy": 1}}}},
+           {"t": 1, "overrides": {"speed": 3}},
+           {"t": 1, "crop": [0.5, 0.5, 0.4, 0.9]}, {"t": 1, "scale": 2}, {"t": 1, "format": "gif"}]
+    for body in bad:
+        r = client.post(url, json=body)
+        assert r.status_code == 422, (body, r.text)
+
+
+def test_review_prompt_fills_the_template(client):
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    r = client.get(f"/api/projects/{pid}/review-prompt?mode=apply")
+    assert r.status_code == 200
+    text = r.json()["prompt"]
+    assert "{{" not in text and f"Project id: {pid}." in text and "MODE: APPLY" in text
+    proj = client.get(f"/api/projects/{pid}").json()
+    for e in proj["data"]["animation"]["effects"]:
+        assert e["id"] in text
+    assert "loop 4 s" in text and "Not available yet" in text and "No earlier reviews" in text
+    assert "MODE: REVIEW" in client.get(f"/api/projects/{pid}/review-prompt").json()["prompt"]
+    assert client.get(f"/api/projects/{pid}/review-prompt?mode=publish").status_code == 422

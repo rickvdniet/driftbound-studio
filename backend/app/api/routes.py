@@ -340,14 +340,34 @@ class ConfigIn(BaseModel):
     scene: dict | None = None  # {"wind": {"direction": [1, 0], "strength": 0.027, "gusts": {"rate": 0.12, "seed": 1}}}
 
 
+def _issue_text(issues: list[dict]) -> str:
+    return "; ".join(f"{i['effect'] or 'animation'}{'.' + i['param'] if i['param'] else ''}: {i['message']}" for i in issues)
+
+
 @api.put("/projects/{pid}/config")
 def project_config(pid: str, body: ConfigIn, db: Session = DB):
+    from app.media.animation.catalog import new_issues
     p = project_or_404(db, pid)
+    kept = []
+    if body.animation is not None:
+        # Only problems this save introduces are rejected; ones already stored keep saving (reported as warnings).
+        introduced, kept = new_issues(body.animation, p.data.get("animation"))
+        if introduced:
+            raise HTTPException(422, f"Invalid animation config ({len(introduced)} problem"
+                                     f"{'s' if len(introduced) > 1 else ''}): {_issue_text(introduced)}. "
+                                     "See GET /api/effects for the supported parameters.")
     try:
         pipeline.update_config(db, p, body.animation, body.audio, body.render, body.scene)
     except pipeline.StageError as e:
         err(e)
-    return ser(p)
+    return {**ser(p), "config_warnings": kept}
+
+
+@api.get("/effects")
+def effect_catalog(db: Session = DB):
+    """Every effect type the renderer supports, with its parameters, ranges and what it does not support."""
+    from app.media.animation.catalog import catalog
+    return catalog(settings_store.get(db, "render"))
 
 
 QUEUE_BEHIND = {"build_preview", "quick_preview"}  # one more may wait behind a running one ("run after current")
@@ -693,6 +713,69 @@ def frame_preview(pid: str, t: float = 0.0, db: Session = DB):
     out = wsp.project_dir(pid) / "previews" / "frame.jpg"
     cv2.imwrite(str(out), fr)
     return FileResponse(out, headers={"Cache-Control": "no-store"})
+
+
+class FramePreviewIn(BaseModel):
+    t: float = 0.0
+    overrides: dict | None = None
+    crop: list[float] | None = None  # [x0, y0, x1, y1], fractions of the frame
+    scale: float | None = None       # 1.0 = full output resolution; default: 960 px wide, like GET
+    format: str = "png"
+
+
+@api.post("/projects/{pid}/frame-preview")
+def frame_preview_post(pid: str, body: FramePreviewIn, db: Session = DB):
+    """One frame with temporary overrides, an optional crop and a chosen scale. Nothing is saved: for A/B tests."""
+    import cv2
+    from fastapi.responses import Response
+    from app.media.animation.catalog import apply_overrides, new_issues
+    from app.media.rendering.render import frame_iter
+    from app.media.wind import with_scene
+    p = project_or_404(db, pid)
+    r = p.data["render"]
+    W, H = int(r["width"]), int(r["height"])
+    fmt = body.format.lower().replace("jpeg", "jpg")
+    if fmt not in ("png", "jpg"):
+        raise HTTPException(422, "format must be png or jpg")
+    scale = body.scale if body.scale is not None else min(1.0, 960 / W)
+    if not 0.05 <= scale <= 1.0:
+        raise HTTPException(422, f"scale must be between 0.05 and 1.0 (1.0 = full output resolution, {W}x{H}); got {scale}")
+    if body.crop is not None:
+        c = body.crop
+        if len(c) != 4 or not (0 <= c[0] < c[2] <= 1 and 0 <= c[1] < c[3] <= 1):
+            raise HTTPException(422, f"crop must be [x0, y0, x1, y1] fractions with x0 < x1 and y0 < y1, all within 0-1; got {c}")
+    try:
+        anim = apply_overrides(p.data["animation"], body.overrides)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    introduced, _ = new_issues(anim, p.data["animation"])
+    if introduced:
+        raise HTTPException(422, f"Invalid overrides: {_issue_text(introduced)}. See GET /api/effects.")
+    w, h = max(16, round(W * scale / 2) * 2), max(16, round(H * scale / 2) * 2)
+    try:
+        fr = next(frame_iter(pipeline._image_path(db, p), with_scene(anim, p.data), w, h, r["fps"], r["loop_seconds"],
+                             wsp.ws(), frames=[int(body.t * r["fps"])]))
+    except (ValueError, KeyError) as e:
+        raise HTTPException(422, f"Could not render this frame with these overrides: {e}")
+    if body.crop is not None:
+        x0, y0, x1, y1 = body.crop
+        fr = fr[int(round(y0 * h)):max(int(round(y1 * h)), int(round(y0 * h)) + 1),
+                int(round(x0 * w)):max(int(round(x1 * w)), int(round(x0 * w)) + 1)]
+    ok, buf = cv2.imencode(f".{fmt}", fr, [cv2.IMWRITE_JPEG_QUALITY, 92] if fmt == "jpg" else [])
+    return Response(buf.tobytes(), media_type="image/png" if fmt == "png" else "image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Render-Size": f"{w}x{h}",
+                             "X-Image-Size": f"{fr.shape[1]}x{fr.shape[0]}", "X-Frame": str(int(body.t * r["fps"]))})
+
+
+@api.get("/projects/{pid}/review-prompt")
+def review_prompt(pid: str, mode: str = "review", db: Session = DB):
+    """The AI review prompt (docs/prompts/video_review.md) with this project's facts filled in."""
+    from app.services import review_prompt as rp
+    p = project_or_404(db, pid)
+    try:
+        return {"prompt": rp.build(db, p, mode), "mode": mode}
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 # ---------------------------------------------------------------- assets & files

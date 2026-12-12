@@ -80,6 +80,12 @@ LENGTH_PARAMS = {
 class Effect:
     TYPE = None
 
+    # Parameter schema (GET /api/effects and config validation are built from these; see catalog.py).
+    # Every key the renderer reads is listed; "set_by": "import" marks keys written by an import route.
+    PARAMS: dict = {}
+    NOT_SUPPORTED: list = []
+    NEEDS_MASK = False
+
     def __init__(self, w, h, T, fps, params, mask, seed, base):
         self.w, self.h, self.T, self.fps, self.p = w, h, T, fps, params
         # Effects attached to a pan layer run on the strip canvas; their lengths still refer to the output frame.
@@ -120,6 +126,36 @@ class Particles(Effect):
             Lengths: fractions of frame width with "units": "frac", else px @1920 (see LENGTH_PARAMS).
     """
     TYPE = "particles"
+
+    PARAMS = {
+        "kind": {"type": "string", "enum": ["snow", "rain", "embers", "dust", "bubbles"], "default": "snow",
+                 "description": "Look and motion: snow/dust/embers are soft dots, rain short lines, bubbles rings"},
+        "count": {"type": "integer", "default": 400, "min": 0, "max": 20000, "unit": "count",
+                  "description": "Particles in the mask's bounding box"},
+        "size": {"type": "range", "default": [1.0, 4.0], "min": 0, "unit": "length",
+                 "description": "Particle radius [far, near]"},
+        "speed": {"type": "range", "default": [20.0, 80.0], "min": 0, "unit": "length/s",
+                  "description": "Fall/rise speed [far, near]; rounded so each particle wraps a whole number of times per loop"},
+        "wind": {"type": "number", "default": 0.0, "unit": "length/s",
+                 "description": "Sideways drift (+ right, - left); with scene wind only its size is used"},
+        "wind_source": {"type": "string", "enum": ["scene", "own"], "default": "scene",
+                        "description": "\"own\": ignore the scene wind's direction"},
+        "sway": {"type": "number", "default": 6.0, "min": 0, "unit": "length", "description": "Side-to-side wobble"},
+        "direction": {"type": "string", "enum": ["down", "up"], "default": "down (up for embers and bubbles)",
+                      "description": "Travel direction"},
+        "color": {"type": "color", "default": "#FFFFFF"},
+        "opacity": {"type": "number", "default": 0.8, "min": 0, "max": 1, "unit": "alpha"},
+        "depth_blur": {"type": "number", "default": 1.2, "min": 0, "max": 20, "unit": "px @1920",
+                       "description": "Extra blur for far particles"},
+        "angle": {"type": "number", "default": 8, "min": -90, "max": 90, "unit": "degrees",
+                  "description": "Rain only: slant of the rain lines"},
+        "streak": {"type": "number", "default": 0.0, "min": 0, "max": 20, "unit": "x speed per frame",
+                   "description": "0 = round; > 0 stretches each particle backwards along its velocity, fading out (not for rain)"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width; omitted: px of a 1920-wide frame"},
+    }
+    NOT_SUPPORTED = ["per-particle colours", "collision with objects", "particles in front of some objects and behind others (one mask)",
+                     "streaks for rain (rain has fixed-angle lines)"]
+    NEEDS_MASK = False  # full frame is fine for snow over a whole outdoor scene
 
     def setup(self):
         self.streak = max(0.0, float(self.p.get("streak", 0.0))) if self.p.get("kind", "snow") != "rain" else 0.0
@@ -247,6 +283,20 @@ class Stars(Effect):
     params: count, brightness, twinkle, drift_wraps, color, radius=[min,max] (frac or px @1920)"""
     TYPE = "stars"
 
+    PARAMS = {
+        "count": {"type": "integer", "default": 350, "min": 0, "max": 20000, "unit": "count",
+                  "description": "Scaled by how much of the frame the mask covers"},
+        "brightness": {"type": "number", "default": 0.9, "min": 0, "max": 5},
+        "twinkle": {"type": "number", "default": 0.35, "min": 0, "max": 1, "description": "Depth of the brightness flicker"},
+        "drift_wraps": {"type": "integer", "default": 0, "min": -20, "max": 20,
+                        "description": "Whole sideways wraps per loop (0 = still sky)"},
+        "color": {"type": "color", "default": "#FFFFFF"},
+        "radius": {"type": "range", "default": [0.4, 1.4], "min": 0, "unit": "length"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["shooting stars", "constellations"]
+    NEEDS_MASK = True
+
     def setup(self):
         p, w, h = self.p, self.w, self.h
         n = int(p.get("count", 350) * float(self.mask.mean() + 0.05))
@@ -282,6 +332,17 @@ class Fog(Effect):
     params: kind(fog|clouds), density, scale, speed/speed_y per s (frac or px @1920), color, softness"""
     TYPE = "fog"
 
+    PARAMS = {
+        "kind": {"type": "string", "enum": ["fog", "clouds"], "default": "fog", "description": "clouds = higher threshold, sparser"},
+        "density": {"type": "number", "default": 0.35, "min": 0, "max": 1, "unit": "alpha"},
+        "scale": {"type": "number", "default": 4, "min": 0.1, "max": 200, "description": "Noise detail"},
+        "speed": {"type": "number", "default": 6.0, "unit": "length/s", "description": "Horizontal drift"},
+        "speed_y": {"type": "number", "default": 0.0, "unit": "length/s", "description": "Vertical drift"},
+        "color": {"type": "color", "default": "#C8D2DC"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["a softness setting (edges follow the noise)", "depth/parallax between fog layers within one effect"]
+
     def setup(self):
         self.ds = 4
         fh, fw = self.h // self.ds, self.w // self.ds
@@ -304,6 +365,18 @@ class Glow(Effect):
     """Fireplace glow / candle flicker / subtle lighting variation inside the (blurred) mask.
     params: kind(fire|candle|ambient), amount, color, radius (fraction of width; light spill around the mask for
     fire/candle). An ambient glow stays inside its mask."""
+
+    PARAMS = {
+        "kind": {"type": "string", "enum": ["fire", "candle", "ambient"], "default": "fire",
+                 "description": "fire/candle flicker and spill light around the mask; ambient slowly breathes inside it"},
+        "amount": {"type": "number", "default": "0.18 fire, 0.12 candle, 0.03 ambient", "min": 0, "max": 2,
+                   "description": "Brightness swing"},
+        "color": {"type": "color", "default": "#FF9A40 fire, #FFC070 candle, #FFFFFF ambient"},
+        "radius": {"type": "number", "default": 0.06, "min": 0, "max": 1, "unit": "frac",
+                   "description": "Light spill around the mask (fire/candle), fraction of the frame width"},
+    }
+    NOT_SUPPORTED = ["moving light sources", "shadows", "colour temperature shifts over time"]
+    NEEDS_MASK = True
 
     def setup(self):
         kind = self.p.get("kind", "fire")
@@ -335,6 +408,16 @@ class Caustics(Effect):
     params: scale, speed per s (frac or px @1920), color, strength, sharpness"""
     TYPE = "caustics"
 
+    PARAMS = {
+        "scale": {"type": "number", "default": 10, "min": 0.1, "max": 200, "description": "Pattern detail"},
+        "speed": {"type": "number", "default": 10.0, "unit": "length/s"},
+        "color": {"type": "color", "default": "#BDF4FF"},
+        "strength": {"type": "number", "default": 0.12, "min": 0, "max": 2},
+        "sharpness": {"type": "number", "default": 9, "min": 0.1, "max": 100},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NEEDS_MASK = True
+
     def setup(self):
         self.ds = 3
         fh, fw = self.h // self.ds, self.w // self.ds
@@ -364,6 +447,17 @@ class Shimmer(Effect):
     TYPE = "shimmer"
     DEFAULT_AMPLITUDE = 3.0 / REFERENCE_WIDTH
     DEFAULT_SPEED = 8.0 / REFERENCE_WIDTH
+
+    PARAMS = {
+        "amplitude": {"type": "number", "default": 3.0, "min": 0, "unit": "length",
+                      "description": "Warp size (frac default 0.0015625)"},
+        "speed": {"type": "number", "default": 8.0, "min": 0, "unit": "length/s"},
+        "scale": {"type": "number", "default": 12, "min": 0.1, "max": 200, "description": "Noise detail"},
+        "axis": {"type": "string", "enum": ["x", "y", "both"], "default": "both"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["coherent bending of plants (use sway)"]
+    NEEDS_MASK = True
 
     @staticmethod
     def fractions(params: dict) -> tuple[float, float]:
@@ -404,6 +498,16 @@ class WindowDroplets(Effect):
     """Rain on glass: static refractive droplets + a few drops sliding down (integer wraps per loop).
     params: count, sliders, radius=[min,max], slide_speed=[min,max] per s (frac or px @1920)"""
     TYPE = "window_droplets"
+
+    PARAMS = {
+        "count": {"type": "integer", "default": 260, "min": 0, "max": 20000, "unit": "count", "description": "Static droplets"},
+        "sliders": {"type": "integer", "default": 10, "min": 0, "max": 500, "unit": "count", "description": "Drops sliding down"},
+        "radius": {"type": "range", "default": [1.5, 6.0], "min": 0, "unit": "length"},
+        "slide_speed": {"type": "range", "default": [25.0, 70.0], "min": 0, "unit": "length/s"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["droplets merging", "new droplets appearing over time"]
+    NEEDS_MASK = True
 
     def setup(self):
         w, h = self.w, self.h
@@ -456,6 +560,21 @@ class VideoOverlay(Effect):
     the painted original under the clip), black_point (lifts the clip's dark background away),
     brightness, crossfade_s, rect [x0,y0,x1,y1] (normalized; default = mask bounding box)
     """
+
+    PARAMS = {
+        "path": {"type": "string", "set_by": "import", "description": "Workspace-relative clip path"},
+        "asset_id": {"type": "integer", "set_by": "import"},
+        "blend": {"type": "string", "enum": ["screen", "add", "normal"], "default": "screen"},
+        "opacity": {"type": "number", "default": 1.0, "min": 0, "max": 1, "unit": "alpha"},
+        "suppress": {"type": "number", "default": 0.5, "min": 0, "max": 1, "description": "Dims the painted original under the clip"},
+        "black_point": {"type": "number", "default": 0.06, "min": 0, "max": 1, "description": "Lifts the clip's dark background away"},
+        "brightness": {"type": "number", "default": 1.0, "min": 0, "max": 10},
+        "crossfade_s": {"type": "number", "default": 1.0, "min": 0, "max": 30, "unit": "s",
+                        "description": "Tail-to-head crossfade; 0 = clip already loops by itself"},
+        "rect": {"type": "rect", "description": "[x0, y0, x1, y1] fractions of the frame; default: the mask's bounding box"},
+    }
+    NOT_SUPPORTED = ["colour grading of the clip", "speed changes"]
+    NEEDS_MASK = True
 
     def setup(self):
         p, w, h = self.p, self.w, self.h
@@ -593,6 +712,25 @@ class Plume(Effect):
     }
     kind = "smoke"
 
+    PARAMS = {
+        "source": {"type": "point", "description": "[x, y] fractions of the frame; default: bottom-centre of the mask"},
+        "height": {"type": "number", "default": "0.13 smoke, 0.05 steam", "min": 0, "max": 1, "unit": "frac_h"},
+        "width": {"type": "range", "default": "[0.006, 0.03] smoke, [0.005, 0.022] steam", "min": 0, "unit": "frac",
+                  "description": "[at the source, at the top], fractions of the frame width"},
+        "bend": {"type": "number", "default": "0.035 smoke, 0 steam", "unit": "frac", "description": "Sideways bend (+ right)"},
+        "rise": {"type": "number", "default": "0.02 smoke, 0.03 steam", "min": 0, "unit": "frac_h/s"},
+        "opacity": {"type": "number", "default": "0.32 smoke, 0.22 steam", "min": 0, "max": 1, "unit": "alpha"},
+        "color": {"type": "color", "default": "#B8C0CC smoke, #FFF1DE steam"},
+        "turbulence": {"type": "number", "default": "0.65 smoke, 0.75 steam", "min": 0, "max": 5},
+        "wiggle": {"type": "number", "default": "0.004 smoke, 0.006 steam", "min": 0, "unit": "frac"},
+        "wiggle_period_s": {"type": "number", "default": "6 smoke, 3 steam", "min": 0.1, "unit": "s"},
+        "wavelength": {"type": "number", "default": "0.5 smoke, 0.35 steam", "min": 0.01, "unit": "x height"},
+        "wisps": {"type": "integer", "default": "1 smoke, 2 steam", "min": 1, "max": 20, "unit": "count"},
+        "fade_start": {"type": "number", "default": "0.45 smoke, 0.3 steam", "min": 0, "max": 0.99, "unit": "x height"},
+        "clip_to_mask": {"type": "boolean", "default": True},
+    }
+    NOT_SUPPORTED = ["wind gusts from the scene wind", "plumes casting light or shadow"]
+
     def setup(self):
         p = {**self.DEFAULTS[self.kind], **self.p}
         W, H, secs = self.w, self.h, self.T / self.fps
@@ -676,6 +814,19 @@ class WindowLights(Effect):
     params: rise_s (3), fade_s (4), hold_s [min, max] (2-10), events [min, max] per window per loop (1-2),
             amount (brightness boost, 0.35), color (warm), min_area_px (ignore specks)
     """
+
+    PARAMS = {
+        "rise_s": {"type": "number", "default": 3.0, "min": 0.01, "unit": "s"},
+        "fade_s": {"type": "number", "default": 4.0, "min": 0.01, "unit": "s"},
+        "hold_s": {"type": "range", "default": [2.0, 10.0], "min": 0, "unit": "s"},
+        "events": {"type": "range", "default": [1, 2], "min": 0, "unit": "count", "integer": True,
+                   "description": "Lit periods per window per loop [min, max]"},
+        "amount": {"type": "number", "default": 0.35, "min": 0, "max": 5, "description": "Brightness boost"},
+        "color": {"type": "color", "default": "#FFC27A"},
+        "min_area_px": {"type": "integer", "default": 12, "min": 0, "unit": "px", "description": "Ignore smaller specks in the mask"},
+    }
+    NOT_SUPPORTED = ["flicker (TV light)", "windows switching off for good"]
+    NEEDS_MASK = True
 
     def setup(self):
         p = self.p
@@ -762,6 +913,21 @@ class Sway(Effect):
             wind ("scene" | "none"), units ("frac": lengths as fractions of the frame width)
     """
     TYPE = "sway"
+
+    PARAMS = {
+        "pivot": {"type": "point", "default": [0.5, 1.0], "description": "Trunk base [x, y], fractions of the frame"},
+        "axis": {"type": "point", "default": [0, -1], "description": "Direction up the trunk [dx, dy]", "bounded": False},
+        "amplitude": {"type": "number", "default": 2.5, "min": 0, "unit": "length", "description": "Tip displacement"},
+        "flutter": {"type": "number", "default": 0.5, "min": 0, "unit": "length", "description": "Small, faster twig motion"},
+        "period_s": {"type": "number", "default": 4.5, "min": 0.1, "unit": "s"},
+        "flutter_period_s": {"type": "number", "default": 1.0, "min": 0.05, "unit": "s"},
+        "curve": {"type": "number", "default": 1.5, "min": 0.1, "max": 10, "description": "How fast motion grows from pivot to tips"},
+        "edge_soft": {"type": "number", "default": 3.0, "min": 0, "unit": "length", "description": "Mask-edge falloff"},
+        "wind": {"type": "string", "enum": ["scene", "none"], "default": "scene"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["several pivots in one effect (use one sway per tree)", "leaves falling off"]
+    NEEDS_MASK = True
 
     def setup(self):
         from app.media.wind import WIND_REF, gust_for, scene_wind
@@ -901,6 +1067,22 @@ class PanLayer(Effect):
     """
     TYPE = "pan_layer"
 
+    PARAMS = {
+        "path": {"type": "string", "set_by": "import", "description": "Workspace-relative RGBA strip"},
+        "asset_id": {"type": "integer", "set_by": "import"},
+        "strip_aspect": {"type": "number", "set_by": "import", "min": 0, "description": "Strip width / height, for the editor's speed readout"},
+        "tiles_per_loop": {"type": "integer", "default": 1, "min": 1, "max": 1000,
+                           "description": "Travel per loop = tiles x rendered strip width (speed is derived, not set)"},
+        "direction": {"type": "integer", "enum": [1, -1], "default": -1, "description": "+1 moves right, -1 moves left"},
+        "y_offset": {"type": "number", "default": 0.0, "min": -2, "max": 2, "unit": "frac_h", "description": "Top of the strip"},
+        "scale": {"type": "number", "default": 0.5, "min": 0.001, "max": 10, "unit": "frac_h", "description": "Strip height"},
+        "opacity": {"type": "number", "default": 1.0, "min": 0, "max": 1, "unit": "alpha"},
+        "z": {"type": "number", "default": 0, "description": "Order among pan layers: lower z is drawn first (further away)"},
+    }
+    NOT_SUPPORTED = ["vertical motion", "speed set directly (it is derived from tiles and strip width)",
+                     "non-integer tiles per loop", "colour tint or haze on the strip"]
+    NEEDS_MASK = True
+
     def setup(self):
         p, w, h = self.p, self.w, self.h
         tiles = p.get("tiles_per_loop", 1)
@@ -985,6 +1167,17 @@ class GlassReflection(Effect):
     """
     TYPE = "glass_reflection"
     STATIC = True  # QA: does not change over time, so it does not hide motion elsewhere
+
+    PARAMS = {
+        "radius": {"type": "number", "default": 0.025, "min": 0, "max": 0.5, "unit": "frac",
+                   "description": "Blur (gaussian sigma), fraction of the frame width"},
+        "opacity": {"type": "number", "default": 0.10, "min": 0, "max": 1, "unit": "alpha"},
+        "tint": {"type": "color", "description": "Optional colour, e.g. #FFB070 for a warm room"},
+        "tint_amount": {"type": "number", "default": 0.35, "min": 0, "max": 1},
+    }
+    NOT_SUPPORTED = ["a ghost layer of the room other than the flipped base image", "per-region opacity",
+                     "moving with pan layers (it is static by design)", "blend modes other than screen"]
+    NEEDS_MASK = True
 
     def setup(self):
         p, w, h = self.p, self.w, self.h

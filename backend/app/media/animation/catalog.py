@@ -1,0 +1,193 @@
+"""Effect catalog: what the renderer supports, built from each effect class's PARAMS schema.
+
+Used by GET /api/effects, by config validation on PUT /config and by frame-preview overrides, so the three
+can never disagree with the renderer about which parameters exist.
+"""
+import copy
+import difflib
+import math
+import re
+
+from app.media.animation.effects import EFFECTS, LENGTH_PARAMS, REFERENCE_WIDTH, Effect
+
+COMMON_PARAMS = {
+    "intensity": {"type": "number", "default": 1.0, "min": 0, "max": 5, "description": "Overall strength multiplier"},
+}
+EFFECT_KEYS = {"type", "id", "mask", "params", "seed", "enabled", "attach_to"}
+COLOR_RE = re.compile(r"^#?[0-9A-Fa-f]{6}$")
+
+ANIMATION_KEYS = {
+    "effects": {"type": "list", "description": "Effects; see effects[]"},
+    "masks": {"type": "object", "description": "Named masks: {polygons: [[[x, y], ...]], png, rect, invert, feather}"},
+    "grain": {"type": "number", "default": 0.0, "min": 0, "max": 0.05,
+              "description": "Film grain against banding (0.002 ≈ 2x file size, 0.005 ≈ 8x)"},
+    "grain_seed": {"type": "integer", "default": 1},
+    "fit": {"type": "string", "enum": ["cover", "pad"], "default": "cover"},
+    "focus": {"type": "point", "default": [0.5, 0.5], "description": "Crop focus for fit=cover, fractions of the image"},
+}
+RENDER_KEYS = {
+    "width": {"type": "integer", "description": "Output width (16:9 with height)"},
+    "height": {"type": "integer", "enum": [1080, 1440, 2160]},
+    "fps": {"type": "integer"},
+    "loop_seconds": {"type": "number", "min": 2, "max": 600, "unit": "s",
+                     "description": "One visual loop; a whole number of frames. The preview is one loop by default"},
+    "duration_hours": {"type": "number", "min": 0, "unit": "h"},
+}
+UNIT_NOTES = {
+    "length": "fraction of the frame width with params.units = \"frac\", else px of a 1920-wide frame (defaults shown in px @1920)",
+    "length/s": "as length, per second",
+    "frac": "fraction of the frame width", "frac_h": "fraction of the frame height", "alpha": "0..1",
+}
+
+
+def _schema(cls) -> dict:
+    return {**COMMON_PARAMS, **cls.PARAMS}
+
+
+def _description(cls) -> str:
+    doc = (cls.__doc__ or "").strip().split("\n\n")[0]
+    return " ".join(doc.split())
+
+
+def catalog(render_settings: dict | None = None) -> dict:
+    effects = []
+    for t, cls in EFFECTS.items():
+        effects.append({"type": t, "description": _description(cls), "needs_mask": bool(cls.NEEDS_MASK),
+                        "params": _schema(cls), "not_supported": list(cls.NOT_SUPPORTED),
+                        "length_params": sorted(LENGTH_PARAMS.get(t, {}))})
+    rs = render_settings or {}
+    encoder = {k: {"value": rs.get(k), "scope": "global settings (per-project encoder settings: not yet, spec section 6)"}
+               for k in ("video_encoder", "crf", "preset") if k in rs}
+    return {"effects": effects, "effect_keys": sorted(EFFECT_KEYS), "animation": ANIMATION_KEYS, "render": RENDER_KEYS,
+            "encoder": encoder, "units": UNIT_NOTES, "reference_width": REFERENCE_WIDTH,
+            "notes": ["Unknown parameters are rejected (422): a typo would otherwise do nothing.",
+                      "Drawing order: pan layers (by z), then effects in list order, then glass reflections on top."]}
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _check_value(key: str, v, s: dict) -> str | None:
+    t = s.get("type")
+    if t in ("number", "integer"):
+        if not _is_num(v):
+            return f"must be a number (got {v!r})"
+        if t == "integer" and float(v) != int(v):
+            return f"must be a whole number (got {v})"
+        if "enum" in s and v not in s["enum"]:
+            return f"must be one of {s['enum']} (got {v})"
+        if "min" in s and v < s["min"]:
+            return f"must be at least {s['min']} (got {v})"
+        if "max" in s and v > s["max"]:
+            return f"must be at most {s['max']} (got {v})"
+        return None
+    if t == "string":
+        if not isinstance(v, str):
+            return f"must be text (got {v!r})"
+        if "enum" in s and v not in s["enum"]:
+            return f"must be one of {s['enum']} (got {v!r})"
+        return None
+    if t == "color":
+        return None if isinstance(v, str) and COLOR_RE.match(v) else f"must be a colour like \"#FFB070\" (got {v!r})"
+    if t == "boolean":
+        return None if isinstance(v, bool) else f"must be true or false (got {v!r})"
+    n = {"range": 2, "point": 2, "rect": 4}.get(t)
+    if n:
+        if not isinstance(v, (list, tuple)) or len(v) != n or not all(_is_num(x) for x in v):
+            return f"must be a list of {n} numbers (got {v!r})"
+        if s.get("integer") and any(float(x) != int(x) for x in v):
+            return f"must be whole numbers (got {v})"
+        if t == "rect" and not all(-1 <= x <= 2 for x in v):
+            return f"must be fractions of the frame (got {v})"
+        if "min" in s and min(v) < s["min"]:
+            return f"values must be at least {s['min']} (got {v})"
+        if "max" in s and max(v) > s["max"]:
+            return f"values must be at most {s['max']} (got {v})"
+        return None
+    return None
+
+
+def validate_animation(anim: dict) -> list[dict]:
+    """Every problem in animation.effects: unknown effect types, unknown or misspelled params, wrong types and
+    out-of-range values. Returns [{effect, param, message}] (empty when valid)."""
+    issues = []
+    effects = (anim or {}).get("effects") or []
+    if not isinstance(effects, list):
+        return [{"effect": None, "param": None, "message": "animation.effects must be a list"}]
+    for i, e in enumerate(effects):
+        name = (e.get("id") if isinstance(e, dict) else None) or f"effects[{i}]"
+        add = lambda param, msg: issues.append({"effect": name, "param": param, "message": msg})
+        if not isinstance(e, dict):
+            add(None, "must be an object")
+            continue
+        t = e.get("type")
+        cls = EFFECTS.get(t)
+        if cls is None:
+            add(None, f"unknown effect type {t!r}; supported: {sorted(EFFECTS)}")
+            continue
+        for k in sorted(set(e) - EFFECT_KEYS):
+            add(k, f"unknown effect key {k!r} (allowed: {sorted(EFFECT_KEYS)})")
+        params = e.get("params") or {}
+        if not isinstance(params, dict):
+            add("params", "must be an object")
+            continue
+        schema = _schema(cls)
+        for k, v in params.items():
+            s = schema.get(k)
+            if s is None:
+                close = difflib.get_close_matches(k.lower(), list(schema), n=1, cutoff=0.75)
+                hint = f"; did you mean {close[0]!r}?" if close else ""
+                add(k, f"unknown parameter {k!r} for {t}{hint} (supported: {sorted(schema)})")
+                continue
+            msg = _check_value(k, v, s)
+            if msg:
+                add(k, msg)
+    return issues
+
+
+def _key(i: dict) -> tuple:
+    return i["effect"], i["param"], i["message"]
+
+
+def new_issues(new_anim: dict, old_anim: dict | None) -> tuple[list[dict], list[dict]]:
+    """(introduced, kept): problems the new config adds, and problems it shares with the stored config.
+    Only introduced problems are rejected, so every config that saves today keeps saving."""
+    old = {_key(i) for i in validate_animation(old_anim or {})}
+    issues = validate_animation(new_anim)
+    return [i for i in issues if _key(i) not in old], [i for i in issues if _key(i) in old]
+
+
+def apply_overrides(anim: dict, overrides: dict | None) -> dict:
+    """Animation config with temporary overrides for one frame preview (nothing is saved).
+
+    overrides = {"effects": {<effect id>: {<param>: value, "enabled"/"mask"/"seed": ...}},
+                 "add_effects": [<full effect>, ...], "masks": {<name>: <mask spec>},
+                 "grain": 0, "fit": ..., "focus": [...]}
+    """
+    out = copy.deepcopy(anim)
+    ov = overrides or {}
+    unknown = set(ov) - {"effects", "add_effects", "masks", "grain", "grain_seed", "fit", "focus"}
+    if unknown:
+        raise ValueError(f"unknown override keys {sorted(unknown)}; allowed: effects, add_effects, masks, grain, grain_seed, fit, focus")
+    by_id = {e.get("id"): e for e in out.get("effects", [])}
+    for eid, patch in (ov.get("effects") or {}).items():
+        e = by_id.get(eid)
+        if e is None:
+            raise ValueError(f"no effect with id {eid!r} in this project (ids: {sorted(k for k in by_id if k)})")
+        if not isinstance(patch, dict):
+            raise ValueError(f"override for {eid!r} must be an object of parameters")
+        for k, v in patch.items():
+            if k in ("enabled", "mask", "seed", "attach_to"):
+                e[k] = v
+            elif k == "params" and isinstance(v, dict):
+                e["params"] = {**(e.get("params") or {}), **v}
+            else:
+                e["params"] = {**(e.get("params") or {}), k: v}
+    out["effects"] = out.get("effects", []) + copy.deepcopy(list(ov.get("add_effects") or []))
+    if ov.get("masks"):
+        out["masks"] = {**(out.get("masks") or {}), **ov["masks"]}
+    for k in ("grain", "grain_seed", "fit", "focus"):
+        if k in ov:
+            out[k] = ov[k]
+    return out

@@ -403,6 +403,38 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
   );
 }
 
+async function copyText(text: string) {
+  try { await navigator.clipboard.writeText(text); return; } catch { /* not allowed: fall back below */ }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("The browser did not allow copying");
+}
+
+function ReviewPromptButton({ pid }: { pid: string }) {
+  const [mode, setMode] = useState<"review" | "apply">("review");
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 3500); return () => clearTimeout(t); }, [toast]);
+  return (
+    <span className="relative inline-flex items-center gap-1">
+      <select aria-label="Review prompt mode" className={inputCls} value={mode} onChange={(e) => setMode(e.target.value as any)}
+        title="Review: the AI only reports. Apply: it may change the config and rebuild the preview (never approve or render).">
+        <option value="review">Review</option><option value="apply">Apply</option></select>
+      <Btn title="Copy a prompt for Claude in Chrome with this project's facts filled in; paste it on this tab"
+        onClick={async () => {
+          try {
+            const r = await api.get(`/projects/${pid}/review-prompt?mode=${mode}`);
+            await copyText(r.prompt);
+            setToast({ text: `${mode === "apply" ? "Apply" : "Review"} prompt copied (${r.prompt.length.toLocaleString()} characters)`, ok: true });
+          } catch (x: any) { setToast({ text: `Could not copy: ${x.message ?? x}`, ok: false }); }
+        }}>Copy AI review prompt</Btn>
+      {toast && <span role="status" className={`absolute right-0 top-full z-20 mt-1 whitespace-nowrap rounded-md px-2 py-1 text-xs shadow ${toast.ok ? "bg-emerald-800 text-white" : "bg-red-800 text-white"}`}>{toast.text}</span>}
+    </span>
+  );
+}
+
 function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const prev = p.assets.filter((a: any) => a.kind === "preview").at(-1);
   const quick = p.assets.filter((a: any) => a.kind === "quick_preview").at(-1);
@@ -414,6 +446,7 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const stale = prev && p.data.preview_hash && p.state !== "PREVIEW_READY" && !p.preview_approved;
   return (
     <Card title="5 · Representative preview" actions={<>
+      <ReviewPromptButton pid={p.id} />
       <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
         onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual", "audio"] }).then(reload)}>Build preview ({p.data.render.loop_seconds} s, one loop)</Btn>
