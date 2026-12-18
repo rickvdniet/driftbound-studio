@@ -144,6 +144,11 @@ def audio_cfg_of(project: Project) -> dict:
 def update_config(db: Session, project: Project, animation: dict | None = None, audio: dict | None = None,
                   render: dict | None = None, scene: dict | None = None):
     if scene is not None:
+        from app.media.events import validate
+        try:
+            validate(scene, float({**project.data["render"], **(render or {})}["loop_seconds"]))
+        except ValueError as e:
+            raise StageError(str(e))
         _set(project, scene=scene)
     if animation is not None:
         _set(project, animation=animation)
@@ -350,7 +355,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         prev_qa = p.data.get("qa_auto") or {}
         last_audio = result.get("audio_check") or p.data.get("audio_check")
         vis_hash = sm.config_hash(p.data.get("approved_image_asset_id"), anim, _geometry(p))
-    result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts)
+    result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts, audio_cfg)
     with session() as db:
         p = db.get(Project, project_id)
         _replace_assets(db, project_id, ("preview",))
@@ -408,7 +413,7 @@ def _peak_memory_mb() -> float | None:
         return None
 
 
-def _qa_auto(img, anim, render, d, stamp, vis_hash, prev_qa, audio_check_result, visual_rebuilt) -> dict:
+def _qa_auto(img, anim, render, d, stamp, vis_hash, prev_qa, audio_check_result, visual_rebuilt, audio_cfg=None) -> dict:
     """Run (or reuse) the visual QA and merge it with the audio check into one report."""
     from app.quality import qa_auto
     if not visual_rebuilt and prev_qa.get("visual_hash") == vis_hash and prev_qa.get("visual_items") is not None:
@@ -420,6 +425,7 @@ def _qa_auto(img, anim, render, d, stamp, vis_hash, prev_qa, audio_check_result,
     mem = _peak_memory_mb()
     items = [qa_auto._item("build", "Preview built", "pass", f"peak memory {mem} MB" if mem else None, None,
                            "Render workers on Windows are separate processes and not included")] + list(vis["items"])
+    items += qa_auto.sync_items(anim, audio_cfg, render, wsp.ws())  # depends on audio too: never reused
     level = {"ok": "pass", "warn": "warn", "error": "fail"}
     for a in (audio_check_result or {}).get("items", []):
         items.append(qa_auto._item("audio", a["check"], level[a["level"]], None, None, a.get("detail"),

@@ -59,11 +59,17 @@ def gust_for(scene: dict | None, loop_s: float) -> GustSignal | None:
     return GustSignal(loop_s, float(g.get("rate", 0.12)), int(g.get("seed", 1)))
 
 
+def scene_uses_links(scene: dict | None) -> bool:
+    """True when the scene drives effects and sound together (wind and/or linked event schedules)."""
+    from app.media.events import scene_events
+    return bool(scene_wind(scene) or scene_events(scene))
+
+
 def with_scene(cfg: dict, data: dict) -> dict:
     """Animation or audio config with the project's scene attached (as "_scene"), for renderers and hashes.
     Projects without a scene get their config back unchanged, so their hashes don't change."""
     scene = (data or {}).get("scene")
-    if not scene_wind(scene):
+    if not scene_uses_links(scene):
         return cfg
     loop_s = ((data or {}).get("render") or {}).get("loop_seconds")
     return {**cfg, "_scene": {**copy.deepcopy(scene), "loop_seconds": loop_s}}

@@ -364,7 +364,10 @@ class Fog(Effect):
 class Glow(Effect):
     """Fireplace glow / candle flicker / subtle lighting variation inside the (blurred) mask.
     params: kind(fire|candle|ambient), amount, color, radius (fraction of width; light spill around the mask for
-    fire/candle). An ambient glow stays inside its mask."""
+    fire/candle). An ambient glow stays inside its mask.
+    link: name(s) of scene event schedules, comma separated (e.g. "fire" or "fire, log_pop"). Each event gives a
+    short brightening (bump), at the same moments the linked sounds play. A "fire" schedule also replaces the
+    glow's own flicker with the shared flicker curve the fire sound uses, so loud and bright go together."""
 
     PARAMS = {
         "kind": {"type": "string", "enum": ["fire", "candle", "ambient"], "default": "fire",
@@ -374,6 +377,10 @@ class Glow(Effect):
         "color": {"type": "color", "default": "#FF9A40 fire, #FFC070 candle, #FFFFFF ambient"},
         "radius": {"type": "number", "default": 0.06, "min": 0, "max": 1, "unit": "frac",
                    "description": "Light spill around the mask (fire/candle), fraction of the frame width"},
+        "link": {"type": "string", "description": "Scene event schedule(s) to follow, comma separated (e.g. \"fire\")"},
+        "bump": {"type": "number", "default": 0.6, "min": 0, "max": 3,
+                 "description": "Extra brightness at each linked event, relative to amount"},
+        "bump_fade_s": {"type": "number", "default": 0.35, "min": 0.02, "max": 5, "unit": "s"},
     }
     NOT_SUPPORTED = ["moving light sources", "shadows", "colour temperature shifts over time"]
     NEEDS_MASK = True
@@ -394,9 +401,37 @@ class Glow(Effect):
         self.color = hex2bgr(self.p.get("color", {"fire": "#FF9A40", "candle": "#FFC070", "ambient": "#FFFFFF"}[kind]))
         self.amount = float(self.p.get("amount", {"fire": 0.18, "candle": 0.12, "ambient": 0.03}[kind]))
         self.kind = kind
+        self.links, self.bumps = self._linked(secs)
+
+    def _linked(self, secs):
+        """Linked schedules: per-frame bump curve (and the shared fire flicker instead of the own one)."""
+        names = [n.strip() for n in str(self.p.get("link") or "").split(",") if n.strip()]
+        if not names:
+            return [], None
+        from app.media import events as ev
+        t = np.arange(self.T) / self.fps
+        bumps = np.zeros(self.T)
+        times = []
+        for name in names:
+            spec, evs, loop_s = ev.get(self.p.get("_scene"), name, secs)
+            if ev.kind_of(name, spec) == "fire":
+                self.sig = ev.Flicker(spec, loop_s)(t).astype(np.float32)
+            for e in evs:
+                bumps += e["strength"] * ev.bump(ev.circ(t, e["t"], loop_s), 0.03, float(self.p.get("bump_fade_s", 0.35)))
+                times.append(e["t"])
+        return sorted(times), np.minimum(bumps, 1.5).astype(np.float32)
+
+    def bump_onsets(self, thr: float = 0.25) -> list[int]:
+        """Frames where a linked bump starts, read from the drawn curve (a rise may span two frames)."""
+        if self.bumps is None:
+            return []
+        up = np.diff(np.r_[self.bumps[-1], self.bumps]) > thr
+        return [int(f) for f in np.nonzero(up & ~np.roll(up, 1))[0]]
 
     def __call__(self, frame, f):
         s = self.sig[f % self.T] * self.amount * self.intensity
+        if self.bumps is not None:
+            s = s + self.bumps[f % self.T] * float(self.p.get("bump", 0.6)) * self.amount * self.intensity
         a = (s * self.area)[..., None]
         if self.kind == "ambient":
             return frame * (1 + a)
@@ -1206,6 +1241,100 @@ class GlassReflection(Effect):
         return out
 
 
+class Lightning(Effect):
+    """Lightning flashes in a window: the masked area brightens with a fast rise and a slower fade, sometimes as a
+    double or triple flicker, at the moments of a scene event schedule ("lightning"). Thunder layers linked to
+    the same schedule rumble after each flash (the delay is part of the schedule), in every loop cycle.
+
+    The flash is a screen blend towards the flash colour with a soft ceiling (peak): it brightens dark sky a lot
+    and bright areas little, and never pushes a pixel above `peak` (no blown-out frame). Pixels that were already
+    brighter stay as they were. Optional spill: a faint, wide light on the room around the window.
+
+    params: link (schedule name, default "lightning"), amount (0.55), color ("#DDE6FF"), rise_s (0.04),
+            fade_s (0.45), peak (0.92, 0..1), spill (0 = off; 0.1-0.25 for a soft room light), spill_radius (0.2)
+    """
+    TYPE = "lightning"
+
+    PARAMS = {
+        "link": {"type": "string", "default": "lightning", "description": "Scene event schedule with the flash times"},
+        "amount": {"type": "number", "default": 0.55, "min": 0, "max": 1, "description": "Flash strength in the window"},
+        "color": {"type": "color", "default": "#DDE6FF"},
+        "rise_s": {"type": "number", "default": 0.04, "min": 0.005, "max": 1, "unit": "s"},
+        "fade_s": {"type": "number", "default": 0.45, "min": 0.02, "max": 5, "unit": "s"},
+        "peak": {"type": "number", "default": 0.92, "min": 0.3, "max": 1, "unit": "alpha",
+                 "description": "Brightest a flash may make any pixel (0..1); keeps flashes from blowing out"},
+        "spill": {"type": "number", "default": 0.0, "min": 0, "max": 1, "description": "Soft light on the room (0 = off)"},
+        "spill_radius": {"type": "number", "default": 0.2, "min": 0.01, "max": 1, "unit": "frac",
+                         "description": "How far the room light reaches from the window, fraction of the frame width"},
+    }
+    NOT_SUPPORTED = ["visible lightning bolts", "shadows cast by the flash", "random flashes outside the schedule"]
+    NEEDS_MASK = True
+    LIGHT = True  # QA: a brief light change by design (not motion; excluded from the brightness-pumping check)
+
+    def setup(self):
+        from app.media import events as ev
+        p = self.p
+        self.secs = self.T / self.fps
+        self.spec, self.events, _ = ev.get(p.get("_scene"), p.get("link", "lightning"), self.secs)
+        self.rise, self.fade = float(p.get("rise_s", 0.04)), float(p.get("fade_s", 0.45))
+        self.amount = float(p.get("amount", 0.55)) * self.intensity
+        self.color = hex2bgr(p.get("color", "#DDE6FF"))
+        self.peak = float(p.get("peak", 0.92))
+        area = self.mask.astype(np.float32)
+        spill = float(p.get("spill", 0.0))
+        if spill > 0:
+            sigma = max(1.0, float(p.get("spill_radius", 0.2)) * self.frame_w)
+            room = cv2.GaussianBlur(self.mask.astype(np.float32), (0, 0), sigma)
+            room /= room.max() + 1e-6
+            area = np.maximum(area, spill * room)
+        self.area = area
+        ys, xs = np.nonzero(area > 1e-3)
+        self.roi = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1) if len(xs) else None
+        self.curve = self.levels(np.arange(self.T) / self.fps).astype(np.float32)
+
+    def _pulse(self, dt):
+        up = np.clip(dt / self.rise, 0, 1)
+        return np.where(dt < 0, 0.0, np.where(dt < self.rise, up * up * (3 - 2 * up), np.exp(-(dt - self.rise) / self.fade)))
+
+    def levels(self, t):
+        """Flash level 0..1 at times t (s), circular in the loop (seamless)."""
+        from app.media.events import circ
+        out = np.zeros_like(np.asarray(t, np.float64))
+        for e in self.events:
+            dt = circ(t, e["t"], self.secs)
+            for off, st in e["pulses"]:
+                out = np.maximum(out, e["strength"] * st * self._pulse(dt - off))
+        return np.clip(out, 0, 1)
+
+    def flashes(self, thr: float = 0.05) -> list[tuple[int, int]]:
+        """(first frame, brightest frame) of every flash as drawn, from the per-frame level curve."""
+        lv, on, out, f = self.curve, self.curve > thr, [], 0
+        while f < self.T:
+            if on[f]:
+                g = f
+                while g < self.T and on[g]:
+                    g += 1
+                out.append((f, int(f + np.argmax(lv[f:g]))))
+                f = g
+            else:
+                f += 1
+        return out
+
+    def __call__(self, frame, f):
+        lv = float(self.curve[f % self.T])
+        if lv < 1e-4 or self.roi is None:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        reg = frame[y0:y1, x0:x1]
+        a = (self.area[y0:y1, x0:x1] * lv * self.amount)[..., None]
+        lit = 1 - (1 - reg) * (1 - self.color * a)  # screen towards the flash colour
+        knee = self.peak - 0.12
+        soft = np.where(lit > knee, knee + (self.peak - knee) * np.tanh((lit - knee) / (self.peak - knee)), lit)
+        out = frame.copy()
+        out[y0:y1, x0:x1] = np.maximum(reg, soft)  # never darker; never above peak unless it already was
+        return out
+
+
 EFFECTS = {
     "video_overlay": VideoOverlay,
     "smoke": Smoke,
@@ -1213,5 +1342,5 @@ EFFECTS = {
     "window_lights": WindowLights,
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
-    "pan_layer": PanLayer, "glass_reflection": GlassReflection,
+    "pan_layer": PanLayer, "glass_reflection": GlassReflection, "lightning": Lightning,
 }

@@ -24,6 +24,8 @@ SHIMMER_MIN_PX, SHIMMER_MAX_PX = 0.3, 6.0  # measured motion, in pixels of a 192
 SWAY_MIN_PX, SWAY_MAX_PX = 1.0, 4.0        # tip displacement of a sway, px @1920
 SWAY_COHERENCE_MIN = 0.8                   # correlation of each block's horizontal shift with the tip block
 FLAKE_VISIBLE_MIN = 2.0                    # median peak change (0..255) at each visible particle, effect on vs off
+FLASH_CLIP_MAX = 0.005                     # pixels a flash newly pushes to 254-255, share of its area
+SYNC_TOL_S = 0.15                          # linked sound vs its visible cause: allowed timing slack beyond the delay
 
 
 def sway_blocks(e, f_list, scale: float) -> dict:
@@ -180,14 +182,123 @@ def _full_mask(e) -> bool:
     return float(e.mask.min()) > 0.99
 
 
+def _type(e) -> str | None:
+    return (getattr(e, "cfg", {}) or {}).get("type")
+
+
 def _spills_light(e) -> bool:
     c = getattr(e, "cfg", {}) or {}
     # fire/candle light is meant to spill around its mask; an ambient glow stays inside its mask
+    if c.get("type") == "lightning":
+        return float((c.get("params") or {}).get("spill", 0) or 0) > 0
     return c.get("type") == "glow" and (c.get("params") or {}).get("kind", "fire") != "ambient"
 
 
 def _is_light(e) -> bool:
-    return ((getattr(e, "cfg", {}) or {}).get("type")) == "glow"
+    return _type(e) == "glow"
+
+
+def _is_flash(e) -> bool:
+    return _type(e) == "lightning"
+
+
+def flash_items(e, comp, effects, fps: int) -> list[dict]:
+    """Lightning: no blow-out at any flash. Each flash's brightest frame is composed with and without the
+    lightning; pixels the flash newly pushes to 254-255 and the brightest pixel it lit are measured."""
+    peaks = [pk for _, pk in e.flashes()]
+    if not peaks:
+        return [_item("strength", f"Flashes present: {_name(e)}", "fail", "0 flashes in the loop", ">= 1",
+                      "The linked schedule has no events (per_loop 0?)", blocking=True, effect=_name(e))]
+    others = [o for o in effects if o is not e]
+    area = e.area > 0.05
+    worst_clip, worst_peak, at = 0.0, 0.0, 0
+    for f in peaks:
+        on, off = comp(f).astype(np.float32), comp(f, others).astype(np.float32)
+        lit = (on - off).max(axis=2) > 1.0
+        newly = (on.max(axis=2) >= 254) & (off.max(axis=2) < 254)
+        clip = float(newly[area].mean()) if area.any() else 0.0
+        pk = float(on.max(axis=2)[lit].max(initial=0.0))
+        if clip > worst_clip or (clip == worst_clip and pk > worst_peak):
+            worst_clip, worst_peak, at = clip, pk, f
+        worst_peak = max(worst_peak, pk)
+    limit = e.peak * 255
+    ok = worst_clip <= FLASH_CLIP_MAX and worst_peak <= limit + 1.5
+    return [_item("strength", f"Flashes do not blow out the frame: {_name(e)}", "pass" if ok else "fail",
+                  f"{len(peaks)} flashes; brightest lit pixel {worst_peak:.0f}/255; newly clipped {worst_clip:.2%} "
+                  f"of the window (worst at t={at / fps:.2f} s)",
+                  f"<= {limit:.0f}/255 (peak {e.peak:g}) and <= {FLASH_CLIP_MAX:.1%} newly clipped",
+                  None if ok else "Lower amount or peak, or effects drawn above the lightning brighten it further",
+                  blocking=True, effect=_name(e))]
+
+
+def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path) -> list[dict]:
+    """Linked events: every linked sound (thunder, loud crackle, linked sample) in the preview loop must have its
+    visible cause (flash, glow bump) at the schedule's delay, within SYNC_TOL_S. Visual times are read from the
+    curves the effects actually draw (per frame); sound times from the layers' own schedulers over one loop.
+    Cheap (tiny frames, no audio synthesis), so it runs on every preview build, also when the visual QA is reused."""
+    from app.media import events as ev
+    from app.media.mixing.mixer import Channel
+    scene = (anim or {}).get("_scene") or (audio_cfg or {}).get("_scene")
+    if not ev.scene_events(scene):
+        return []
+    fps, loop_s = render["fps"], float(render["loop_seconds"])
+    T = int(round(loop_s * fps))
+    tol = max(SYNC_TOL_S, 1.5 / fps)
+    linked = [e for e in anim.get("effects", []) if e.get("enabled", True) and
+              (e["type"] == "lightning" or (e["type"] == "glow" and (e.get("params") or {}).get("link")))]
+    small = {**anim, "effects": [{**e, "attach_to": None} for e in linked]}
+    vis = {}  # schedule -> visible event start times (s), from the drawn curves
+    for e in build_effects(np.zeros((36, 64, 3), np.float32), small, 64, 36, T, fps, workspace) if linked else []:
+        if _is_flash(e):
+            vis.setdefault(e.cfg.get("params", {}).get("link", "lightning"), []).extend(f / fps for f, _ in e.flashes())
+        else:
+            onsets = e.bump_onsets()
+            for name in [n.strip() for n in e.cfg["params"]["link"].split(",") if n.strip()]:
+                vis.setdefault(name, []).extend(f / fps for f in onsets)
+    snd = {}  # schedule -> [(time_s, layer id)]
+    for layer in (audio_cfg or {}).get("layers", []):
+        prm = layer.get("params") or {}
+        names = [prm.get("link")] if layer["type"] in ("thunder", "fire") else [s.get("link") for s in prm.get("samples") or []]
+        if layer.get("mute") or not any(names):
+            continue
+        lay = Channel(layer, 48000, int(audio_cfg.get("seed", 1)), scene).layer
+        n = 48000
+        while lay.t < loop_s * 48000:
+            lay.times(n)
+            lay.t += n
+        for t, _, _, name in lay.fired:
+            if t < loop_s:
+                snd.setdefault(name, []).append((t, layer["id"]))
+    items = []
+    for name in sorted(set(vis) | set(snd)):
+        spec = ev.scene_events(scene).get(name, {})
+        kind = ev.kind_of(name, spec) if spec else "event"
+        d_lo, d_hi = ev.delay_range(spec) if kind == "lightning" else (0.0, 0.0)
+        v = sorted(vis.get(name, []))
+        miss, delays = [], []
+        for t, lid in snd.get(name, []):
+            near = [t - x for x in v if d_lo - tol <= t - x <= d_hi + tol]
+            if near:
+                delays.append(min(near, key=lambda d: abs(d - (d_lo + d_hi) / 2)))
+            else:
+                miss.append(f"{lid} at {t:.2f} s")
+        n_snd = len(snd.get(name, []))
+        what = "thunder" if kind == "lightning" else "linked sound"
+        cause = "flash" if kind == "lightning" else "visible bump"
+        if not n_snd:
+            items.append(_item("sync", f"Linked events '{name}': sound and picture", "warn", f"{len(v)} visible, 0 sounds",
+                               None, "Something on screen follows this schedule, but no sound layer is linked to it"))
+            continue
+        ok = not miss
+        dtxt = f"; delays {min(delays):.2f}-{max(delays):.2f} s" if delays else ""
+        items.append(_item("sync", f"Every {what} has its {cause}: '{name}'", "pass" if ok else "fail",
+                           f"{n_snd - len(miss)}/{n_snd} matched over one loop ({len(v)} {cause}s){dtxt}",
+                           f"{cause} {d_lo:g}-{d_hi:g} s before the sound (± {tol:.2f} s)",
+                           ("No " + cause + " for: " + ", ".join(miss[:6])) if miss else None, blocking=True))
+        if kind == "lightning" and len(v) > n_snd:
+            items.append(_item("sync", f"Every flash has thunder: '{name}'", "warn", f"{n_snd} thunders / {len(v)} flashes",
+                               "equal", "Some flashes are silent: add or unmute a thunder layer linked to this schedule"))
+    return items
 
 
 def _worst_static_region(diff: np.ndarray, still: np.ndarray, limit: float):
@@ -239,9 +350,10 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         diffs, leak_px, inside_px, flakes = [], 0, 0, []
         is_particles = (getattr(e, "cfg", {}) or {}).get("type") == "particles"
         m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-        for f in samples:
+        at = [pk for _, pk in e.flashes()][:4] if _is_flash(e) else samples  # a flash is only visible while it flashes
+        for f in at:
             without = comp(f, others).astype(np.float32)
-            delta = np.abs(full[f] - without).max(axis=2)
+            delta = np.abs((full[f] if f in full else comp(f).astype(np.float32)) - without).max(axis=2)
             if r is not None:
                 diffs.append(float(_crop(delta[..., None], r).mean()))
             if is_particles:
@@ -287,7 +399,9 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     # 4. strength checks per effect type
     for e in effects:
         t = (getattr(e, "cfg", {}) or {}).get("type")
-        if t in ("smoke", "steam"):
+        if t == "lightning":
+            items += flash_items(e, comp, effects, fps)
+        elif t in ("smoke", "steam"):
             x0, y0, x1, y1 = e.roi
             sx = int(np.clip(np.mean([wp["xc"][-1, 0] if np.ndim(wp["xc"]) else wp["xc"] for wp in e.wisps]) - x0, 0, x1 - x0 - 1))
             src_row = int(np.clip(np.argmin(np.abs(e.d[:, 0])), 0, y1 - y0 - 1))
@@ -379,7 +493,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
 
     # 6. static areas stay static (outside every effect area)
     # Frame-wide light (ambient glow) legitimately changes everything a little; measure motion without it.
-    light_only = [e for e in effects if _full_mask(e) and _is_light(e)]
+    light_only = [e for e in effects if (_full_mask(e) and _is_light(e)) or _is_flash(e)]
     movers = [e for e in effects if e not in light_only]
     # static overlays (glass reflection) never change over time: their area is checked like the rest
     movers = [e for e in movers if not getattr(e, "STATIC", False)]
@@ -398,7 +512,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         diffs = {f: np.abs(full[f] - full[samples[0]]).max(axis=2) for f in samples}
         wf = max(samples, key=lambda f: float(diffs[f][still].max(initial=0)))
         worst = float(diffs[wf][still].max(initial=0))
-        detail = "measured without frame-wide light effects" if light_only else None
+        detail = "measured without frame-wide light effects and lightning" if light_only else None
         if worst > STATIC_MAX:
             x0, y0, x1, y1, _ = _worst_static_region(diffs[wf], still, STATIC_MAX)
             near = min(movers, key=lambda e: _dist_to_region(e, (x0, y0, x1, y1), W, H), default=None)
@@ -431,10 +545,12 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                            None if st == "pass" else "Neighbouring polygons merge: lower 'feather' or space them",
                            blocking=True, effect=_name(e)))
 
-    # 8. brightness pumping
-    means = [float(compose_frame(base, effects, f, T, anim_q).mean()) for f in range(0, T, max(1, fps // 2))]
+    # 8. brightness pumping (lightning flashes are brief light events by design: checked on their own above)
+    steady = [e for e in effects if not _is_flash(e)]
+    means = [float(compose_frame(base, steady, f, T, anim_q).mean()) for f in range(0, T, max(1, fps // 2))]
     rng_b = max(means) - min(means)
     items.append(_item("visual", "No brightness pumping (whole frame)",
                        "pass" if rng_b <= PUMP_WARN else ("warn" if rng_b <= PUMP_FAIL else "fail"),
-                       round(rng_b, 2), f"<= {PUMP_WARN} (0-255 mean over the loop)", None, blocking=True))
+                       round(rng_b, 2), f"<= {PUMP_WARN} (0-255 mean over the loop)",
+                       "measured without lightning" if len(steady) < len(effects) else None, blocking=True))
     return {"items": items, "crops": crops, "resolution": [W, H], "samples_s": [round(f / fps, 2) for f in samples]}

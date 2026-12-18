@@ -81,7 +81,7 @@ class Noise:
 
 class Layer:
     def __init__(self, sr=48000, seed=0, **p):
-        self.sr, self.p = sr, p
+        self.sr, self.p, self.seed = sr, p, int(seed)
         self.rng = np.random.default_rng(seed)
         self.t = 0  # samples rendered
         self.setup()
@@ -111,7 +111,12 @@ class EventLayer(Layer):
         return np.sort(self.rng.integers(0, n, k))
 
     def gen(self, n):
-        evs = [(s, self.event()) for s in self.times(n)]
+        times = self.times(n)
+        ctx = getattr(self, "_ctx", None)  # linked layers: one (cycle, event) per time, in the same order
+        if ctx is not None:
+            evs = [(s, self.linked_event(*c) if c is not None else self.event()) for s, c in zip(times, ctx)]
+        else:
+            evs = [(s, self.event()) for s in times]
         maxlen = max([len(e) + s for s, e in evs] + [len(self.tail), n])
         buf = np.zeros((maxlen, 2))
         buf[:len(self.tail)] += self.tail
@@ -124,6 +129,37 @@ class EventLayer(Layer):
     def pan(self, mono, pos):
         th = (pos + 1) * np.pi / 4
         return np.stack([mono * np.cos(th), mono * np.sin(th)], axis=1) * np.sqrt(2)
+
+    # ---- linked events (scene.events): the same offsets in every loop cycle, varied sound per cycle
+    def setup_link(self, names=None):
+        """Follow scene event schedules: params.link (or the given names). True when linked."""
+        names = [n for n in (names if names is not None else [self.p.get("link")]) if n]
+        if not names:
+            return False
+        from app.media import events as ev
+        self.links = {}
+        for name in dict.fromkeys(names):
+            spec, evs, self.loop_s = ev.get(self.p.get("_scene"), name)
+            self.links[name] = (spec, evs)
+        self.link_name = names[0]
+        self.link_spec, self.link_events = self.links[names[0]]
+        self.fired = []  # (time_s, cycle, k, schedule) of every linked event started: QA and tests read this
+        return True
+
+    def linked_times(self, n):
+        """Sample offsets in this chunk of linked events (+ (cycle, event, schedule)), in time order."""
+        from app.media import events as ev
+        t0, t1 = self.t / self.sr, (self.t + n) / self.sr
+        out = []
+        for name, (_, evs) in self.links.items():
+            for t, c, e in ev.occurrences(evs, self.loop_s, t0, t1):
+                s = min(n - 1, max(0, int(round(t * self.sr)) - self.t))
+                out.append((s, (c, e, name)))
+                self.fired.append((round(t, 4), c, e["k"], name))
+        return sorted(out, key=lambda x: x[0])
+
+    def linked_event(self, cycle, e, name):
+        raise NotImplementedError
 
     def decay(self, ms, tau_ms):
         m = max(8, int(self.sr * ms / 1000))
@@ -323,7 +359,31 @@ class FireLayer(EventLayer):
         lp = Filter(sos("lowpass", 350, self.sr))
         flick = SmoothRandom(self.rng, 3.0, self.sr)
         roar = self.p.get("roar", 0.8)
+        if self.setup_link():  # the glow linked to the same schedule uses this very flicker curve
+            from app.media.events import Flicker
+            shared = Flicker(self.link_spec, self.loop_s)
+            flick = lambda n: shared((self.t + np.arange(n)) / self.sr)
         self.bed = lambda n: roar * 2.5 * lp(noise(n)) * (1 + 0.35 * flick(n))[:, None]
+
+    def times(self, n):
+        rand = super().times(n)
+        if not self.p.get("link"):
+            return rand
+        merged = sorted([(int(s), None) for s in rand] + self.linked_times(n), key=lambda x: x[0])
+        self._ctx = [c for _, c in merged]
+        return [s for s, _ in merged]
+
+    def linked_event(self, cycle, e, name):
+        """A loud crackle / pop at a scheduled moment (the glow bumps at the same moment). Per cycle: other
+        timbre, length, level and pan, so repeats every loop don't sound the same."""
+        from app.media.events import cycle_rng
+        r = cycle_rng(self.seed, cycle, e["k"])
+        pop = r.random() < 0.4
+        d = self.decay(60 if pop else r.uniform(10, 25), r.uniform(8, 16) if pop else r.uniform(1.5, 4.0))
+        f = r.uniform(250, 700) if pop else r.uniform(1200, 3500)
+        mono = signal.sosfilt(sos("band", (f * 0.6, f * 1.7), self.sr), r.standard_normal(len(d))) * d
+        amp = e["strength"] * r.uniform(0.7, 1.0) * self.p.get("loud_level", 0.5)
+        return self.pan(mono * amp, r.uniform(-0.35, 0.35))
 
     def event(self):
         pop = self.rng.random() < 0.08
@@ -371,6 +431,32 @@ class ThunderLayer(EventLayer):
     def setup(self):
         super().setup()
         self.rate_per_s = self.p.get("per_minute", 0.6) / 60
+        self.setup_link()
+
+    def times(self, n):
+        if not self.p.get("link"):
+            return super().times(n)
+        lt = self.linked_times(n)  # linked: only thunder that belongs to a flash (QA: every thunder has a flash)
+        self._ctx = [c for _, c in lt]
+        return [s for s, _ in lt]
+
+    def linked_event(self, cycle, e, name):
+        """Thunder after a flash. A longer delay means farther away: softer, slower and more muffled.
+        Per cycle: rumble length, attack, tail, low-pass, modulation, level and pan vary."""
+        from app.media.events import cycle_rng
+        r = cycle_rng(self.seed, cycle, e["k"])
+        d = e["delay"]
+        dur = r.uniform(6, 14) * (1 + 0.04 * d)
+        n = int(dur * self.sr)
+        t = np.arange(n) / self.sr
+        att = r.uniform(0.25, 0.6) + 0.1 * d
+        tail = dur / r.uniform(2.8, 4.5)
+        env = np.minimum(t / att, 1) ** 2 * np.exp(-np.maximum(t - att, 0) / tail)
+        lp = float(np.clip(r.uniform(300, 420) - 22 * d, 130, 420))
+        rumble = signal.sosfilt(sos("lowpass", lp, self.sr), np.cumsum(r.standard_normal(n)) * 0.02)
+        am = 1 + 0.5 * np.sin(TWO_PI * r.uniform(0.5, 2) * t + r.uniform(0, 6))
+        level = self.p.get("level", 0.8) * e["strength"] * r.uniform(0.75, 1.0) / (1 + 0.08 * d)
+        return self.pan(rumble * env * am * level, r.uniform(-0.6, 0.6))
 
     def event(self):
         dur = self.rng.uniform(6, 14)

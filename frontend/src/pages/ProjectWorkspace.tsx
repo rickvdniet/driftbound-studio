@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge, Btn, Card, Field, JsonEdit, Loading, Progress, api, confirmThen, eur, fmtBytes, inputCls, stateTone } from "../components/ui";
 import { LicenseCell } from "../components/LicenseEditor";
+import { FollowsSelect, LinkedEvents, SampleImport } from "../components/LinkedEvents";
 import { useData } from "../hooks/useData";
 import { file } from "../services/api";
 
@@ -18,7 +19,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection"];
+const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -55,6 +56,7 @@ export function ProjectWorkspace({ id }: { id: string }) {
       {d.approved_image_asset_id && <>
         <Masks p={p} reload={reload} />
         <Animation p={p} reload={reload} />
+        <LinkedEvents p={p} reload={reload} />
         <Audio p={p} stems={assets("audio_layer")} reload={reload} />
         <PreviewStage p={p} reload={reload} />
       </>}
@@ -368,7 +370,10 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
           const stem = stems.find((s) => s.meta?.layer_id === l.id);
           return (
             <tr key={l.id}>
-              <td>{l.id}</td><td><Badge>{l.type}</Badge></td>
+              <td>{l.id}</td><td><Badge>{l.type === "sparse" ? "occasional sounds" : l.type}</Badge>
+                {(l.type === "thunder" || l.type === "fire") && <FollowsSelect p={p} layer={l} onChange={(link) => {
+                  const { link: _, ...rest } = l.params ?? {}; setL(i, { params: link ? { ...rest, link } : rest }); }} />}
+                {l.type === "sparse" && <div className="text-xs text-white/50">{(l.params?.samples ?? []).map((s: any) => s.name + (s.link ? ` (with ${s.link})` : "")).join(", ")}</div>}</td>
               <td><input aria-label={`${l.id} gain`} type="range" min={-48} max={0} step={1} defaultValue={l.gain_db} onMouseUp={(e) => setL(i, { gain_db: +(e.target as HTMLInputElement).value })} /> {l.gain_db}</td>
               <td><input aria-label={`${l.id} pan`} type="range" min={-1} max={1} step={0.1} defaultValue={l.pan ?? 0} onMouseUp={(e) => setL(i, { pan: +(e.target as HTMLInputElement).value })} /></td>
               <td><input className={`${inputCls} w-14`} type="number" step={0.5} defaultValue={l.variation_db ?? 1.5} onBlur={(e) => setL(i, { variation_db: +e.target.value })} /></td>
@@ -400,6 +405,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
           reload();
         }}>Import as looping layer</Btn></div>
       </div>
+      <SampleImport p={p} reload={reload} lic={lic} />
     </Card>
   );
 }

@@ -192,7 +192,11 @@ def test_every_effect_loops_seamlessly(ws):
         params = {"kind": "rain", "speed": [300, 600]} if t == "particles" else {}
         if t == "pan_layer":
             params = {"path": _pan_strip(ws), "tiles_per_loop": 2, "direction": 1}
-        r = loop_check(None, img, {"effects": [{"type": t, "params": params}]}, 160, 90, 12, 4, ws)
+        anim = {"effects": [{"type": t, "params": params}]}
+        if t == "lightning":  # flashes come from a scene event schedule; one sits right before the loop end
+            anim["_scene"] = {"loop_seconds": 4, "events": {"lightning": {"per_loop": 2, "seed": 3, "margin_s": 0.2,
+                                                                          "tail_s": 0.1, "delay_s": 0}}}
+        r = loop_check(None, img, anim, 160, 90, 12, 4, ws)
         assert r["seamless"], (t, r)
 
 
@@ -1709,3 +1713,209 @@ def test_record_license_cli_checks_project_and_records(client, ws, capsys):
         a = db.get(Asset, aid)
         assert a.license["tool"] == "ChatGPT" and a.commercial_ok is True and a.meta["evaluation"]["ok"]
     assert "rights OK" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- linked events (lightning + thunder, fire, sparse)
+
+STORM = {"lightning": {"per_loop": 3, "seed": 7, "distance": "distant"}, "fire": {"per_loop": 10, "seed": 3},
+         "log_pop": {"per_loop": 2, "seed": 9}}
+
+
+def test_event_schedule_same_seed_same_schedule_and_offsets_inside_the_loop():
+    from app.media import events as ev
+    loop_s = 180.0
+    for name, spec in STORM.items():
+        a, b = ev.schedule(name, spec, loop_s), ev.schedule(name, dict(spec), loop_s)
+        assert a == b and len(a) == spec["per_loop"]
+        assert ev.schedule(name, {**spec, "seed": spec["seed"] + 1}, loop_s) != a
+        ts = [e["t"] for e in a]
+        assert ts == sorted(ts) and min(np.diff(ts)) > 1.0
+        kind = ev.kind_of(name, spec)
+        d_lo, d_hi = ev.delay_range(spec) if kind == "lightning" else (0, 0)
+        for e in a:
+            assert 0 < e["t"] and e["t"] + e["delay"] + 2.0 <= loop_s  # flash, delay and fade stay in one cycle
+            assert d_lo <= e["delay"] <= d_hi
+            if kind == "lightning":
+                assert 1 <= len(e["pulses"]) <= 3 and e["pulses"][0] == (0.0, 1.0)
+    assert ev.delay_range({"distance": "close"})[1] < ev.delay_range({"distance": "distant"})[0]
+    with pytest.raises(ValueError, match="too short"):
+        ev.schedule("lightning", {"per_loop": 2, "delay_s": [8, 9]}, 10)
+    with pytest.raises(ValueError, match="unknown setting"):
+        ev.validate({"events": {"lightning": {"per_loop": 2, "delay": 3}}}, 180)
+
+
+def test_occurrences_repeat_each_loop_and_do_not_depend_on_chunking():
+    from app.media import events as ev
+    evs = ev.schedule("lightning", STORM["lightning"], 30.0)
+    whole = ev.occurrences(evs, 30.0, 0, 95)
+    parts = [o for a in np.arange(0, 95, 0.37) for o in ev.occurrences(evs, 30.0, a, min(95, a + 0.37))]
+    assert [round(t, 6) for t, _, _ in whole] == [round(t, 6) for t, _, _ in parts]
+    assert len(whole) == 9  # 3 events x cycles 0, 1, 2 (+ delay) inside 95 s
+    for t, c, e in whole:
+        assert abs(t - (c * 30.0 + e["t"] + e["delay"])) < 1e-9
+
+
+def _storm_scene(loop_s=30.0):
+    return {"events": STORM, "loop_seconds": loop_s}
+
+
+def test_thunder_follows_the_flash_in_every_cycle_with_varied_sound():
+    from app.media.animation.effects import Lightning
+    from app.media.mixing.mixer import Channel
+    scene = _storm_scene(30.0)
+    fps, T = 12, 360
+    mask = np.zeros((36, 64), np.float32)
+    mask[5:20, 10:40] = 1
+    fx = Lightning(64, 36, T, fps, {"_scene": scene}, mask, 1, np.full((36, 64, 3), 0.2, np.float32))
+    flash_starts = [f / fps for f, _ in fx.flashes()]
+    assert len(flash_starts) == 3
+    renders = {}
+    for chunk in (48000, 12000):
+        ch = Channel({"id": "th", "type": "thunder", "seed": 5, "params": {"link": "lightning"}}, 48000, 1, scene)
+        y = np.concatenate([ch.layer.render(chunk) for _ in range(95 * 48000 // chunk)])
+        renders[chunk] = (y, ch.layer.fired)
+    y, fired = renders[48000]
+    assert np.allclose(y, renders[12000][0], atol=1e-6) and fired == renders[12000][1]  # chunking-independent
+    assert len(fired) == 9  # 3 flashes x 3 cycles: every thunder belongs to a flash
+    d_lo, d_hi = 4.0, 9.0
+    for t, cycle, k, name in fired:
+        assert name == "lightning"
+        lag = (t - cycle * 30.0) - flash_starts[k]
+        assert d_lo - 1 / fps <= lag <= d_hi + 1 / fps, (t, lag)
+    # visual list and audio list match: one thunder per flash per cycle, same delay every cycle
+    lags = {k: {round(t - c * 30.0, 3) for t, c, kk, _ in fired if kk == k} for k in range(3)}
+    assert all(len(v) == 1 for v in lags.values())
+    # the same event sounds different in each cycle (gain / length / tail vary)
+    sr = 48000
+    seg = lambda t: y[int(t * sr): int((t + 4) * sr)]
+    t0 = fired[0][0]
+    a, b = seg(t0), seg(t0 + 30.0)
+    assert np.abs(a).max() > 1e-4 and not np.allclose(a, b, atol=1e-4)
+
+
+def test_thunder_without_link_is_unchanged_and_no_flash_needed():
+    from app.media.synthesis.generators import ThunderLayer
+    a = ThunderLayer(sr=8000, seed=3, per_minute=6).render(8000 * 30)
+    b = ThunderLayer(sr=8000, seed=3, per_minute=6, _scene=_storm_scene()).render(8000 * 30)
+    assert np.array_equal(a, b)
+
+
+def test_fire_glow_and_fire_sound_share_schedule_and_flicker():
+    from app.media import events as ev
+    from app.media.animation.effects import Glow
+    from app.media.mixing.mixer import Channel
+    scene = _storm_scene(30.0)
+    fps, T = 30, 900
+    mask = np.zeros((36, 64), np.float32)
+    mask[20:30, 20:40] = 1
+    g = Glow(64, 36, T, fps, {"kind": "fire", "link": "fire", "_scene": scene}, mask, 1, np.full((36, 64, 3), 0.2, np.float32))
+    fl = ev.Flicker(STORM["fire"], 30.0)
+    assert np.allclose(g.sig, fl(np.arange(T) / fps), atol=1e-6)  # same flicker curve as the fire sound
+    onsets = np.array(g.bump_onsets()) / fps
+    ch = Channel({"id": "fire", "type": "fire", "seed": 2, "params": {"link": "fire"}}, 48000, 1, scene)
+    for _ in range(31):
+        ch.layer.render(48000)
+    loud = [t for t, c, k, n in ch.layer.fired if c == 0]
+    assert len(loud) == 10 and len(onsets) == 10
+    assert max(abs(a - b) for a, b in zip(sorted(loud), sorted(onsets))) <= 2.0 / fps + 1e-6  # frame rounding + rise
+    # unlinked glow is unchanged by the new option
+    plain = Glow(64, 36, T, fps, {"kind": "fire"}, mask, 1, np.full((36, 64, 3), 0.2, np.float32))
+    assert plain.bumps is None
+
+
+def _tone_wav(path, seconds=0.4, f=440.0):
+    from scipy.io import wavfile
+    t = np.arange(int(seconds * 48000)) / 48000
+    wavfile.write(path, 48000, (0.3 * np.sin(2 * np.pi * f * t) * np.exp(-t * 8)).astype(np.float32))
+    return str(path)
+
+
+def test_sparse_layer_random_and_linked_samples(ws):
+    from app.media.mixing.mixer import Channel
+    scene = _storm_scene(30.0)
+    samples = [{"path": _tone_wav(ws / "page.wav", f=900), "name": "page turn"},
+               {"path": _tone_wav(ws / "pop.wav", f=200), "name": "log pop", "link": "log_pop"}]
+    spec = {"id": "occ", "type": "sparse", "seed": 4, "params": {"gap_s": [8, 12], "min_gap_s": 5, "samples": samples}}
+    ch = Channel(spec, 48000, 1, scene)
+    y = np.concatenate([ch.layer.render(48000) for _ in range(90)])
+    names = ch.layer.played
+    assert names.count("log pop") == 6  # 2 per loop x 3 loops, at the schedule's offsets
+    assert 5 <= names.count("page turn") <= 12  # random gaps of 8-12 s over 90 s
+    pops = [(t, c, k) for t, c, k, n in ch.layer.fired]
+    from app.media import events as ev
+    sched = ev.schedule("log_pop", STORM["log_pop"], 30.0)
+    assert sorted(round(t - c * 30.0, 3) for t, c, k in pops) == sorted(round(e["t"], 3) for e in sched for _ in range(3))
+    assert np.abs(y).max() > 0.05
+    ch2 = Channel({**spec, "seed": 5}, 48000, 1, scene)
+    for _ in range(90):
+        ch2.layer.render(48000)
+    assert [t for t, *_ in ch2.layer.fired] == [t for t, *_ in ch.layer.fired]  # linked: fixed by the schedule
+
+
+def _storm_qa_anim(ws, lightning_params=None, link="lightning"):
+    masks = {"window": {"rect": [0.15, 0.1, 0.55, 0.6], "feather": 0.005}, "hearth": {"rect": [0.72, 0.75, 0.8, 0.85], "feather": 0.01}}
+    effects = [{"type": "lightning", "id": "flash", "mask": "window", "params": {"link": link, **(lightning_params or {})}},
+               {"type": "glow", "id": "fireglow", "mask": "hearth", "params": {"kind": "fire", "link": "fire"}}]
+    return {"effects": effects, "masks": masks, "_scene": {"events": {**STORM, "lightning": {**STORM["lightning"], "seed": 2},
+                                                                     "other": {"kind": "lightning", "seed": 99, "distance": "close"}},
+                                                          "loop_seconds": 30}}
+
+
+def test_qa_sync_and_flash_brightness(ws, monkeypatch):
+    from app.quality import qa_auto
+    render = {"width": 640, "height": 360, "fps": 10, "loop_seconds": 30}
+    anim = _storm_qa_anim(ws)
+    audio = {"seed": 1, "_scene": anim["_scene"], "layers": [
+        {"id": "thunder", "type": "thunder", "seed": 3, "params": {"link": "lightning"}},
+        {"id": "fire", "type": "fire", "seed": 4, "params": {"link": "fire"}}]}
+    items = qa_auto.sync_items(anim, audio, render, ws)
+    th = _find({"items": items}, "Every thunder has its flash: 'lightning'")[0]
+    assert th["status"] == "pass" and th["measured"].startswith("3/3"), th
+    assert _find({"items": items}, "Every linked sound has its visible bump: 'fire'")[0]["status"] == "pass"
+    # the picture flashes on another schedule than the thunder follows: every thunder misses its flash
+    bad = qa_auto.sync_items(_storm_qa_anim(ws, link="other"), audio, render, ws)
+    miss = _find({"items": bad}, "Every thunder has its flash: 'lightning'")[0]
+    assert miss["status"] == "fail" and miss["blocking"]
+    # full visual QA: flashes stay under the peak; a hard flash with no ceiling fails
+    res = qa_auto.run(_qa_scene(ws), anim, render, ws, ws / "qa_storm", {})
+    ok = _find(res, "Flashes do not blow out the frame: flash")[0]
+    assert ok["status"] == "pass", ok
+    assert _find(res, "Seamless loop: flash")[0]["status"] == "pass"
+    assert _find(res, "Visible: flash")[0]["status"] == "pass"
+    assert _find(res, "No brightness pumping")[0]["status"] != "fail"
+    # even amount 1 / peak 1 stays below 255 (soft ceiling) ...
+    strong = qa_auto.run(_qa_scene(ws), _storm_qa_anim(ws, {"amount": 1.0, "peak": 1.0, "color": "#FFFFFF"}), render, ws,
+                         ws / "qa_storm_strong", {})
+    assert _find(strong, "Flashes do not blow out the frame: flash")[0]["status"] == "pass"
+    # ... and a flash that does blow out (plain add, no ceiling) is caught and blocks
+    from app.media.animation.effects import Lightning
+    monkeypatch.setattr(Lightning, "__call__", lambda self, fr, f: fr + self.area[..., None] * self.curve[f % self.T] * 2)
+    hot = qa_auto.run(_qa_scene(ws), anim, render, ws, ws / "qa_storm_hot", {})
+    bad = _find(hot, "Flashes do not blow out the frame: flash")[0]
+    assert bad["status"] == "fail" and bad["blocking"]
+
+
+def test_scene_events_validation_hash_and_sample_import(client, ws):
+    from app.db import session
+    from app.models import Project
+    from app.services import state_machine as sm
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    with session() as db:
+        h0 = sm.preview_hash(db.get(Project, pid))
+    # projects without events: hash and configs as before (wind-less scene is not attached)
+    client.put(f"/api/projects/{pid}/config", json={"scene": {}})
+    with session() as db:
+        assert sm.preview_hash(db.get(Project, pid)) == h0
+    r = client.put(f"/api/projects/{pid}/config", json={"scene": {"events": {"lightning": {"per_loop": 2, "distance": "far"}}}})
+    assert r.status_code == 400 and "too short" in r.text  # 4 s loop, thunder up to 14 s later
+    r = client.put(f"/api/projects/{pid}/config", json={"scene": {"events": {"log_pop": {"per_loop": 1, "seed": 2, "margin_s": 0.5, "tail_s": 0.2}}}})
+    assert r.status_code == 200
+    with session() as db:
+        assert sm.preview_hash(db.get(Project, pid)) != h0
+    lic = {"name": "CC0-1.0", "creator": "test", "source": "https://example.org/pop"}
+    with open(_tone_wav(ws / "pop_import.wav", f=250), "rb") as fh:
+        r = client.post(f"/api/projects/{pid}/audio/sample-import", files={"file": ("pop.wav", fh, "audio/wav")},
+                        data={"license": __import__("json").dumps(lic), "name": "log pop", "link": "log_pop"})
+    assert r.status_code == 200, r.text
+    layer = next(l for l in client.get(f"/api/projects/{pid}").json()["data"]["audio"]["layers"] if l["type"] == "sparse")
+    assert layer["params"]["samples"][0]["link"] == "log_pop" and layer["params"]["samples"][0]["asset_id"] == r.json()["asset"]["id"]

@@ -539,6 +539,54 @@ async def import_audio(pid: str, file: UploadFile = File(...), license: str = Fo
     return {"asset": ser(a), "evaluation": ev}
 
 
+SAMPLE_MAX_S = 30.0
+
+
+@api.post("/projects/{pid}/audio/sample-import")
+async def import_sample(pid: str, file: UploadFile = File(...), license: str = Form(...), name: str = Form(""),
+                        layer_id: str = Form("occasional"), link: str = Form(""), weight: float = Form(1.0),
+                        db: Session = DB):
+    """Short licensed one-shot (page turn, log pop, creak) → asset with provenance, added to an 'occasional
+    sounds' (sparse) layer. link: a scene event schedule, so the sound plays when its visible cause happens."""
+    from app.licensing.licenses import evaluate
+    p = project_or_404(db, pid)
+    lic = json.loads(license)
+    ev = evaluate(lic)
+    out = wsp.project_dir(pid) / "audio" / "samples" / wsp.safe_filename(file.filename or "sample.wav")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(await file.read(50_000_001))
+    try:
+        from app.media.rendering import ffmpeg as ff
+        dur = float(ff.probe(out)["format"]["duration"])
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, "Not a readable audio file")
+    if dur > SAMPLE_MAX_S:
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, f"Occasional sounds must be short one-offs (under {SAMPLE_MAX_S:g} s; this is {dur:.0f} s). "
+                                 "Use 'Import as looping layer' for long recordings.")
+    a = wsp.register(db, out, kind="audio_licensed", project_id=pid, provider="licensed_import", duration_s=dur,
+                     role="sample", license={**lic, "imported_at": datetime.now(timezone.utc).isoformat()},
+                     commercial_ok=ev["commercial"], meta={"evaluation": ev})
+    smp = {"path": str(out), "name": (name or out.stem)[:40], "weight": float(weight), "asset_id": a.id}
+    if link.strip():
+        smp["link"] = link.strip()
+    audio = dict(p.data["audio"])
+    layers = [dict(l) for l in audio.get("layers", [])]
+    lid = wsp.safe_filename(layer_id)
+    layer = next((l for l in layers if l["id"] == lid and l["type"] == "sparse"), None)
+    if layer is None:
+        layer = {"id": lid, "type": "sparse", "gain_db": -12, "seed": a.id, "params": {"per_hour": 12, "samples": []}}
+        layers.append(layer)
+    layer["params"] = {**(layer.get("params") or {}), "samples": list((layer.get("params") or {}).get("samples", [])) + [smp]}
+    audio["layers"] = layers
+    try:
+        pipeline.update_config(db, p, audio=audio)
+    except pipeline.StageError as e:
+        err(e)
+    return {"asset": ser(a), "evaluation": ev, "layer_id": lid}
+
+
 @api.post("/projects/{pid}/images/{aid}/upscale")
 def upscale_image(pid: str, aid: int, body: dict, db: Session = DB):
     project_or_404(db, pid)

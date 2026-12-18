@@ -18,7 +18,7 @@ NOT_YET = [
     "data.previews (earlier previews; section 4): only the newest preview exists",
     "qa_auto measurements of section 5 (pan speed per band, keyframe pulse, particle shape, overlay lift, fade bands); "
     "qa_auto has: seamless loop, visible, containment, real displacement (shimmer, sway, pan layers), lit windows, "
-    "static areas, mask shapes, brightness pumping",
+    "static areas, mask shapes, brightness pumping, flash blow-out, sound/picture sync of linked events",
     "per-project encoder settings (section 6)",
     "POST /api/projects/{pid}/review (section 7): returns 404, so put the review entry in your final answer instead",
     "data.config_history and config revert (section 8): use the localStorage backup described under LIMITS",

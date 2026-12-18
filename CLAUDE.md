@@ -32,3 +32,4 @@ cd frontend && npm run build                          # type-check + build
 - Determinism: audio renders in fixed 1 s chunks with seeded layers. The final's first `render.loop_seconds` equal the approved preview (one full loop).
 - Any time-varying visual must be periodic in the loop length (integer cycles or two-phase flow). Check with `loop_check`.
 - Config changes after an approval must call `state_machine.invalidate_from`.
+- Visible events with a sound (lightning/thunder, linked fire crackles, linked samples) come from one seeded schedule in `scene.events` (`app/media/events.py`); never time them separately.

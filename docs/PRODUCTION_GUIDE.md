@@ -116,6 +116,45 @@ crossfade and a seeded start offset.
 
 Previews: per-layer stems (play together with mute/solo), a mix one loop long, and an optional 10-minute "long audio check".
 
+## Linked events: lightning + thunder, fire flicker, occasional sounds
+The picture is one loop (e.g. 180 s) repeated by stream copy; the sound is synthesized over the full length. A visible
+event can only stay in sync with its sound if both come from the same schedule. So the scene holds named schedules
+(**Linked events** card, stored in `data.scene.events`), and effects and sound layers *follow* one by name:
+
+```json
+"scene": {"events": {
+  "lightning": {"per_loop": 3, "seed": 1, "distance": "distant"},
+  "fire": {"per_loop": 14, "seed": 2},
+  "log_pop": {"per_loop": 2, "seed": 1}
+}}
+```
+
+- A schedule is a seeded list of moments inside one loop. Same seed and loop length, same moments. Moments are spread
+  out (no rhythm) and placed so that the event, its delay and its fade end inside the same loop cycle.
+- Pictures use the moments directly and repeat them every loop. Linked sounds play at the same moments **in every
+  loop cycle**, but each cycle sounds different: level, length, tail, muffling and pan are seeded per (layer seed,
+  cycle, event).
+- **Lightning** (`lightning` effect on the "window" mask, `link` = the schedule, default "lightning"): fast rise, slower
+  fade, sometimes a double or triple flicker. Screen blend with a soft ceiling (`peak`, default 0.92): dark sky
+  brightens a lot, bright areas little, nothing blows out. `spill` (0.1-0.25) adds a soft light on the room.
+- **Thunder** layer with "follows: lightning" (`params.link`): one rumble per flash, after the flash's delay. The
+  delay comes from `distance`: close 0.6-2 s, near 1.5-4 s, distant 4-9 s, far 7-14 s (or `delay_s: [min, max]`).
+  A longer delay also sounds farther away: softer, slower and more muffled. A linked thunder layer only rumbles with
+  flashes. Without `link` it works as before (random rumbles, no flash needed).
+- **Fire**: a fire layer with "follows: fire" and a glow with `link: "fire"` share one flicker curve (built from the
+  schedule's seed), so the roar gets louder when the glow gets brighter. Each scheduled moment is a loud crackle in
+  the sound and a short glow bump (`bump`, `bump_fade_s`). The small crackles stay random.
+- **Occasional sounds** (sound layer type `sparse`): short licensed one-offs (page turn, log pop, clock tick, creak,
+  owl) added with "Add as occasional sound" (under 30 s, with licence metadata like recordings). Without a link they
+  play at random moments over the whole length (`per_hour`, or `gap_s: [min, max]`, `min_gap_s`), with random level
+  (`gain_db: [min, max]`), speed/pitch (`speed`) and position (`pan`). With "Plays: with linked event X" they play at
+  that schedule's moments, so a glow linked to the same name (`link: "fire, log_pop"`) bumps with them. Samples are
+  peak-normalised to -6 dBFS on load.
+- Changing a schedule changes the preview hash (like any config change), so a preview approval is invalidated.
+  Projects without `scene.events` keep their hash and approvals.
+- Limit: the picture repeats exactly every loop, so 3 flashes per 180 s loop are 3 flashes at the same moments every
+  3 minutes. Only the sound varies.
+
 ## Licensed recordings
 Synthesis is weakest for birdsong, real crackling fire, streams and specific trains. Import recordings with:
 license name, creator, title, source URL and evidence. Preferred: your own recordings, CC0, and CC-BY (attribution is added
@@ -164,7 +203,9 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Lit windows (window_lights) | number lit over time (also for lights attached to a pan layer) | all lit at once |
 | Static areas | change outside all effect areas (frame-wide light excluded; a glass reflection never moves, so its area is still checked; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
-| Brightness pumping | whole-frame mean range over the loop | > 3 (warn > 1) |
+| Brightness pumping | whole-frame mean range over the loop (lightning excluded: it is checked on its own) | > 3 (warn > 1) |
+| Flashes do not blow out the frame (lightning) | at each flash's brightest frame: brightest pixel the flash lit, and pixels it newly pushes to 254-255 | above `peak` or > 0.5% newly clipped |
+| Every thunder has its flash / every linked sound has its bump | sound times from the linked layers' schedulers over one loop vs the flash / glow-bump starts read from the drawn curves; the window is the schedule's delay range ± 0.15 s | any sound without its visible cause |
 | Audio | loudness, true peak, clipping, LRA, silence, stereo balance per 5 s, layer roles, accent events | errors |
 
 Audio layer roles: set `"role"` on a layer to `bed` (continuous base, e.g. wind or fire), `texture` (hush, room

@@ -7,7 +7,7 @@ from scipy import signal
 from scipy.io import wavfile
 
 from app.config.settings import get_settings
-from app.media.synthesis.generators import GENERATORS, Filter, Layer, SmoothRandom, sos
+from app.media.synthesis.generators import GENERATORS, EventLayer, Filter, Layer, SmoothRandom, sos
 
 CHUNK_S = 1.0
 REFERENCE_LUFS = -20.0  # imported recordings are leveled to this before their gain_db applies
@@ -103,11 +103,109 @@ class FileLoopLayer(Layer):
         return self.loop[idx]
 
 
+def _decode_short(path: Path, sr: int, max_s: float = 30.0) -> np.ndarray:
+    raw = subprocess.run([get_settings().ffmpeg, "-v", "error", "-i", str(path), "-t", str(max_s), "-f", "f32le",
+                          "-ac", "2", "-ar", str(sr), "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.float32).reshape(-1, 2).astype(np.float64)
+
+
+def _vary_speed(x: np.ndarray, speed: float) -> np.ndarray:
+    """Play a one-shot at `speed` (pitch and tempo together, like a faster/slower tape)."""
+    from fractions import Fraction
+    if abs(speed - 1) < 1e-4:
+        return x
+    fr = Fraction(1 / speed).limit_denominator(200)
+    return signal.resample_poly(x, fr.numerator, fr.denominator, axis=0)
+
+
+class SparseLayer(EventLayer):
+    """Occasional sounds: rare one-off samples (page turn, log pop, clock tick, creak, distant owl) at random
+    moments, each with its own level, speed (pitch) and position in the stereo field.
+
+    params: samples [{path, name, weight (1), gain_db (0), link (optional), asset_id}], per_hour (12) or
+            gap_s [min, max] (time between sounds), min_gap_s (20), gain_db [min, max] ([-6, 0]),
+            speed [min, max] ([0.95, 1.05]), pan [min, max] ([-0.6, 0.6]).
+    Samples without "link" play at random times over the whole length (never the same pattern twice).
+    Samples with "link": <schedule> play at that scene schedule's offsets in every loop cycle, so they line up with
+    a visible cause (a glow bump for a log pop); per cycle the level, speed and pan still vary.
+    Every sample is peak-normalised to -6 dBFS on load, so gain_db means the same for each file."""
+    NORM_PEAK = 0.5
+
+    def setup(self):
+        super().setup()
+        p = self.p
+        self.samples = []
+        for i, sp in enumerate(p.get("samples") or []):
+            x = _decode_short(Path(sp["path"]), self.sr)
+            pk = float(np.abs(x).max()) if len(x) else 0.0
+            if pk <= 0:
+                raise ValueError(f"Occasional sounds: sample {sp.get('name') or sp['path']} is silent")
+            x *= self.NORM_PEAK / pk * 10 ** (float(sp.get("gain_db", 0)) / 20)
+            self.samples.append({**sp, "i": i, "audio": x})
+        if not self.samples:
+            raise ValueError("Occasional sounds: add at least one sample")
+        self.free = [s for s in self.samples if not s.get("link")]
+        w = np.array([float(s.get("weight", 1)) for s in self.free])
+        self.w = w / w.sum() if len(w) and w.sum() > 0 else None
+        self.linked = self.setup_link([s["link"] for s in self.samples if s.get("link")])
+        self.next = int(self._gap() * self.rng.uniform(0.3, 1.0) * self.sr) if self.free else None
+
+    def _gap(self) -> float:
+        p = self.p
+        if p.get("gap_s"):
+            lo, hi = p["gap_s"]
+            g = self.rng.uniform(float(lo), float(hi))
+        else:
+            g = self.rng.exponential(3600.0 / max(float(p.get("per_hour", 12)), 1e-3))
+        return max(float(p.get("min_gap_s", 20)), g)
+
+    def times(self, n):
+        out = []
+        while self.next is not None and self.next < self.t + n:
+            out.append((self.next - self.t, None))
+            self.next += int(self._gap() * self.sr)
+        if self.linked:
+            out += self.linked_times(n)
+        out.sort(key=lambda x: x[0])
+        self._ctx = [c for _, c in out]
+        return [max(0, s) for s, _ in out]
+
+    def _play(self, smp: dict, r: np.random.Generator, strength: float = 1.0) -> np.ndarray:
+        p = self.p
+        glo, ghi = p.get("gain_db", [-6, 0])
+        slo, shi = p.get("speed", [0.95, 1.05])
+        plo, phi = p.get("pan", [-0.6, 0.6])
+        x = _vary_speed(smp["audio"], float(r.uniform(slo, shi))) * 10 ** (float(r.uniform(glo, ghi)) / 20) * strength
+        th = (float(r.uniform(plo, phi)) + 1) * np.pi / 4
+        return x * (np.array([np.cos(th), np.sin(th)]) * np.sqrt(2))[None, :]
+
+    def event(self):
+        smp = self.free[int(self.rng.choice(len(self.free), p=self.w))]
+        self.played.append(smp.get("name") or smp["i"])
+        return self._play(smp, self.rng)
+
+    def linked_event(self, cycle, e, name):
+        from app.media.events import cycle_rng
+        r = cycle_rng(self.seed, cycle, e["k"] + 1000 * (1 + sorted(self.links).index(name)))
+        cands = [s for s in self.samples if s.get("link") == name]
+        smp = cands[int(r.integers(len(cands)))]
+        self.played.append(smp.get("name") or smp["i"])
+        return self._play(smp, r, 0.7 + 0.3 * e["strength"])
+
+    @property
+    def played(self):
+        if not hasattr(self, "_played"):
+            self._played = []
+        return self._played
+
+
 class Channel:
     def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None):
-        cls = FileLoopLayer if spec["type"] == "file" else GENERATORS[spec["type"]]
+        cls = {"file": FileLoopLayer, "sparse": SparseLayer}.get(spec["type"]) or GENERATORS[spec["type"]]
         seed = int(spec.get("seed", 0)) + base_seed * 1000
         params = dict(spec.get("params", {}))
+        if spec["type"] in ("thunder", "fire", "sparse"):  # linked event schedules (scene.events) need the scene
+            params["_scene"] = scene
         if params.get("gust_source") == "scene" and scene:
             from app.media.wind import gust_for
             params["_gust"] = gust_for(scene, float(scene.get("loop_seconds") or 60))
