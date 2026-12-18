@@ -134,7 +134,7 @@ event can only stay in sync with its sound if both come from the same schedule. 
 - Pictures use the moments directly and repeat them every loop. Linked sounds play at the same moments **in every
   loop cycle**, but each cycle sounds different: level, length, tail, muffling and pan are seeded per (layer seed,
   cycle, event).
-- **Lightning** (`lightning` effect on the "window" mask, `link` = the schedule, default "lightning"): fast rise, slower
+- **Lightning** (`lightning` effect on the "window" mask, drawn after the other effects and before glass reflections, `link` = the schedule, default "lightning"): fast rise, slower
   fade, sometimes a double or triple flicker. Screen blend with a soft ceiling (`peak`, default 0.92): dark sky
   brightens a lot, bright areas little, nothing blows out. `spill` (0.1-0.25) adds a soft light on the room.
 - **Thunder** layer with "follows: lightning" (`params.link`): one rumble per flash, after the flash's delay. The
@@ -201,7 +201,7 @@ grain off). Results are in section 5 as a table (check, result, measured, target
 | Real displacement (sway) | peak tip shift (outer 15% of the crown) in output px and px @1920 | warn outside 1-4 px @1920 |
 | Real displacement (pan_layer) | horizontal speed measured from the rendered strip (phase correlation), px/s @1920, vs the speed the settings imply | sign wrong or off by > 5% |
 | Lit windows (window_lights) | number lit over time (also for lights attached to a pan layer) | all lit at once |
-| Static areas | change outside all effect areas (frame-wide light excluded; a glass reflection never moves, so its area is still checked; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
+| Static areas | change outside all effect areas (frame-wide light and lightning excluded; a fire/candle glow's area includes its light spill, ~3x its radius; a glass reflection never moves, so its area is still checked; a pan layer's area is its mask ∩ strip rows); a failure names the worst area (x/y range, time, nearest effect) and adds a crop | > 1.5 |
 | Mask shapes | separate shapes vs polygons (feather merging) | for window_lights |
 | Brightness pumping | whole-frame mean range over the loop (lightning excluded: it is checked on its own) | > 3 (warn > 1) |
 | Flashes do not blow out the frame (lightning) | at each flash's brightest frame: brightest pixel the flash lit, and pixels it newly pushes to 254-255 | above `peak` or > 0.5% newly clipped |

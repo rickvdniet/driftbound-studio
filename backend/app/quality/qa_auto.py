@@ -194,6 +194,13 @@ def _spills_light(e) -> bool:
     return c.get("type") == "glow" and (c.get("params") or {}).get("kind", "fire") != "ambient"
 
 
+def _spill_pad(e, W: int) -> int:
+    """How far a light's spill reaches past its mask (px at QA resolution): ~3 sigma of its blur, at least 24."""
+    prm = (getattr(e, "cfg", {}) or {}).get("params") or {}
+    key, default = ("spill_radius", 0.2) if _is_flash(e) else ("radius", 0.06)
+    return max(24, int(3 * float(prm.get(key, default)) * W))
+
+
 def _is_light(e) -> bool:
     return _type(e) == "glow"
 
@@ -505,7 +512,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
             full = {f: comp(f, movers).astype(np.float32) for f in samples}
         union = np.zeros((H, W), np.uint8)
         for e in movers:
-            r = _region(e, W, H, pad=24 if _spills_light(e) else 10)
+            r = _region(e, W, H, pad=_spill_pad(e, W) if _spills_light(e) else 10)
             if r:
                 union[r[1]:r[3], r[0]:r[2]] = 1
         still = union == 0
