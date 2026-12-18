@@ -218,20 +218,23 @@ def flash_items(e, comp, effects, fps: int) -> list[dict]:
                       "The linked schedule has no events (per_loop 0?)", blocking=True, effect=_name(e))]
     others = [o for o in effects if o is not e]
     area = e.area > 0.05
+    limit = e.peak * 255
     worst_clip, worst_peak, at = 0.0, 0.0, 0
     for f in peaks:
         on, off = comp(f).astype(np.float32), comp(f, others).astype(np.float32)
-        lit = (on - off).max(axis=2) > 1.0
-        newly = (on.max(axis=2) >= 254) & (off.max(axis=2) < 254)
+        hi_on, hi_off = on.max(axis=2), off.max(axis=2)
+        # a flash may not make a pixel brighter than the ceiling, unless it already was that bright (a rain
+        # streak at 255 in one channel stays; the flash only lifts its other channels)
+        lit = ((on - off).max(axis=2) > 1.0) & (hi_off < limit)
+        newly = (hi_on >= 254) & (hi_off < 254)
         clip = float(newly[area].mean()) if area.any() else 0.0
-        pk = float(on.max(axis=2)[lit].max(initial=0.0))
+        pk = float(hi_on[lit].max(initial=0.0))
         if clip > worst_clip or (clip == worst_clip and pk > worst_peak):
-            worst_clip, worst_peak, at = clip, pk, f
-        worst_peak = max(worst_peak, pk)
-    limit = e.peak * 255
+            at = f
+        worst_clip, worst_peak = max(worst_clip, clip), max(worst_peak, pk)
     ok = worst_clip <= FLASH_CLIP_MAX and worst_peak <= limit + 1.5
     return [_item("strength", f"Flashes do not blow out the frame: {_name(e)}", "pass" if ok else "fail",
-                  f"{len(peaks)} flashes; brightest lit pixel {worst_peak:.0f}/255; newly clipped {worst_clip:.2%} "
+                  f"{len(peaks)} flashes; brightest pixel lit from below the ceiling {worst_peak:.0f}/255; newly clipped {worst_clip:.2%} "
                   f"of the window (worst at t={at / fps:.2f} s)",
                   f"<= {limit:.0f}/255 (peak {e.peak:g}) and <= {FLASH_CLIP_MAX:.1%} newly clipped",
                   None if ok else "Lower amount or peak, or effects drawn above the lightning brighten it further",
@@ -299,7 +302,7 @@ def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path
         ok = not miss
         dtxt = f"; delays {min(delays):.2f}-{max(delays):.2f} s" if delays else ""
         items.append(_item("sync", f"Every {what} has its {cause}: '{name}'", "pass" if ok else "fail",
-                           f"{n_snd - len(miss)}/{n_snd} matched over one loop ({len(v)} {cause}s){dtxt}",
+                           f"{n_snd - len(miss)}/{n_snd} matched over one loop ({len(v)} {cause}{'es' if cause == 'flash' else 's'}){dtxt}",
                            f"{cause} {d_lo:g}-{d_hi:g} s before the sound (± {tol:.2f} s)",
                            ("No " + cause + " for: " + ", ".join(miss[:6])) if miss else None, blocking=True))
         if kind == "lightning" and len(v) > n_snd:
