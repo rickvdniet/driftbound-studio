@@ -1919,3 +1919,52 @@ def test_scene_events_validation_hash_and_sample_import(client, ws):
     assert r.status_code == 200, r.text
     layer = next(l for l in client.get(f"/api/projects/{pid}").json()["data"]["audio"]["layers"] if l["type"] == "sparse")
     assert layer["params"]["samples"][0]["link"] == "log_pop" and layer["params"]["samples"][0]["asset_id"] == r.json()["asset"]["id"]
+
+
+def test_video_overlay_rect_partly_outside_the_frame_is_clipped(ws):
+    """A rect reaching past the frame edge used to crash ("operands could not be broadcast together").
+    The clip keeps its full size (same framing) and only its visible part is drawn."""
+    import cv2
+    from app.media.rendering import ffmpeg as ff
+    from app.media.rendering.render import frame_iter, loop_check
+    clip = ws / "edge_clip.mp4"
+    ff.run(["-y", "-f", "lavfi", "-i", "cellauto=s=160x120:rate=12,format=yuv420p", "-t", "7", "-c:v", "libx264", str(clip)])
+    img = ws / "edge_base.png"
+    cv2.imwrite(str(img), np.full((90, 160, 3), 40, np.uint8))
+    for rect in ([0.6, 0.5, 1.3, 1.2], [-0.25, -0.1, 0.4, 0.5]):
+        anim = {"effects": [{"type": "video_overlay", "mask": {"rect": [0, 0, 1, 1], "feather": 0},
+                             "params": {"path": "edge_clip.mp4", "rect": rect, "black_point": 0, "suppress": 0}}]}
+        fr = next(frame_iter(img, anim, 160, 90, 12, 4, ws, frames=[5])).astype(np.float32)
+        changed = np.abs(fr - 40).max(axis=2) > 2
+        x0, y0, x1, y1 = (max(0, int(rect[0] * 160)), max(0, int(rect[1] * 90)), min(160, int(rect[2] * 160)), min(90, int(rect[3] * 90)))
+        assert changed[y0:y1, x0:x1].mean() > 0.3 and not changed[:, :max(0, x0 - 1)].any()
+        assert loop_check(None, img, anim, 160, 90, 12, 4, ws)["seamless"]
+    with pytest.raises(ValueError, match="entirely outside"):
+        next(frame_iter(img, {"effects": [{"type": "video_overlay", "mask": {"rect": [0, 0, 1, 1]},
+                                           "params": {"path": "edge_clip.mp4", "rect": [1.1, 0, 1.5, 1]}}]}, 160, 90, 12, 4, ws))
+
+
+def test_overlay_cache_publish_keeps_existing_file_and_retries(ws, monkeypatch):
+    """Windows: os.replace onto a cache file another process has open raises PermissionError. If the finished file
+    is already there (written by a parallel frame-preview), use it; otherwise retry briefly."""
+    import os
+    from app.media.animation import effects as eff
+    out, tmp = ws / "cache_x.u8", ws / "cache_x.u8.1.ab.part"
+    out.write_bytes(b"done")
+    tmp.write_bytes(b"new")
+    monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError("locked")))
+    eff._publish_cache_file(tmp, out)  # existing file wins, no error
+    assert out.read_bytes() == b"done"
+    out.unlink()
+    calls = []
+    real = os.rename
+
+    def flaky(a, b):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError("antivirus has it open")
+        real(a, b)
+    monkeypatch.setattr(os, "replace", flaky)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    eff._publish_cache_file(tmp, out)
+    assert out.read_bytes() == b"new" and len(calls) == 3

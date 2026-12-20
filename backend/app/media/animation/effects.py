@@ -585,6 +585,26 @@ class WindowDroplets(Effect):
         return out + slide[..., None] * self.intensity
 
 
+def _publish_cache_file(tmp, out, tries: int = 5):
+    """Move a finished cache file into place. Identical content is cached under the same name, so if another
+    process (a parallel frame-preview) already wrote it, keep that one: on Windows a file another process has
+    open or memory-mapped can't be replaced. Other PermissionErrors (antivirus, indexer) are retried briefly."""
+    import os
+    import time
+    for i in range(tries):
+        if out.exists():
+            return
+        try:
+            os.replace(tmp, out)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                if out.exists():
+                    return
+                raise
+            time.sleep(0.2 * (i + 1))
+
+
 class VideoOverlay(Effect):
     """Real footage (e.g. a fire clip) blended into a masked region of the artwork.
 
@@ -622,7 +642,13 @@ class VideoOverlay(Effect):
                 raise ValueError("video_overlay needs a mask (or a rect) to place the clip")
             x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
         rw, rh = max(2, (x1 - x0) // 2 * 2), max(2, (y1 - y0) // 2 * 2)
-        self.box = (x0, y0, x0 + rw, y0 + rh)
+        # A rect may reach past the frame edge: the clip keeps its full size (same framing), and only the part
+        # inside the frame is drawn. self.box is the visible part, self.crop where that part sits in the clip.
+        vx0, vy0, vx1, vy1 = max(0, x0), max(0, y0), min(w, x0 + rw), min(h, y0 + rh)
+        if vx1 <= vx0 or vy1 <= vy0:
+            raise ValueError(f"video_overlay '{p.get('id', 'overlay')}': its rect lies entirely outside the frame")
+        self.box = (vx0, vy0, vx1, vy1)
+        self.crop = (vy0 - y0, vy1 - y0, vx0 - x0, vx1 - x0)
         # crossfade_s > 0: stitch the clip's tail into its head (for ordinary clips).
         # crossfade_s == 0: "native loop" mode for clips made to loop by themselves (e.g. a 60 s overlay
         # rendered with loop-periodic motion): the clip plays unaltered, one pass per loop period.
@@ -646,7 +672,7 @@ class VideoOverlay(Effect):
         self.frames, self.P, self.X = frames, P, X
         self.bp = float(p.get("black_point", 0.06))
         self.brightness = float(p.get("brightness", 1.0))
-        self.m = self.mask[y0:y0 + rh, x0:x0 + rw][..., None]
+        self.m = self.mask[vy0:vy1, vx0:vx1][..., None]
         self.opacity = float(p.get("opacity", 1.0)) * self.intensity
         self.suppress = float(p.get("suppress", 0.5))
         self.blend = p.get("blend", "screen")
@@ -666,6 +692,12 @@ class VideoOverlay(Effect):
         frame_bytes = rw * rh * 3
         if not out.exists():
             import time
+            for old in cache.glob("*.part"):  # leftovers of cancelled jobs (best effort; may still be locked)
+                try:
+                    if time.time() - old.stat().st_mtime > 86400:
+                        old.unlink()
+                except OSError:
+                    pass
             for old in cache.glob("*.u8"):  # best effort: drop cached clips unused for a week
                 try:
                     if time.time() - old.stat().st_atime > 7 * 86400 and time.time() - old.stat().st_mtime > 7 * 86400:
@@ -675,7 +707,9 @@ class VideoOverlay(Effect):
             cmd = [get_settings().ffmpeg, "-v", "error", "-i", path, "-t", f"{max_s:.2f}", "-an",
                    "-vf", f"fps={self.fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}",
                    "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
-            tmp = out.with_name(out.name + f".{os.getpid()}.part")
+            import uuid
+            # unique per writer: a cancelled job's leftover or a parallel frame-preview never shares this name
+            tmp = out.with_name(out.name + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 with open(tmp, "wb") as fh:
@@ -687,11 +721,13 @@ class VideoOverlay(Effect):
                 err = proc.stderr.read().decode(errors="ignore")
                 if proc.wait(timeout=600) != 0:
                     raise ValueError(f"cannot decode clip: {err[-300:]}")
-                os.replace(tmp, out)
+                _publish_cache_file(tmp, out)
             finally:
                 proc.kill()
-                if tmp.exists():
-                    tmp.unlink()
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:  # Windows: still locked; it is cleaned up with the other stale .part files
+                    pass
         n = out.stat().st_size // frame_bytes
         if n == 0:
             raise ValueError("cannot decode clip: no frames")
@@ -707,7 +743,8 @@ class VideoOverlay(Effect):
 
     def __call__(self, frame, f):
         x0, y0, x1, y1 = self.box
-        clip = self._loop_frame(f % self.P) * self.opacity
+        cy0, cy1, cx0, cx1 = self.crop
+        clip = self._loop_frame(f % self.P)[cy0:cy1, cx0:cx1] * self.opacity
         region = frame[y0:y1, x0:x1]
         base = region * (1 - self.suppress * self.m)
         if self.blend == "add":
