@@ -646,7 +646,7 @@ class VideoOverlay(Effect):
         # inside the frame is drawn. self.box is the visible part, self.crop where that part sits in the clip.
         vx0, vy0, vx1, vy1 = max(0, x0), max(0, y0), min(w, x0 + rw), min(h, y0 + rh)
         if vx1 <= vx0 or vy1 <= vy0:
-            raise ValueError(f"video_overlay '{p.get('id', 'overlay')}': its rect lies entirely outside the frame")
+            raise ValueError("video_overlay: its rect lies entirely outside the frame")
         self.box = (vx0, vy0, vx1, vy1)
         self.crop = (vy0 - y0, vy1 - y0, vx0 - x0, vx1 - x0)
         # crossfade_s > 0: stitch the clip's tail into its head (for ordinary clips).
