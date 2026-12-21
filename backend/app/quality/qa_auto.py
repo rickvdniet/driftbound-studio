@@ -85,13 +85,15 @@ def sway_report(e, render: dict, W: int) -> dict:
 def flake_visibility(e, delta: np.ndarray, f: int) -> list[float]:
     """Peak change at each particle that is inside the frame and its mask (sparse effects: per flake, not
     averaged over the whole mask)."""
-    x, y = e.positions(f)
+    pos = e.positions(f)
+    x, y = pos[0], pos[1]
+    rad = pos[2] if len(pos) > 2 else np.ones(len(x))  # window drops: anywhere on the drop, not only its centre
     h, w = delta.shape
     out = []
-    for xi, yi in zip(x, y):
-        xi, yi = int(round(xi)), int(round(yi))
+    for xi, yi, ri in zip(x, y, rad):
+        xi, yi, k = int(round(xi)), int(round(yi)), max(1, int(np.ceil(ri)))
         if 1 <= xi < w - 1 and 1 <= yi < h - 1 and e.mask[yi, xi] > 0.5:
-            out.append(float(delta[yi - 1:yi + 2, xi - 1:xi + 2].max()))
+            out.append(float(delta[max(0, yi - k):yi + k + 1, max(0, xi - k):xi + k + 1].max()))
     return out
 
 
@@ -380,7 +382,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         r = _region(e, W, H)
         others = effects[:i] + effects[i + 1:]
         diffs, leak_px, inside_px, flakes = [], 0, 0, []
-        is_particles = (getattr(e, "cfg", {}) or {}).get("type") == "particles"
+        is_particles = (getattr(e, "cfg", {}) or {}).get("type") in ("particles", "window_drops")
         m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         at = [pk for _, pk in e.flashes()][:4] if _is_flash(e) else samples  # a flash is only visible while it flashes
         for f in at:
@@ -397,10 +399,12 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         if is_particles:  # sparse effects: a few bright flakes in a big mask are visible, even if the area mean is low
             per = float(np.median(flakes)) if flakes else 0.0
             ok = per >= FLAKE_VISIBLE_MIN
+            one = "drop" if e.cfg["type"] == "window_drops" else "particle"
             items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if ok else "fail",
-                               f"{per:.1f} per particle ({len(flakes)} measured; area mean {vis:.2f})",
-                               f">= {FLAKE_VISIBLE_MIN} median peak change per particle",
-                               None if ok else "Particles too faint: raise opacity or size, or check the mask",
+                               f"{per:.1f} per {one} ({len(flakes)} measured; area mean {vis:.2f})",
+                               f">= {FLAKE_VISIBLE_MIN} median peak change per {one}",
+                               None if ok else ("Drops too faint: raise highlight or size, or check the mask" if one == "drop"
+                                                else "Particles too faint: raise opacity or size, or check the mask"),
                                blocking=True, effect=_name(e)))
         else:
             items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if vis >= VISIBLE_MIN else "fail",

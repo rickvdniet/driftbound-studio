@@ -744,11 +744,12 @@ class WindowDrops(Effect):
                          "description": "Longest wet trail behind a trickling drop, fraction of the frame width"},
         "trail_fade_s": {"type": "number", "default": 6.0, "min": 0.1, "max": 120, "unit": "s",
                          "description": "How long a trail stays visible"},
-        "size": {"type": "range", "default": [0.0015, 0.0045], "min": 0, "max": 0.05, "unit": "frac",
+        "size": {"type": "range", "default": [0.002, 0.005], "min": 0, "max": 0.05, "unit": "frac",
                  "description": "Drop radius [min, max], fraction of the frame width"},
         "refraction": {"type": "number", "default": 0.7, "min": 0, "max": 1,
                        "description": "How strongly a drop bends the view behind it (0 = clear glass dots)"},
-        "highlight": {"type": "number", "default": 0.35, "min": 0, "max": 1, "description": "Small bright glint on each drop"},
+        "highlight": {"type": "number", "default": 0.5, "min": 0, "max": 1,
+                      "description": "Glint and bright lower edge of each drop (drops focus the room light)"},
     }
     NOT_SUPPORTED = ["drops merging with each other while standing still (only a trickling drop absorbs others)",
                      "rain splashes", "fog/condensation on the glass"]
@@ -770,7 +771,7 @@ class WindowDrops(Effect):
         lmin, lmax = (float(v) for v in p.get("lifetime_s", [12.0, 40.0]))
         lmax = min(lmax, 0.95 * self.secs)
         lmin = min(lmin, lmax)
-        smin, smax = (float(v) * W for v in p.get("size", [0.0015, 0.0045]))
+        smin, smax = (float(v) * W for v in p.get("size", [0.002, 0.005]))
         vmin, vmax = (float(v) * W for v in p.get("slide_speed", [0.004, 0.012]))
         dmin, dmax = (float(v) * W for v in p.get("slide_distance", [0.02, 0.07]))
         chance = float(p.get("slide_chance", 0.3))
@@ -796,7 +797,7 @@ class WindowDrops(Effect):
             self.drops.append(d)
         self._merge()
         self.refr = float(p.get("refraction", 0.7))
-        self.hl = float(p.get("highlight", 0.35))
+        self.hl = float(p.get("highlight", 0.5))
         self.trail_len = float(p.get("trail_length", 0.05)) * W
         self.trail_fade = float(p.get("trail_fade_s", 6.0))
         self.glint = None  # (frame, map over roi): lightning reads it for a highlight on the drops
@@ -872,6 +873,11 @@ class WindowDrops(Effect):
             out.append((x, y, self._radius(d, age), a, d, age))
         return out
 
+    def positions(self, f):
+        """Centres (x, y) of the clearly visible drops at frame f, and their radii (for the QA visibility check)."""
+        st = [(x, y, r) for x, y, r, a, d, age in self.state(f) if a > 0.5]
+        return np.array([s[0] for s in st]), np.array([s[1] for s in st]), np.array([s[2] for s in st])
+
     def __call__(self, frame, f):
         if self.roi is None or not self.drops:
             return frame
@@ -888,6 +894,7 @@ class WindowDrops(Effect):
         cov = np.zeros((rh, rw), np.float32)
         rim = np.zeros((rh, rw), np.float32)
         spec = np.zeros((rh, rw), np.float32)
+        lit = np.zeros((rh, rw), np.float32)  # bright crescent on the lower edge: the drop focuses light from the room
         trail = np.zeros((rh, rw), np.float32)
         t = (f % self.T) / self.fps
         for x, y, r, a, d, age in self.state(f):
@@ -923,8 +930,10 @@ class WindowDrops(Effect):
             cov[by0:by1, bx0:bx1] = np.maximum(cov[by0:by1, bx0:bx1], c)
             ring = np.clip(1 - np.abs(dd - 0.85) / 0.18, 0, 1) * a
             rim[by0:by1, bx0:bx1] = np.maximum(rim[by0:by1, bx0:bx1], ring)
-            g = np.clip(1 - np.hypot(px + 0.35 * r, py + 0.4 * r * el) / (0.32 * r), 0, 1) * a * d["hl"]
+            g = np.clip(1 - np.hypot(px + 0.35 * r, py + 0.4 * r * el) / max(0.32 * r, 1.3), 0, 1) * a * d["hl"]
             spec[by0:by1, bx0:bx1] = np.maximum(spec[by0:by1, bx0:bx1], g)
+            cres = np.clip(1 - np.abs(dd - 0.72) / 0.25, 0, 1) * np.clip(py / (r * el), 0, 1) * a
+            lit[by0:by1, bx0:bx1] = np.maximum(lit[by0:by1, bx0:bx1], cres)
         m = self.mask[y0:y1, x0:x1]
         cov *= m
         trail = cv2.GaussianBlur(trail, (0, 0), 0.6) * m
@@ -934,7 +943,9 @@ class WindowDrops(Effect):
         tr = (trail * self.intensity)[..., None]
         out_r = out_r * (1 - 0.5 * tr) + blur * (0.5 * tr) + 0.025 * tr  # a wet line: clearer, faintly bright
         out_r = out_r + (spec * m * self.hl * self.intensity)[..., None]
-        self.glint = (f % self.T, (np.maximum(rim, spec) * m + 0.6 * trail).astype(np.float32))
+        lum = lens.mean(axis=2, keepdims=True)
+        out_r = out_r + (lit * m * self.hl * self.intensity)[..., None] * (0.12 + 0.6 * lum)
+        self.glint = (f % self.T, (np.maximum(np.maximum(rim, spec), lit) * m + 0.6 * trail).astype(np.float32))
         out = frame.copy()
         out[y0:y1, x0:x1] = out_r
         return out

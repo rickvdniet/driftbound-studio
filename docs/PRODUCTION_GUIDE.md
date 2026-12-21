@@ -94,7 +94,8 @@ inside the part you use. "Scan for flashes" rescans a clip imported before this 
 way on a slightly wobbly path with a thin wet trail, then fade. Each drop refracts a blurred, shifted and flipped copy
 of what is behind it. Params: `drops_per_minute` (60), `lifetime_s` ([12, 40]), `slide_chance` (0.3), `slide_speed`
 ([0.004, 0.012] of the frame height per second), `slide_distance` ([0.02, 0.07]), `trail_length` (0.05),
-`trail_fade_s` (6), `size` ([0.0015, 0.0045] of the frame width), `refraction` (0.7), `highlight` (0.35). Seamless
+`trail_fade_s` (6), `size` ([0.002, 0.005] of the frame width), `refraction` (0.7), `highlight` (0.5: the glint and the
+bright lower edge that makes drops readable on dark night glass). Seamless
 (every drop lives on a circle of the loop length) and calm by design.
 
 **Lightning, more natural.** New params on `lightning` (all 0/off by default, old look unchanged):
