@@ -2319,3 +2319,15 @@ def test_cancelled_overlay_decode_leaves_no_part_file_and_handles(ws, monkeypatc
     monkeypatch.setattr(eff, "_publish_cache_file", real)
     o = eff.VideoOverlay(64, 48, 60, 30, {"_abs_path": str(ws / clip), "crossfade_s": 0.2}, mask, 1, np.zeros((48, 64, 3), np.float32))
     assert len(o.frames) > 30
+
+
+def test_sync_check_with_a_glow_that_follows_footage(ws):
+    """Regression: the sync check builds only the linked effects; a glow that follows a footage overlay must not fail it."""
+    from app.quality import qa_auto
+    render = {"width": 640, "height": 360, "fps": 10, "loop_seconds": 30}
+    anim = _storm_qa_anim(ws)
+    anim["effects"][1]["params"]["follows"] = "footage_9"
+    anim["effects"].append({"type": "video_overlay", "id": "footage_9", "mask": "hearth", "params": {"path": "missing.mp4"}})
+    audio = {"seed": 1, "_scene": anim["_scene"], "layers": [{"id": "fire", "type": "fire", "seed": 4, "params": {"link": "fire"}}]}
+    items = qa_auto.sync_items(anim, audio, render, ws)
+    assert _find({"items": items}, "Every linked sound has its visible bump: 'fire'")[0]["status"] == "pass"

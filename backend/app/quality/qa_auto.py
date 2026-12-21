@@ -276,7 +276,9 @@ def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path
     tol = max(SYNC_TOL_S, 1.5 / fps)
     linked = [e for e in anim.get("effects", []) if e.get("enabled", True) and
               (e["type"] == "lightning" or (e["type"] == "glow" and (e.get("params") or {}).get("link")))]
-    small = {**anim, "effects": [{**e, "attach_to": None} for e in linked]}
+    # bump timing does not depend on "follows" (the footage only shapes the flicker), and the overlay is not built here
+    small = {**anim, "effects": [{**e, "attach_to": None, "params": {k: v for k, v in (e.get("params") or {}).items()
+                                                                     if k != "follows"}} for e in linked]}
     vis = {}  # schedule -> visible event start times (s), from the drawn curves
     for e in build_effects(np.zeros((36, 64, 3), np.float32), small, 64, 36, T, fps, workspace) if linked else []:
         if _is_flash(e):
