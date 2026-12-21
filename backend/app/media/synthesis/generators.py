@@ -114,9 +114,11 @@ class EventLayer(Layer):
         times = self.times(n)
         ctx = getattr(self, "_ctx", None)  # linked layers: one (cycle, event) per time, in the same order
         if ctx is not None:
-            evs = [(s, self.linked_event(*c) if c is not None else self.event()) for s, c in zip(times, ctx)]
+            evs = [(s, self.forced_event(c[1]) if c is not None and c[0] == "force" else
+                    self.linked_event(*c) if c is not None else self.event()) for s, c in zip(times, ctx)]
         else:
             evs = [(s, self.event()) for s in times]
+        self.n_events = getattr(self, "n_events", 0) + len(evs)
         maxlen = max([len(e) + s for s, e in evs] + [len(self.tail), n])
         buf = np.zeros((maxlen, 2))
         buf[:len(self.tail)] += self.tail
@@ -160,6 +162,11 @@ class EventLayer(Layer):
 
     def linked_event(self, cycle, e, name):
         raise NotImplementedError
+
+    def forced_event(self, item):
+        """A rare sound forced into a preview (see force_plan); its own rng, so the natural sounds stay the same."""
+        from app.media.events import cycle_rng
+        return self.event(cycle_rng(self.seed, FORCED_CYCLE, 5000 + item["i"]))
 
     def decay(self, ms, tau_ms):
         m = max(8, int(self.sr * ms / 1000))
@@ -432,10 +439,20 @@ class ThunderLayer(EventLayer):
         super().setup()
         self.rate_per_s = self.p.get("per_minute", 0.6) / 60
         self.setup_link()
+        self.forced = []
+        if self.p.get("_force_s") and not self.p.get("link"):
+            self.forced = force_plan(self, float(self.p["_force_s"]), ["thunder"],
+                                     lambda dry: ["thunder"] if getattr(dry, "n_events", 0) else [])
 
     def times(self, n):
         if not self.p.get("link"):
-            return super().times(n)
+            ts = list(super().times(n))
+            fs = forced_in_chunk(self, n)
+            if not fs:
+                return ts
+            out = sorted([(int(s), None) for s in ts] + fs, key=lambda x: x[0])
+            self._ctx = [c for _, c in out]
+            return [s for s, _ in out]
         lt = self.linked_times(n)  # linked: only thunder that belongs to a flash (QA: every thunder has a flash)
         self._ctx = [c for _, c in lt]
         return [s for s, _ in lt]
@@ -456,18 +473,30 @@ class ThunderLayer(EventLayer):
         rumble = signal.sosfilt(sos("lowpass", lp, self.sr), np.cumsum(r.standard_normal(n)) * 0.02)
         am = 1 + 0.5 * np.sin(TWO_PI * r.uniform(0.5, 2) * t + r.uniform(0, 6))
         level = self.p.get("level", 0.8) * e["strength"] * r.uniform(0.75, 1.0) / (1 + 0.08 * d)
-        return self.pan(rumble * env * am * level, r.uniform(-0.6, 0.6))
+        return self.pan(rumble * env * am * level, r.uniform(*self.pan_range()))
 
-    def event(self):
-        dur = self.rng.uniform(6, 14)
+    def pan_range(self) -> tuple[float, float]:
+        """Stereo position range per rumble: params.pan [lo, hi], or "position" (where the window is in the
+        picture) +- 0.2; default [-0.6, 0.6]."""
+        if self.p.get("pan") is not None:
+            lo, hi = (self.p["pan"], self.p["pan"]) if np.isscalar(self.p["pan"]) else self.p["pan"]
+            return float(lo), float(hi)
+        c = (self.p.get("_positions") or {}).get(self.p.get("position"))
+        if c is not None:
+            return float(np.clip(c - 0.2, -1, 1)), float(np.clip(c + 0.2, -1, 1))
+        return -0.6, 0.6
+
+    def event(self, r=None):
+        r = self.rng if r is None else r
+        dur = r.uniform(6, 14)
         n = int(dur * self.sr)
         t = np.arange(n) / self.sr
-        att = self.rng.uniform(0.4, 1.2)
+        att = r.uniform(0.4, 1.2)
         env = np.minimum(t / att, 1) ** 2 * np.exp(-np.maximum(t - att, 0) / (dur / 3.5))
-        rumble = signal.sosfilt(sos("lowpass", self.rng.uniform(140, 320), self.sr), np.cumsum(self.rng.standard_normal(n)) * 0.02)
-        am = 1 + 0.5 * np.sin(TWO_PI * self.rng.uniform(0.5, 2) * t + self.rng.uniform(0, 6))
+        rumble = signal.sosfilt(sos("lowpass", r.uniform(140, 320), self.sr), np.cumsum(r.standard_normal(n)) * 0.02)
+        am = 1 + 0.5 * np.sin(TWO_PI * r.uniform(0.5, 2) * t + r.uniform(0, 6))
         mono = rumble * env * am * self.p.get("level", 0.8)
-        return self.pan(mono, self.rng.uniform(-0.6, 0.6))
+        return self.pan(mono, r.uniform(*self.pan_range()))
 
 
 class UnderwaterLayer(EventLayer):
@@ -489,6 +518,40 @@ class UnderwaterLayer(EventLayer):
         mono = np.sin(TWO_PI * np.cumsum(f) / self.sr) * np.sin(np.pi * t / dur) ** 2
         mono = signal.sosfilt(sos("lowpass", 1500, self.sr), mono) * np.exp(self.rng.normal(-2.0, 0.5))
         return self.pan(mono * self.p.get("bubble_level", 0.6), self.rng.uniform(-0.8, 0.8))
+
+
+FORCED_CYCLE = 999_983  # random numbers of forced preview sounds: a "cycle" no real loop cycle reaches
+
+
+def force_plan(layer, force_s: float, names: list, heard_fn=None) -> list[dict]:
+    """Preview only: which rare sounds would NOT occur in the first force_s seconds, and when to play them anyway.
+
+    A dry run of an identical copy of the layer (same 1 s chunks as the mixer) shows what plays naturally; every
+    sound in `names` that doesn't is given one occurrence, spread over the preview. The forced sounds use their
+    own random numbers, so everything that plays naturally stays exactly as in the final.
+    heard_fn(dry_layer) -> names that played (default: the layer's `played` list)."""
+    import copy
+
+    from app.media.mixing.mixer import CHUNK_S
+    dry = copy.deepcopy(layer)
+    dry.p = {**dry.p, "_force_s": None}
+    dry.forced = []
+    chunk = int(CHUNK_S * layer.sr)
+    while dry.t < force_s * layer.sr:
+        dry.render(chunk)
+    heard = set(heard_fn(dry) if heard_fn else getattr(dry, "played", []))
+    missing = [nm for nm in names if nm not in heard]
+    lo = min(force_s * 0.25, 12.0)
+    hi = max(lo + 1, force_s - 15.0)
+    return [{"i": j, "name": nm, "t": round(float(lo + (j + 0.5) / len(missing) * (hi - lo)), 2)}
+            for j, nm in enumerate(missing)]
+
+
+def forced_in_chunk(layer, n):
+    """(offset, ("force", item)) of forced sounds starting in this chunk."""
+    t0, t1 = layer.t, layer.t + n
+    return [(int(round(it["t"] * layer.sr)) - t0, ("force", it)) for it in getattr(layer, "forced", [])
+            if t0 <= int(round(it["t"] * layer.sr)) < t1]
 
 
 GENERATORS = {

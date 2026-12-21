@@ -58,6 +58,14 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
         params["_scene"] = anim.get("_scene")
     if e["type"] in ("video_overlay", "pan_layer"):  # asset path is workspace-relative in the config
         params["_abs_path"] = str((workspace / params["path"]).resolve())
+    for key in ("spill_mask", "lit_by"):  # params that name another mask of the project
+        name = params.get(key)
+        if isinstance(name, str) and name != "glow":
+            spec = (anim.get("masks") or {}).get(name)
+            if spec is None:
+                raise ValueError(f"Effect '{e.get('id', e['type'])}': {key} '{name}' is not a mask of this project "
+                                 f"(masks: {sorted(anim.get('masks') or {})})")
+            params["_mask_" + key] = build_mask(spec, w, h, workspace)
     obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
     obj.cfg = e  # QA reports and measures per effect
     return obj
@@ -97,11 +105,31 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
             spec = {**spec, "feather": float(spec.get("feather", 0.01)) * w / pan.ws}
         mask = build_mask(spec, pan.ws, pan.hs, workspace)  # polygons normalized to the strip, not the frame
         pan.children.append(_make_effect(e, i, anim, pan.ws, pan.hs, T, fps, workspace, strip_rgb, mask, w))
+    link_effects(others)
     ordered = sorted(pans.values(), key=lambda o: float((o.cfg.get("params") or {}).get("z", 0)))
     # lightning after the other effects, so nothing drawn later lifts a flash past its brightness ceiling
     flashes = [o for o in others if o.cfg["type"] == "lightning"]
     on_top = [o for o in others if o.cfg["type"] == "glass_reflection"]
     return ordered + [o for o in others if o.cfg["type"] not in ("glass_reflection", "lightning")] + flashes + on_top
+
+def link_effects(effects: list):
+    """Effects that read other effects: lightning glints on the window drops/glass, a glow follows the brightness
+    of a footage overlay ("follows"), dust lights up in the glow areas ("lit_by": "glow")."""
+    by_id = {(o.cfg.get("id") or ""): o for o in effects}
+    glows = [o for o in effects if o.cfg["type"] == "glow"]
+    for o in effects:
+        t = o.cfg["type"]
+        if t == "lightning":
+            o.glass = [x for x in effects if x.cfg["type"] in ("window_drops", "window_droplets")]
+        elif t == "glow" and o.p.get("follows"):
+            src = by_id.get(o.p["follows"])
+            if src is None or src.cfg["type"] != "video_overlay":
+                raise ValueError(f"Glow '{o.cfg.get('id', 'glow')}' follows '{o.p['follows']}', which is not an enabled "
+                                 f"footage overlay (video_overlay) in this project")
+            o.follow(src)
+        elif t == "particles" and o.p.get("lit_by") == "glow":
+            o.light_from(glows)
+
 
 GRAIN_SIGMA = 1.4
 GRAIN_NORM = 2 * np.sqrt(np.pi) * GRAIN_SIGMA  # std of blurred unit white noise is 1 / (2 sqrt(pi) sigma)
@@ -121,11 +149,38 @@ def _grain_and_quantize(fr: np.ndarray, f: int, amount: float, seed: int) -> np.
     return np.clip(fr * 255 + 0.5, 0, 255).astype(np.uint8)
 
 
+CAMERA_MAX_ZOOM = 0.02
+
+
+def camera_matrix(cam: dict | None, f: int, T: int, w: int, h: int):
+    """Very slow camera move, exactly periodic in the loop (None = no move at this frame).
+
+    cam = {"zoom": 0.012, "focus": [0.5, 0.5], "drift": 0.5, "cycles": 1}: a push-in of up to `zoom` (1.2%) towards
+    `focus` and back, `cycles` times per loop, plus an optional sideways drift that stays inside the zoom margin
+    (drift 0..1 of that margin), so no edge ever shows. Frame 0 and frame T are the unmoved image."""
+    if not cam or not float(cam.get("zoom", 0)):
+        return None
+    z = min(float(cam["zoom"]), CAMERA_MAX_ZOOM)
+    c = max(1, int(cam.get("cycles", 1)))
+    ph = 2 * np.pi * c * (f % T) / T
+    k = (1 - np.cos(ph)) / 2  # 0 at the loop point, 1 halfway: eases in and out
+    if k < 1e-12:
+        return None
+    s = 1 + z * k
+    fx, fy = (float(v) for v in cam.get("focus", (0.5, 0.5)))
+    margin = (s - 1) * min(fx, 1 - fx) * w  # how far the picture can slide before an edge would show
+    ox = float(np.clip(cam.get("drift", 0.0), 0, 1)) * margin * np.sin(ph)
+    return np.float32([[s, 0, (1 - s) * fx * w + ox], [0, s, (1 - s) * fy * h]])
+
+
 def compose_frame(base, effects, f: int, T: int, anim: dict) -> np.ndarray:
     """One output frame. Single code path for serial previews, parallel workers and loop checks."""
     fr = base.copy()
     for e in effects:
         fr = e(fr, f % T)
+    M = camera_matrix(anim.get("camera"), f, T, fr.shape[1], fr.shape[0])
+    if M is not None:
+        fr = cv2.warpAffine(fr, M, (fr.shape[1], fr.shape[0]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
     grain = float(anim.get("grain", 0.0))
     if grain > 0:
         return _grain_and_quantize(fr, f % T, grain, int(anim.get("grain_seed", 1)))
@@ -146,6 +201,7 @@ _W: dict = {}
 
 
 def _worker_init(image_path, anim, w, h, fps, loop_s, workspace):
+    cv2.setNumThreads(1)  # one process per core already: OpenCV threads inside each worker would only compete
     # An exception here would only surface as "BrokenProcessPool"; keep it and re-raise it per task instead,
     # so the user sees the real cause (e.g. "mask 'flames' isn't drawn in this project").
     try:
@@ -312,9 +368,10 @@ def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: 
             "seamless": bool(ratio < 2.5 and bratio < 4.0)}
 
 
-def audio_to_wav(audio_cfg, duration_s, out: Path, sr, profile, ceiling_db):
+def audio_to_wav(audio_cfg, duration_s, out: Path, sr, profile, ceiling_db, force_s=None, stats=None):
     from scipy.io import wavfile
-    data = np.concatenate(list(limited(stream(audio_cfg, duration_s, sr, profile=profile), ceiling_db, sr)))
+    data = np.concatenate(list(limited(stream(audio_cfg, duration_s, sr, profile=profile, force_s=force_s, stats=stats),
+                                       ceiling_db, sr)))
     wavfile.write(out, sr, data)
     return out
 

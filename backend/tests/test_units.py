@@ -1968,3 +1968,354 @@ def test_overlay_cache_publish_keeps_existing_file_and_retries(ws, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     eff._publish_cache_file(tmp, out)
     assert out.read_bytes() == b"new" and len(calls) == 3
+
+
+# ---------------------------------------------------------------- reading-room upgrade: footage, drops, light, sound
+
+def _color_clip(ws, name="halves.mp4", fps=25, secs=6):
+    """Left half red, right half blue; brightness ramps 0.3 -> 0.9 over the clip (to see trim and speed)."""
+    import subprocess
+    w, h = 64, 48
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps),
+                          "-i", "-", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv444p", str(ws / name)], stdin=subprocess.PIPE)
+    for i in range(fps * secs):
+        v = 0.3 + 0.6 * i / (fps * secs - 1)
+        fr = np.zeros((h, w, 3), np.uint8)
+        fr[:, : w // 2, 2] = int(255 * v)
+        fr[:, w // 2:, 0] = int(255 * v)
+        p.stdin.write(fr.tobytes())
+    p.stdin.close()
+    p.wait()
+    return name
+
+
+def test_crossfade_cycles_fit_the_loop():
+    from app.media.animation.effects import crossfade_period
+    for L, X, T in [(750, 30, 5400), (500, 25, 5400), (301, 12, 1800), (97, 6, 360), (700, 30, 5399), (61, 0, 60)]:
+        P = crossfade_period(L, X, T)
+        assert T % P == 0 and P + X <= L, (L, X, T, P)  # whole cycles per loop, each covered by the clip
+        assert crossfade_period(L, X, T) == P
+
+
+def test_pingpong_is_seamless_and_periodic():
+    from app.media.animation.effects import pingpong_pos, pingpong_reps
+    for L, T in [(500, 5400), (151, 1800), (40, 360), (900, 600)]:
+        reps = pingpong_reps(L, T)
+        pos = np.array([pingpong_pos(f, T, reps, L) for f in range(T + 1)])
+        assert pos[0] == 0 and pos[T] == 0 and pos.max() <= L - 1 + 1e-9 and pos.min() >= 0
+        step = np.abs(np.diff(pos))
+        assert step.max() <= 2 * (L - 1) * reps / T + 1e-9  # never jumps: the seam is an ordinary step
+        assert abs(step[-1] - step[0]) < 1e-9 or step[-1] <= step.max()
+
+
+def test_overlay_decode_args_crop_trim_speed_and_old_configs_unchanged():
+    from app.media.animation.effects import overlay_decode_args
+    inp, vf, extra = overlay_decode_args({}, "c.mp4", 30, 100, 80, 7.0)
+    assert inp == ["-i", "c.mp4", "-t", "7.00"] and vf == "fps=30,scale=100:80:force_original_aspect_ratio=increase,crop=100:80" and extra == ""
+    inp, vf, extra = overlay_decode_args({"trim": [2, 9.5], "speed": 0.8, "crop": [0.5, 0.25, 1, 0.75], "fps_mode": "blend"},
+                                         "c.mp4", 30, 100, 80, 7.0)
+    assert inp == ["-ss", "2.000", "-t", "7.500", "-i", "c.mp4", "-t", "7.00"]
+    assert vf.split(",")[0].startswith("crop=trunc(iw*0.50000/2)*2:trunc(ih*0.50000/2)*2:trunc(iw*0.50000):trunc(ih*0.25000)")
+    assert "setpts=PTS/0.80000" in vf and "framerate=fps=30" in vf and extra
+    with pytest.raises(ValueError, match="end > start"):
+        overlay_decode_args({"trim": [5, 3]}, "c.mp4", 30, 10, 10, 1)
+    with pytest.raises(ValueError, match="crop"):
+        overlay_decode_args({"crop": [0.6, 0, 0.4, 1]}, "c.mp4", 30, 10, 10, 1)
+
+
+def test_overlay_crop_trim_speed_and_frame_blending(ws):
+    from app.media.animation.effects import VideoOverlay
+    clip = _color_clip(ws)
+    mask = np.ones((48, 64), np.float32)
+    base = np.zeros((48, 64, 3), np.float32)
+
+    def make(params, T=60, fps=30):
+        return VideoOverlay(64, 48, T, fps, {"_abs_path": str(ws / clip), "black_point": 0, "crossfade_s": 0.2, **params},
+                            mask, 1, base)
+    right = make({"crop": [0.5, 0, 1, 1]})
+    fr = right.frames[10].astype(float)
+    assert fr[..., 0].mean() > 60 and fr[..., 2].mean() < 10  # only the blue (right) half of the source
+    full = make({})
+    lum = lambda o, i: float(o.frames[i].astype(float).max(axis=2).mean())
+    trimmed = make({"trim": [3, 6]})
+    assert lum(trimmed, 0) > lum(full, 0) + 40  # starts 3 s in: brighter
+    assert len(trimmed.frames) <= 3 * 30 + 2  # 3 s of source at 30 fps
+    slow = make({"speed": 0.5})
+    # half speed: brightness climbs half as fast per output frame
+    assert (lum(slow, 30) - lum(slow, 0)) < 0.65 * (lum(full, 30) - lum(full, 0))
+    import subprocess
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x48", "-r", "25",
+                          "-i", "-", "-c:v", "libx264", "-qp", "0", str(ws / "bar.mp4")], stdin=subprocess.PIPE)
+    for i in range(150):  # a bright bar moving 1 px per source frame
+        fr = np.full((48, 64), 30, np.uint8)
+        fr[:, 2 + i % 50: 10 + i % 50] = 220
+        p.stdin.write(fr.tobytes())
+    p.stdin.close()
+    p.wait()
+
+    def bar(mode):
+        return VideoOverlay(64, 48, 150, 30, {"_abs_path": str(ws / "bar.mp4"), "black_point": 0, "crossfade_s": 0.2,
+                                              "fps_mode": mode}, mask, 1, base)
+    same = lambda o: int(sum(np.array_equal(o.frames[i], o.frames[i + 1]) for i in range(60)))
+    assert same(bar("repeat")) >= 8 and same(bar("blend")) == 0  # 25 -> 30 fps: repeated frames vs blended ones
+
+
+def test_pingpong_overlay_loop_is_seamless(ws):
+    import cv2
+    from app.media.rendering.render import loop_check
+    clip = _color_clip(ws, "pp.mp4")
+    img = ws / "pp_base.png"
+    cv2.imwrite(str(img), np.full((48, 64, 3), 20, np.uint8))
+    anim = {"effects": [{"type": "video_overlay", "mask": {"rect": [0, 0, 1, 1], "feather": 0},
+                         "params": {"path": "pp.mp4", "loop_mode": "pingpong", "black_point": 0, "suppress": 0}}]}
+    lc = loop_check(None, img, anim, 64, 48, 30, 7, ws)  # 6 s clip, 7 s loop: does not divide
+    assert lc["seamless"], lc
+
+
+def test_flash_detection_and_clean_trim():
+    from app.media.footage import clean_trim, find_glitches, in_range
+    rng = np.random.default_rng(1)
+    fr = (0.1 + 0.02 * rng.random((500, 36, 64))).astype(np.float32)
+    fr[300:302] = 0.95  # white flash at 12.0 s (25 fps), 2 frames
+    fr[100] = 0.01  # one black frame at 4.0 s
+    g = find_glitches(fr, 25.0)
+    kinds = {(x["kind"], x["start_s"]) for x in g}
+    assert ("flash", 12.0) in kinds and ("dark", 4.0) in kinds and len(g) == 2
+    assert next(x for x in g if x["kind"] == "flash")["ratio"] > 5
+    assert clean_trim(20.0, g) == [12.38, 20.0]  # longest stretch away from both (0.3 s margins)
+    assert in_range(g, [5, 11]) == [] and len(in_range(g, None)) == 2
+    calm = (0.2 + 0.1 * np.sin(np.arange(500) / 25 * 2)[:, None, None] * np.ones((1, 36, 64))).astype(np.float32)
+    assert find_glitches(calm, 25.0) == []  # slow brightness changes in footage are not glitches
+
+
+def test_footage_scan_on_a_real_clip_and_import(ws, client):
+    import subprocess
+    from app.media import footage
+    w, h, fps = 64, 48, 25
+    path = ws / "flashy.mp4"
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}", "-r", str(fps),
+                          "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], stdin=subprocess.PIPE)
+    for i in range(fps * 8):
+        v = 230 if i == 5 * fps else 25
+        p.stdin.write(np.full((h, w), v, np.uint8).tobytes())
+    p.stdin.close()
+    p.wait()
+    sc = footage.scan(path)
+    assert [(g["kind"], g["start_s"]) for g in sc["glitches"]] == [("flash", 5.0)] and sc["clean_trim"] == [0.0, 4.7]
+
+
+def test_window_drops_life_cycle_is_seamless_and_calm():
+    from app.media.animation.effects import WindowDrops
+    mask = np.zeros((180, 320), np.float32)
+    mask[20:160, 40:280] = 1
+    base = np.random.default_rng(2).random((180, 320, 3)).astype(np.float32)
+    T, fps = 600, 10
+    e = WindowDrops(320, 180, T, fps, {"drops_per_minute": 120, "slide_chance": 0.5, "_frame_w": 320}, mask, 4, base)
+    assert len(e.drops) == 120 and any(d["slide"] for d in e.drops)
+    assert np.array_equal(e(base.copy(), 0), e(base.copy(), T))  # the loop point is the same frame
+    alive = [len(e.state(f)) for f in range(0, T, 10)]
+    assert min(alive) > 0 and max(alive) < 120  # drops keep forming and fading
+    # calm: no drop moves more than ~1 px per frame at this size
+    for f in range(0, T, 7):
+        a = {id(d): (x, y) for x, y, r, al, d, age in e.state(f)}
+        b = {id(d): (x, y) for x, y, r, al, d, age in e.state(f + 1)}
+        for k in a.keys() & b.keys():
+            assert np.hypot(a[k][0] - b[k][0], a[k][1] - b[k][1]) < 1.5
+    out = e(base.copy(), 300)
+    assert np.abs(out - base)[mask == 0].max() == 0  # only on the glass
+    assert np.abs(out - base).max() > 0.05  # drops are visible (refracted copy, not dots)
+
+
+def test_camera_returns_exactly_to_the_start_frame():
+    from app.media.rendering.render import camera_matrix
+    cam = {"zoom": 0.015, "focus": [0.4, 0.6], "drift": 0.5}
+    T, w, h = 900, 640, 360
+    assert camera_matrix(cam, 0, T, w, h) is None and camera_matrix(cam, T, T, w, h) is None
+    assert camera_matrix(None, 100, T, w, h) is None and camera_matrix({"zoom": 0}, 100, T, w, h) is None
+    for f in range(1, T, 37):
+        M = camera_matrix(cam, f, T, w, h)
+        s = M[0, 0]
+        assert 1 <= s <= 1.015 + 1e-6
+        # corners of the output map inside the image: no edge ever shows
+        for x, y in ((0, 0), (w, h), (0, h), (w, 0)):
+            sx, sy = (x - M[0, 2]) / s, (y - M[1, 2]) / s
+            assert -0.5 <= sx <= w + 0.5 and -0.5 <= sy <= h + 0.5
+    from app.media.animation.catalog import validate_animation
+    assert validate_animation({"effects": [], "camera": {"zoom": 0.05}})[0]["param"] == "zoom"
+    assert validate_animation({"effects": [], "camera": cam}) == []
+
+
+def test_glow_follows_footage_brightness(ws):
+    from app.media.animation.effects import Glow, VideoOverlay
+    clip = _color_clip(ws, "ramp.mp4")
+    mask = np.zeros((48, 64), np.float32)
+    mask[10:40, 10:50] = 1
+    base = np.full((48, 64, 3), 0.2, np.float32)
+    ov = VideoOverlay(64, 48, 150, 25, {"_abs_path": str(ws / clip), "black_point": 0, "crossfade_s": 0.4}, mask, 1, base)
+    ov.cfg = {"id": "footage_1"}
+    g = Glow(64, 48, 150, 25, {"kind": "fire", "follows": "footage_1", "follow_smooth_s": 0}, mask, 1, base)
+    g.follow(ov)
+    lum = ov.luminance_curve()
+    assert np.corrcoef(lum, g.sig)[0, 1] > 0.99 and abs(float(g.sig.max())) <= 1.0 + 1e-6
+
+
+def test_dust_only_shows_in_the_light():
+    from app.media.animation.effects import Particles
+    W, H = 200, 120
+    full = np.ones((H, W), np.float32)
+    lit = np.zeros((H, W), np.float32)
+    lit[:, :60] = 1
+    base = np.zeros((H, W, 3), np.float32)
+    p = {"kind": "dust", "count": 400, "speed": [5, 10], "opacity": 1.0, "_frame_w": W, "_mask_lit_by": lit, "lit_min": 0.0}
+    e = Particles(W, H, 120, 12, p, full, 3, base)
+    out = e(base.copy(), 30).max(axis=2)
+    assert out[:, :50].mean() > 10 * out[:, 90:].mean()
+
+
+def test_lightning_new_params_off_by_default_and_spill_from_the_window():
+    from app.media.animation.effects import Lightning
+    scene = {"events": {"lightning": {"per_loop": 2, "seed": 3, "distance": "close", "margin_s": 1.0}}, "loop_seconds": 20}
+    W, H, fps, T = 160, 90, 10, 200
+    win = np.zeros((H, W), np.float32)
+    win[10:50, 100:150] = 1
+    floor = np.zeros((H, W), np.float32)
+    floor[60:90, :] = 1
+    base = np.full((H, W, 3), 0.15, np.float32)
+    a = Lightning(W, H, T, fps, {"_scene": scene, "spill": 0.3}, win, 1, base)
+    b = Lightning(W, H, T, fps, {"_scene": scene, "spill": 0.3, "shape": 0, "clouds": 0, "glint": 0, "min_pulses": 1}, win, 1, base)
+    pk = a.flashes()[0][1]
+    assert np.array_equal(a(base.copy(), pk), b(base.copy(), pk))
+    s = Lightning(W, H, T, fps, {"_scene": scene, "spill": 0.3, "spill_mask": "floor", "_mask_spill_mask": floor,
+                                 "shape": 0.8, "clouds": 0.5, "min_pulses": 3}, win, 1, base)
+    out = s(base.copy(), s.flashes()[0][1]) - base
+    assert out[70:90, 100:150].mean() > out[70:90, 0:30].mean() * 2  # floor nearest the window gets the light
+    assert out[20:30, 0:60].max() < 1e-6  # wall away from the window and outside the spill mask: none
+    w = out[12:48, 102:148].mean(axis=2)
+    assert w.std() > 0.01  # uneven over the sky, not one even lift
+    assert all(len(e["pulses"]) >= 3 for e in s.events)
+
+
+def test_forced_rare_sounds_in_previews_only(ws):
+    from app.media.mixing.mixer import Channel, stream
+    samples = [{"path": _tone_wav(ws / "owl.wav", f=500), "name": "owl"}, {"path": _tone_wav(ws / "tick.wav", f=1500), "name": "tick"}]
+    spec = {"id": "occ", "type": "sparse", "seed": 5, "params": {"per_hour": 2, "min_gap_s": 20, "samples": samples}}
+    th = {"id": "th", "type": "thunder", "seed": 2, "params": {"per_minute": 0.01}}
+    cfg = {"layers": [spec, th], "seed": 1, "fade_in_s": 0, "fade_out_s": 0}
+    plain = np.concatenate(list(stream(cfg, 60, 48000)))
+    st = {}
+    forced = np.concatenate(list(stream(cfg, 60, 48000, force_s=60, stats=st)))
+    names = sorted((f["layer"], f["name"]) for f in st["forced"])
+    assert names == [("occ", "owl"), ("occ", "tick"), ("th", "thunder")]
+    assert all(10 <= f["t"] <= 45 for f in st["forced"])
+    assert np.abs(forced - plain).max() > 0.01  # they are audible in the preview
+    # nothing else changes: before the first forced sound the preview equals the final
+    first = int(min(f["t"] for f in st["forced"]) * 48000)
+    assert np.array_equal(forced[:first], plain[:first])
+    ch = Channel(spec, 48000, 1, None, force_s=60)
+    for _ in range(60):
+        ch.layer.render(48000)
+    assert sorted(ch.layer.played) == ["owl", "tick"]
+    # a sound that does occur naturally is not forced again (seed 4 plays the owl by itself in this minute)
+    st2 = {}
+    list(stream({"layers": [{**spec, "seed": 4}], "seed": 1}, 60, 48000, force_s=60, stats=st2))
+    assert [f["name"] for f in st2["forced"]] == ["tick"]
+
+
+def test_stereo_check_names_the_leaning_layer_and_auto_centre_math(ws):
+    from scipy.io import wavfile
+    from app.quality.audio_check import stereo_balance
+    from app.services.pipeline import pan_for_centre
+    t = np.arange(48000 * 6) / 48000
+    x = np.sin(2 * np.pi * 120 * t) * 0.2
+    wavfile.write(ws / "lean.wav", 48000, np.stack([x * 1.53, x], 1).astype(np.float32))  # ~3.7 dB left
+    b = stereo_balance(ws / "lean.wav")
+    assert 3.6 < b < 3.8
+    new = pan_for_centre(0.0, b)
+    th = (new + 1) * np.pi / 4
+    assert abs(b + 20 * np.log10(np.cos(th) / np.sin(th))) < 0.05 and new > 0  # moved right until it measures 0 dB
+    assert pan_for_centre(0.3, 0.0) == 0.3
+
+
+def test_sample_pan_and_position_from_the_picture(ws):
+    from app.media.mixing.mixer import Channel
+    smp = [{"path": _tone_wav(ws / "a.wav"), "name": "a", "position": "hearth"}, {"path": _tone_wav(ws / "b.wav"), "name": "b", "pan": [-0.3, -0.3]}]
+    ch = Channel({"id": "o", "type": "sparse", "seed": 1, "params": {"samples": smp}}, 48000, 1, None, positions={"hearth": 0.6})
+    assert ch.layer.pan_range(smp[0]) == (0.5, 0.7) and ch.layer.pan_range(smp[1]) == (-0.3, -0.3)
+    assert ch.layer.pan_range({"name": "c"}) == (-0.6, 0.6)  # old default
+    th = Channel({"id": "t", "type": "thunder", "seed": 1, "params": {"position": "window"}}, 48000, 1, None, positions={"window": -0.5})
+    assert th.layer.pan_range() == (-0.7, -0.3)
+    assert Channel({"id": "t", "type": "thunder", "seed": 1, "params": {}}, 48000, 1, None).layer.pan_range() == (-0.6, 0.6)
+
+
+def test_inpaint_keeps_everything_outside_the_mask(ws):
+    from app.services.pipeline import composite_inpaint
+    orig = np.random.default_rng(1).integers(0, 255, (60, 80, 3), np.uint8)
+    res = np.full((120, 160, 3), 200, np.uint8)  # ComfyUI may return another size
+    m = np.zeros((60, 80), np.float32)
+    m[20:40, 30:50] = 1
+    m[19, 30:50] = 0.5
+    out = composite_inpaint(orig, res, m)
+    assert np.array_equal(out[m == 0], orig[m == 0]) and (out[25:35, 35:45] == 200).all()
+
+
+def test_inpaint_job_with_a_fake_comfyui(ws, client, monkeypatch):
+    import cv2
+    from app.providers.image import comfyui
+    from app.services import pipeline
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    img = ws / "inp.png"
+    cv2.imwrite(str(img), np.full((90, 160, 3), 60, np.uint8))
+    r = client.post(f"/api/projects/{pid}/images/import", files={"file": ("inp.png", img.read_bytes(), "image/png")},
+                    data={"license": json.dumps({"name": "user-owned"})})
+    aid = r.json()["id"]
+    calls = {}
+
+    def handler(req: httpx.Request):
+        if req.url.path == "/upload/image":
+            calls.setdefault("uploads", 0)
+            calls["uploads"] += 1
+            return httpx.Response(200, json={"name": f"up{calls['uploads']}.png", "subfolder": "", "type": "input"})
+        if req.url.path == "/prompt":
+            calls["wf"] = json.loads(req.content)["prompt"]
+            return httpx.Response(200, json={"prompt_id": "abc12345"})
+        if req.url.path.startswith("/history"):
+            return httpx.Response(200, json={"abc12345": {"outputs": {"9": {"images": [{"filename": "o.png"}]}}}})
+        ok, buf = cv2.imencode(".png", np.full((90, 160, 3), 220, np.uint8))
+        return httpx.Response(200, content=buf.tobytes())
+    real = comfyui.inpaint
+    monkeypatch.setattr(comfyui, "inpaint", lambda *a, **k: real(*a, **k, transport=httpx.MockTransport(handler)))
+    with session() as db:
+        settings_store.put(db, "providers", {"comfyui_inpaint_workflow": json.dumps(
+            {"1": {"inputs": {"image": "{{image}}", "mask": "{{mask}}", "text": "{{prompt}}", "seed": "{{seed}}"}}})})
+    class Ctx:
+        def progress(self, *a): pass
+    res = pipeline.job_inpaint_image(Ctx(), pid, {"asset_id": aid, "mask": {"rect": [0.5, 0.5, 0.75, 0.75], "feather": 0},
+                                                 "prompt": "a plain book page", "seed": 7})
+    assert calls["uploads"] == 2 and calls["wf"]["1"]["inputs"] == {"image": "up1.png", "mask": "up2.png", "text": "a plain book page", "seed": 7}
+    from app.models import Asset
+    with session() as db:
+        a = db.get(Asset, res["asset_id"])
+        assert a.meta["inpainted_from"] == aid and a.meta["inpaint"]["prompt"] == "a plain book page" and a.role == "candidate"
+        out = cv2.imread(str(ws / a.path))
+        assert (out[:40, :] == 60).all() and (out[50:60, 85:115] == 220).all()
+        assert db.get(Asset, aid) is not None  # the original stays
+
+
+def test_cancelled_overlay_decode_leaves_no_part_file_and_handles(ws, monkeypatch):
+    """D2: a job cancelled while a clip is being decoded kills ffmpeg, closes its pipes and removes its .part file."""
+    from app.media.animation import effects as eff
+    clip = _color_clip(ws, "cancel.mp4")
+    real = eff._publish_cache_file
+
+    def boom(tmp, out, tries=5):
+        assert tmp.exists() and tmp.name.endswith(".part")
+        raise KeyboardInterrupt("cancelled")
+    monkeypatch.setattr(eff, "_publish_cache_file", boom)
+    mask = np.ones((48, 64), np.float32)
+    with pytest.raises(KeyboardInterrupt):
+        eff.VideoOverlay(64, 48, 60, 30, {"_abs_path": str(ws / clip), "crossfade_s": 0.2}, mask, 1, np.zeros((48, 64, 3), np.float32))
+    cache = ws / "cache" / "overlays"
+    assert not list(cache.glob("*.part"))
+    monkeypatch.setattr(eff, "_publish_cache_file", real)
+    o = eff.VideoOverlay(64, 48, 60, 30, {"_abs_path": str(ws / clip), "crossfade_s": 0.2}, mask, 1, np.zeros((48, 64, 3), np.float32))
+    assert len(o.frames) > 30

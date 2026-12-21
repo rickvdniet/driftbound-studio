@@ -70,6 +70,7 @@ DEFAULTS: dict[str, dict] = {
         "llm_model": "",
         "image": "procedural",  # procedural | comfyui | import
         "comfyui_workflow": "",
+        "comfyui_inpaint_workflow": "",  # API-format inpaint workflow with {{image}}, {{mask}}, {{prompt}}, {{seed}}
         "youtube_publisher": "mock",  # mock | youtube
         "keyword_research": "manual",  # manual | youtube_data_api
     },

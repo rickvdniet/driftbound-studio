@@ -75,6 +75,60 @@ All effects also take `intensity`, `seed` and `mask`.
 The loop check compares the frame-to-frame difference across the loop boundary with the normal difference. A ratio
 around 1.0 means seamless. Inspect the boundary yourself in the preview player too, since it loops.
 
+## Real footage, drops, light and camera
+All of these are off or unchanged unless you set them, so existing projects keep their hash and approvals.
+
+**Footage overlays (`video_overlay` params).** `crop: [x0, y0, x1, y1]` (fractions of the source clip, applied before
+the overlay is fitted into its mask, e.g. to centre a candle flame), `trim: [start_s, end_s]` (use only that part),
+`speed` (0.25-4, e.g. 0.8 for a calmer flame), `loop_mode` (`"crossfade"` default, or `"pingpong"`: forward then
+backward, seamless by construction) and `fps_mode` (`"blend"`: frames are blended when the clip has another frame
+rate, e.g. 25 fps into 30 fps; `"repeat"`: the old behaviour, which repeats frames and stutters). New imports get
+`"blend"`. The crossfade period is always chosen so whole cycles fit the loop, so there is no jump at the loop point.
+
+**Flashes and glitches.** Every imported clip is scanned for single frames or short bursts (up to 1 s) that are much
+brighter or darker than the second around them, and for hard jumps. The overlay row in section 3 shows them with
+their times; "Use clean part" sets `trim` to the longest stretch without them, and qa_auto warns when one is still
+inside the part you use. "Scan for flashes" rescans a clip imported before this existed.
+
+**`window_drops`** (on a window mask): drops form at random places, grow, sometimes merge, some trickle down a short
+way on a slightly wobbly path with a thin wet trail, then fade. Each drop refracts a blurred, shifted and flipped copy
+of what is behind it. Params: `drops_per_minute` (60), `lifetime_s` ([12, 40]), `slide_chance` (0.3), `slide_speed`
+([0.004, 0.012] of the frame height per second), `slide_distance` ([0.02, 0.07]), `trail_length` (0.05),
+`trail_fade_s` (6), `size` ([0.0015, 0.0045] of the frame width), `refraction` (0.7), `highlight` (0.35). Seamless
+(every drop lives on a circle of the loop length) and calm by design.
+
+**Lightning, more natural.** New params on `lightning` (all 0/off by default, old look unchanged):
+`shape` (0-1: the flash is brighter towards one side or the top of the window, random per flash), `clouds` (0-1: a
+cloud texture that lights up unevenly), `min_pulses` (e.g. 2 or 3: a quick double or triple flicker), `glint` (0-1: a
+short highlight on the window drops and glass during the flash) and `spill_mask` (a mask name, e.g. curtains, sill
+and floor near the window: the room spill then only lands there, strongest nearest the window, instead of an even glow).
+
+**Light that follows the footage.** On a `glow`: `"follows": "footage_12"` (the id of a `video_overlay`) takes the
+flicker from that clip's real brightness, smoothed over `follow_smooth_s` (0.15 s). Linked event bumps
+(`link: "log_pop"`) still add on top. Use it for floor, hearth and walls with the fire clip, and table and cup with
+the candle clip.
+
+**Dust in the light.** On `particles`: `"lit_by": "<mask name>"` or `"lit_by": "glow"` (the area of all glows) makes
+particles bright only where they pass through that light, `lit_min` (0.15) elsewhere.
+
+**Camera drift** (optional, off by default): `animation.camera = {"zoom": 0.012, "focus": [0.4, 0.6], "drift": 0,
+"cycles": 1}`. A slow push-in and pull-out of at most 2% (1-1.5% is barely visible), towards `focus`, plus an
+optional tiny drift (`drift` 0-1 of the zoom margin). It returns exactly to the start frame at the loop point; qa_auto
+checks that (blocking).
+
+**Fast preview.** "Fast preview (half res, one loop)" in section 5 builds one whole loop at half resolution with every
+effect and the sound, without touching state or approvals. Good enough to judge the look; not approvable.
+
+**Trying things on a copy.** `cd backend && .venv/bin/python -m app.cli.copy_project <project-id> [<new-id>]` makes a
+copy with the same config, masks, image approval and imported assets, without preview, final or publish approvals.
+Add `--dry-run` to see what would be copied.
+
+**Fixing a small detail in the image (inpaint).** Draw a small mask around the detail in section 2, then on the
+image: "Fix a detail (inpaint)", choose the mask, describe what should be there, "Redo area". The local ComfyUI
+redraws the masked area; only that area (feathered) is taken over. The result is a new candidate (labelled
+"inpainted from #id", with the mask file and prompt recorded); the original image stays. Approve the new one if you
+like it. Needs `comfyui_inpaint_workflow` (docs/SETUP.md section 5).
+
 ## Visual quality: resolution, upscaling, grain
 - **Output resolution** (section 3 → "output"): 1080p, **1440p (default for new projects)**, or 4K. YouTube
   serves 1440p/4K uploads with better codecs, so they look sharper even to 1080p viewers. Cost: master build time
@@ -154,6 +208,19 @@ event can only stay in sync with its sound if both come from the same schedule. 
   Projects without `scene.events` keep their hash and approvals.
 - Limit: the picture repeats exactly every loop, so 3 flashes per 180 s loop are 3 flashes at the same moments every
   3 minutes. Only the sound varies.
+
+**Stereo and positions.** The audio check names the layers that cause a stereo imbalance ("Caused by: 'thunder'
+leans 3.7 dB left") and also warns when the mix is balanced but one layer leans more than 2 dB. "Auto centre" in
+section 4 sets each layer's pan so it averages to the middle, measured on the stems of the last preview build (it
+changes the audio config, so rebuild the preview afterwards). Per occasional sound: `pan` as a number or a range
+(`[-0.3, 0.3]`, a new random position per event), or `position: "<mask name>"` to place it where its source is in the
+picture (fire left, window right; ±0.1 around it). Thunder takes `params.pan: [a, b]` or `params.position`. Without
+these the old pans stay.
+
+**Rare sounds in the preview.** In a preview (and the quick check and fast preview), every occasional sound and every
+unlinked thunder layer that would not occur by itself in that length plays at least once, so you can hear and check
+it. The audio check lists them ("forced into this preview"). The final render is not affected: it plays sounds only
+on their own schedule.
 
 ## Licensed recordings
 Synthesis is weakest for birdsong, real crackling fire, streams and specific trains. Import recordings with:

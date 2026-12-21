@@ -81,6 +81,11 @@ Needs a GPU for practical speed (NVIDIA ≥ 8 GB VRAM, or Apple Silicon with pat
    `{{negative}}`, the seed with `{{seed}}`, and width/height with `{{width}}`/`{{height}}`.
 4. Paste the JSON into Settings → Providers → `comfyui_workflow`, and set `"image": "comfyui"`.
 Upscaling: Real-ESRGAN x4plus (BSD-3-Clause) inside the same workflow is the recommended path.
+5. Optional, for "Fix a detail (inpaint)": build an inpaint workflow (Load Image, Load Image as mask, VAE Encode for
+   Inpainting or InpaintModelConditioning, an inpainting model such as SDXL inpainting), "Save (API format)", and replace
+   the image file name with `{{image}}`, the mask file name with `{{mask}}`, the prompt with `{{prompt}}`, the negative
+   with `{{negative}}` and the seed with `{{seed}}`. Paste it into Settings → Providers → `comfyui_inpaint_workflow`.
+   Driftbound uploads the image and the mask (white = redraw) to ComfyUI and keeps only the masked area of the result.
 
 ## 6. Image upscaling (recommended): Real-ESRGAN
 ChatGPT/Midjourney images are ~1500–1700 px wide; 1440p/4K output needs more. The "Upscale to 4K" button on an

@@ -19,7 +19,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning"];
+const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -83,6 +83,24 @@ function Brief({ brief }: { brief: any }) {
   );
 }
 
+function InpaintForm({ p, a, reload }: { p: any; a: any; reload: () => void }) {
+  const masks = Object.keys(p.data.animation?.masks ?? {});
+  const [mask, setMask] = useState(masks[0] ?? "");
+  const [prompt, setPrompt] = useState("");
+  if (!masks.length) return null;
+  return (
+    <details className="w-full"><summary className="cursor-pointer text-atmo">Fix a detail (inpaint)</summary>
+      <div className="mt-1 flex flex-wrap items-center gap-2">
+        <select aria-label="Inpaint mask" className={inputCls} value={mask} onChange={(e) => setMask(e.target.value)}>{masks.map((m) => <option key={m}>{m}</option>)}</select>
+        <input aria-label="Inpaint prompt" className={`${inputCls} flex-1`} placeholder="what should be there, e.g. plain old book pages" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <Btn disabled={!prompt.trim()} title="Redraws only the masked area with the local ComfyUI; makes a new candidate, the original stays"
+          onClick={() => api.post(`/projects/${p.id}/images/${a.id}/inpaint`, { mask, prompt }).then(reload)}>Redo area</Btn>
+      </div>
+      <p className="mt-1 text-[11px] text-white/50">Draw a small mask around the detail in step 2 first. Needs the inpaint workflow in Settings (see docs/SETUP.md).</p>
+    </details>
+  );
+}
+
 function Images({ p, images, reload }: { p: any; images: any[]; reload: () => void }) {
   const [f, setF] = useState<File | null>(null);
   const [lic, setLic] = useState({ name: "user-owned", creator: "", source_url: "", ai_generated: false, realistic: false, commercial_use: true });
@@ -103,6 +121,8 @@ function Images({ p, images, reload }: { p: any; images: any[]; reload: () => vo
               {a.role !== "approved" && <Btn kind="primary" onClick={() => api.post(`/projects/${p.id}/images/${a.id}/approve`).then(reload)}>Approve</Btn>}
               {a.width && a.width < 3840 && <Btn title="Sharper 1440p/4K output. Uses Real-ESRGAN if installed (see Settings), else Lanczos."
                 onClick={() => api.post(`/projects/${p.id}/images/${a.id}/upscale`, { target_width: 3840 }).then(reload)}>Upscale to 4K</Btn>}
+              <InpaintForm p={p} a={a} reload={reload} />
+              {a.meta?.inpainted_from && <Badge tone="dim">inpainted from #{a.meta.inpainted_from}</Badge>}
               {a.meta?.upscale && <Badge tone={a.meta.upscale.method.startsWith("lanczos") ? "warn" : "ok"}>upscaled: {a.meta.upscale.method.split(" ")[0]}</Badge>}
               {a.meta?.upscale?.method?.startsWith("lanczos") && <div className="w-full text-xs text-amber-200">
                 ! Fallback upscale (Lanczos + sharpening): Real-ESRGAN was not found, so this is softer than a real 4K upscale. See docs/SETUP.md to install it.</div>}
@@ -207,6 +227,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                 streak {e.params.streak}: each particle gets a fading tail of {e.params.streak} × its speed per frame</div> : null}
               {e.type === "glass_reflection" && <div className="text-xs text-white/50">
                 static mirror image of the room on the glass, drawn on top of everything (pan layers, snow); blur radius {e.params?.radius ?? 0.025} of the width, opacity {e.params?.opacity ?? 0.1}</div>}
+              {e.type === "video_overlay" && <FootageScan p={p} e={e} set={(params) => setFx(i, { params })} reload={reload} />}
               {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
@@ -318,6 +339,26 @@ function PanStripImport({ p, reload }: { p: any; reload: () => void }) {
   );
 }
 
+function FootageScan({ p, e, set, reload }: { p: any; e: any; set: (params: any) => void; reload: () => void }) {
+  const clip = p.assets.find((a: any) => a.id === e.params?.asset_id);
+  if (!clip) return null;
+  const sc = clip.meta?.scan;
+  const trim = e.params?.trim;
+  const inTrim = (sc?.glitches ?? []).filter((g: any) => !trim || (g.end_s > trim[0] && g.start_s < trim[1]));
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+      {!sc ? <span className="text-white/50">not scanned for flashes yet</span>
+        : inTrim.length ? <><Badge tone="warn">{inTrim.length} flash/glitch{inTrim.length > 1 ? "es" : ""}</Badge>
+          <span className="text-amber-200">{inTrim.map((g: any) => `${g.kind} at ${g.start_s.toFixed(2)} s${g.ratio ? ` (${g.ratio}x)` : ""}`).join(", ")}</span>
+          {sc.clean_trim && <Btn title="Use only the longest stretch without flashes (sets trim)"
+            onClick={() => set({ ...e.params, trim: sc.clean_trim })}>Use clean part {sc.clean_trim[0]}–{sc.clean_trim[1]} s</Btn>}</>
+        : <Badge tone="ok">no flashes{trim ? " in the used part" : ""}</Badge>}
+      {trim && <span className="text-white/50">trim {trim[0]}–{trim[1]} s</span>}
+      <Btn onClick={() => api.post(`/projects/${p.id}/video/${clip.id}/scan`).then(reload)}>Scan for flashes</Btn>
+    </div>
+  );
+}
+
 function FootageImport({ p, reload }: { p: any; reload: () => void }) {
   const masks = Object.keys(p.data.animation.masks ?? {});
   const [f, setF] = useState<File | null>(null);
@@ -339,6 +380,8 @@ function FootageImport({ p, reload }: { p: any; reload: () => void }) {
           const fd = new FormData(); fd.append("file", f!); fd.append("mask", mask); fd.append("license", JSON.stringify({ ...lic, title: f!.name, source: lic.source_url }));
           const r = await api.post(`/projects/${p.id}/video/import`, fd);
           if (!r.evaluation.ok) alert("Imported, but publication is blocked until rights are clear: " + r.evaluation.issues.join("; "));
+          if (r.scan?.glitches?.length) alert(`This clip has ${r.scan.glitches.length} flash/glitch(es): ` + r.scan.glitches.map((g: any) => `${g.kind} at ${g.start_s} s`).join(", ")
+            + `. Use "Use clean part" on the overlay to trim around them.`);
           reload();
         }}>Import & add overlay</Btn></div>
       </div>
@@ -363,6 +406,10 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
       <select aria-label="Add layer" className={inputCls} onChange={(e) => { if (e.target.value) put([...audio.layers, { id: `${e.target.value}_${audio.layers.length}`, type: e.target.value, gain_db: -18, seed: audio.layers.length + 11, params: {} }]); e.target.value = ""; }}>
         <option value="">+ add layer</option>{LAYER_TYPES.map((x) => <option key={x}>{x}</option>)}</select>
       <label className="text-xs">profile <select className={inputCls} value={audio.profile} onChange={(e) => put(audio.layers, { profile: e.target.value })}><option>sleep</option><option>focus</option></select></label>
+      <Btn title="Set each layer's pan so it averages to the middle, measured on the stems of the last preview build"
+        onClick={async () => { const r = await api.post(`/projects/${p.id}/audio/auto-centre`);
+          alert(r.changes.length ? r.changes.map((c: any) => `${c.layer}: ${c.measured_db > 0 ? "leaned left" : "leaned right"} ${Math.abs(c.measured_db).toFixed(1)} dB, pan ${c.pan_before} → ${c.pan_after}`).join("\n") : "All layers are already centred.");
+          reload(); }}>Auto centre</Btn>
       <label className="text-xs">mix seed <input className={`${inputCls} w-16`} type="number" defaultValue={audio.seed} onBlur={(e) => put(audio.layers, { seed: +e.target.value })} /></label></>}>
       <div className="overflow-x-auto"><table>
         <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
@@ -456,6 +503,8 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
       <ReviewPromptButton pid={p.id} />
       <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
         onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
+      <Btn title="One whole loop at half resolution with every effect and the sound: good enough to judge the look; not approvable"
+        onClick={() => api.post(`/projects/${p.id}/quick-preview`, { full_loop: true }).then(reload)}>Fast preview (half res, one loop)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual", "audio"] }).then(reload)}>Build preview ({p.data.render.loop_seconds} s, one loop)</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["audio"] }).then(reload)}>Rebuild audio only</Btn>
       <Btn onClick={() => api.post(`/projects/${p.id}/preview`, { parts: ["visual"] }).then(reload)}>Rebuild visuals only</Btn>
@@ -463,7 +512,7 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
       {p.state === "PREVIEW_READY" && <Btn kind="primary" disabled={qaBlocks}
         title={qaBlocks ? "Fix the blocking QA checks first (see the QA table)" : undefined}
         onClick={() => api.post(`/projects/${p.id}/preview/approve`).then(reload)}>Approve preview</Btn>}</>}>
-      {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">Quick check (10 s, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
+      {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">{(quick.duration_s ?? 10) > 10 ? `Fast preview (${quick.duration_s} s` : "Quick check (10 s"}, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
         <video key={quick.id} controls loop className="w-full max-w-xl rounded" src={file(quick.path, quick.id)} /></div>}
       {prev ? <div className="grid gap-3 lg:grid-cols-3">
         <video key={prev.id} controls loop className="w-full rounded lg:col-span-2" src={file(prev.path, prev.id)} />

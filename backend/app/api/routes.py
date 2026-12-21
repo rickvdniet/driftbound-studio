@@ -434,17 +434,39 @@ async def import_video(pid: str, file: UploadFile = File(...), license: str = Fo
     if dur < 4:
         out.unlink(missing_ok=True)
         raise HTTPException(400, "Clip too short; use at least 5 seconds (10–30 s works best)")
+    from app.media import footage
+    try:
+        sc = footage.scan(out)
+    except Exception as e:  # noqa: BLE001  the scan is a helper; a clip it can't read still imports
+        sc = {"error": str(e)[:200]}
     a = wsp.register(db, out, kind="video_clip", project_id=pid, role="selected", provider="licensed_import", duration_s=dur,
                      width=v.get("width"), height=v.get("height"), codec=v.get("codec_name"),
                      license={**lic, "imported_at": datetime.now(timezone.utc).isoformat()}, commercial_ok=ev["commercial"],
-                     meta={"evaluation": ev})
+                     meta={"evaluation": ev, "scan": sc})
     anim = dict(p.data["animation"])
     anim["effects"] = anim.get("effects", []) + [{
         "type": "video_overlay", "id": f"footage_{a.id}", "mask": mask or None, "seed": a.id,
         "params": {"path": a.path, "asset_id": a.id, "blend": "screen", "opacity": 1.0, "suppress": 0.6,
-                   "black_point": 0.06, "brightness": 1.0, "crossfade_s": 1.0}}]
+                   "black_point": 0.06, "brightness": 1.0, "crossfade_s": 1.0, "fps_mode": "blend"}}]
     pipeline.update_config(db, p, animation=anim)
-    return {"asset": ser(a), "evaluation": ev}
+    return {"asset": ser(a), "evaluation": ev, "scan": sc}
+
+
+@api.post("/projects/{pid}/video/{aid}/scan")
+def scan_video(pid: str, aid: int, db: Session = DB):
+    """(Re)scan an imported clip for flashes and glitches; the result is stored on the clip asset."""
+    from app.media import footage
+    project_or_404(db, pid)
+    a = db.get(Asset, aid)
+    if not a or a.project_id != pid or a.kind != "video_clip":
+        raise HTTPException(404, "clip not found in this project")
+    try:
+        sc = footage.scan(wsp.resolve(a.path))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"cannot scan this clip: {str(e)[:200]}")
+    a.meta = {**(a.meta or {}), "scan": sc}
+    db.commit()
+    return sc
 
 
 def strip_seam_check(img) -> dict:
@@ -545,7 +567,7 @@ SAMPLE_MAX_S = 30.0
 @api.post("/projects/{pid}/audio/sample-import")
 async def import_sample(pid: str, file: UploadFile = File(...), license: str = Form(...), name: str = Form(""),
                         layer_id: str = Form("occasional"), link: str = Form(""), weight: float = Form(1.0),
-                        db: Session = DB):
+                        position: str = Form(""), db: Session = DB):
     """Short licensed one-shot (page turn, log pop, creak) → asset with provenance, added to an 'occasional
     sounds' (sparse) layer. link: a scene event schedule, so the sound plays when its visible cause happens."""
     from app.licensing.licenses import evaluate
@@ -571,6 +593,9 @@ async def import_sample(pid: str, file: UploadFile = File(...), license: str = F
     smp = {"path": str(out), "name": (name or out.stem)[:40], "weight": float(weight), "asset_id": a.id}
     if link.strip():
         smp["link"] = link.strip()
+    pos = position.strip() or (pipeline.linked_source_mask(p, link.strip()) if link.strip() else None)
+    if pos:  # left-right placement follows where the source is in the picture (e.g. a log pop at the hearth)
+        smp["position"] = pos
     audio = dict(p.data["audio"])
     layers = [dict(l) for l in audio.get("layers", [])]
     lid = wsp.safe_filename(layer_id)
@@ -587,6 +612,17 @@ async def import_sample(pid: str, file: UploadFile = File(...), license: str = F
     return {"asset": ser(a), "evaluation": ev, "layer_id": lid}
 
 
+@api.post("/projects/{pid}/images/{aid}/inpaint")
+def inpaint_image(pid: str, aid: int, body: dict, db: Session = DB):
+    """Redo a masked area with the local ComfyUI: {mask: <mask name> or {polygons: ...}, prompt, negative?, seed?}.
+    Makes a new image candidate; the original stays."""
+    project_or_404(db, pid)
+    if not str(body.get("prompt") or "").strip() or not body.get("mask"):
+        raise HTTPException(400, "Choose a mask and describe what should be there")
+    return _job(db, "inpaint_image", pid, {"asset_id": aid, "mask": body["mask"], "prompt": body["prompt"],
+                                           "negative": body.get("negative", ""), "seed": body.get("seed")})
+
+
 @api.post("/projects/{pid}/images/{aid}/upscale")
 def upscale_image(pid: str, aid: int, body: dict, db: Session = DB):
     project_or_404(db, pid)
@@ -594,11 +630,26 @@ def upscale_image(pid: str, aid: int, body: dict, db: Session = DB):
 
 
 @api.post("/projects/{pid}/quick-preview")
-def quick_preview(pid: str, db: Session = DB):
+def quick_preview(pid: str, body: dict | None = None, db: Session = DB):
+    """Quick check (10 s) or, with {"full_loop": true}, a fast preview of one whole loop; both at half resolution,
+    with every effect and the sound. Neither changes state or approvals."""
     p = project_or_404(db, pid)
     if not p.data.get("approved_image_asset_id"):
         raise HTTPException(400, "Approve an image first")
-    return _job(db, "quick_preview", pid, {"seconds": 10})
+    secs = float(p.data["render"]["loop_seconds"]) if (body or {}).get("full_loop") else 10
+    return _job(db, "quick_preview", pid, {"seconds": secs})
+
+
+@api.post("/projects/{pid}/audio/auto-centre")
+def audio_auto_centre(pid: str, db: Session = DB):
+    """Set each layer's pan so its sound averages to the middle, measured on the stems of the last preview build.
+    Changes the audio config (an approved preview then needs a rebuild, as with any audio change)."""
+    p = project_or_404(db, pid)
+    try:
+        changes = pipeline.auto_centre(db, p)
+    except pipeline.StageError as e:
+        err(e)
+    return {"changes": changes}
 
 
 @api.get("/upscaler")

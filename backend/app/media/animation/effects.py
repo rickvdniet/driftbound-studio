@@ -77,6 +77,36 @@ LENGTH_PARAMS = {
 }
 
 
+def nonzero_box(a: np.ndarray, pad: int = 0):
+    """(x0, y0, x1, y1) of the pixels of a 2-D array that are not zero (+ pad, clipped), or None if all zero."""
+    rows, cols = np.flatnonzero(a.any(axis=1)), np.flatnonzero(a.any(axis=0))
+    if not len(rows):
+        return None
+    h, w = a.shape
+    return (max(0, int(cols[0]) - pad), max(0, int(rows[0]) - pad), min(w, int(cols[-1]) + 1 + pad), min(h, int(rows[-1]) + 1 + pad))
+
+
+def blend_into(region: np.ndarray, layer: np.ndarray, color: np.ndarray, occlusion: float = 0.15, tile: int = 64) -> np.ndarray:
+    """region * (1 - layer * occlusion) + layer * color, per channel (same arithmetic as the broadcast form, but
+    without the slow (h, w, 1) x (h, w, 3) broadcast), and only in tiles where the layer has anything: where it is
+    0 the result is the region itself, bit for bit."""
+    h, w = layer.shape
+    ty, tx = -(-h // tile), -(-w // tile)
+    pad = np.zeros((ty * tile, tx * tile), bool)
+    pad[:h, :w] = layer != 0
+    occ = pad.reshape(ty, tile, tx, tile).any(axis=(1, 3))
+    out = region.copy()
+    for i, j in zip(*np.nonzero(occ)):
+        y0, x0 = i * tile, j * tile
+        L = layer[y0:y0 + tile, x0:x0 + tile]
+        k = 1 - L * occlusion
+        r = region[y0:y0 + tile, x0:x0 + tile]
+        o = out[y0:y0 + tile, x0:x0 + tile]
+        for ch in range(3):
+            o[..., ch] = r[..., ch] * k + L * color[ch]
+    return out
+
+
 class Effect:
     TYPE = None
 
@@ -94,6 +124,7 @@ class Effect:
         self.mask = mask
         self.m3 = mask[..., None]
         self.rng = np.random.default_rng(seed)
+        self.seed = int(seed)
         self.base = base
         self.intensity = float(params.get("intensity", 1.0))
         self.setup()
@@ -152,12 +183,19 @@ class Particles(Effect):
         "streak": {"type": "number", "default": 0.0, "min": 0, "max": 20, "unit": "x speed per frame",
                    "description": "0 = round; > 0 stretches each particle backwards along its velocity, fading out (not for rain)"},
         "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width; omitted: px of a 1920-wide frame"},
+        "lit_by": {"type": "string", "description": "Particles only show where light falls: a mask name, or \"glow\" for "
+                                                   "the light areas of the glow effects (dust sparkling in firelight)"},
+        "lit_min": {"type": "number", "default": 0.15, "min": 0, "max": 1,
+                    "description": "With lit_by: how visible particles stay outside the light"},
     }
     NOT_SUPPORTED = ["per-particle colours", "collision with objects", "particles in front of some objects and behind others (one mask)",
                      "streaks for rain (rain has fixed-angle lines)"]
     NEEDS_MASK = False  # full frame is fine for snow over a whole outdoor scene
 
     def setup(self):
+        self.lit = None
+        if self.p.get("_mask_lit_by") is not None:
+            self._set_light(cv2.GaussianBlur(self.p["_mask_lit_by"].astype(np.float32), (0, 0), max(1.0, 0.01 * self.frame_w)))
         self.streak = max(0.0, float(self.p.get("streak", 0.0))) if self.p.get("kind", "snow") != "rain" else 0.0
         self.tail_pad = 0.0  # off-frame room for tails, so a tail never vanishes while still in view
         self._layout()
@@ -207,6 +245,15 @@ class Particles(Effect):
         self.groups = np.digitize(depth, [0.33, 0.66])  # 3 blur layers
         self.angle = np.deg2rad(float(p.get("angle", 8)))
 
+    def _set_light(self, light: np.ndarray):
+        lm = float(self.p.get("lit_min", 0.15))
+        self.lit = (lm + (1 - lm) * np.clip(light / (light.max() + 1e-6), 0, 1)).astype(np.float32)
+
+    def light_from(self, glows: list):
+        """lit_by "glow": the light areas (with spill) of the glow effects, brightest where the light is."""
+        if glows:
+            self._set_light(np.maximum.reduce([g.area * g.amount for g in glows if g.kind != "ambient"] or [glows[0].area]))
+
     def positions(self, f):
         ph = f / self.T
         travel = (self.y0 + self.k * self.span * ph) % self.span
@@ -227,18 +274,50 @@ class Particles(Effect):
         return (float(np.max(np.abs(self.wind_k * self.wspan) + self.sway * TAU * self.sway_m)) / self.T,
                 float(np.max(self.k * self.span)) / self.T)
 
+    def _box(self):
+        """Where this effect can change pixels (the mask's non-zero area), and the larger canvas the particles are
+        drawn on so the blur inside the box is exactly the full-frame blur (kernel radius 4 sigma + 2 px)."""
+        if not hasattr(self, "_boxes"):
+            box = nonzero_box(self.mask)
+            sig = ((2 * float(self.p.get("depth_blur", 1.2))) + 0.6) * self.ref
+            pad = int(np.ceil(4 * sig)) + 3
+            if box is None:
+                self._boxes = (None, None)
+                return self._boxes
+            # Canvas = everywhere a particle (with its rain line, tail or sway) can be, plus the blur kernel, so no
+            # shape is ever clipped at a canvas edge that the full frame doesn't have: identical pixels.
+            vx, vy = self.max_velocity()
+            reach = max(self.size.max(initial=0) * 2, 6 * self.ref + self.size.max(initial=0) * 10,
+                        self.streak * float(np.hypot(vx, vy))) + float(np.max(self.sway, initial=0)) + 4
+            tx0, tx1 = self.bx0 - self.xpad - reach - pad, self.bx1 + self.xpad + reach + pad
+            ty0, ty1 = self.by0 - self.margin - reach - pad, self.by1 + self.margin + reach + pad
+            ext = (max(0, min(box[0] - pad, int(tx0))), max(0, min(box[1] - pad, int(ty0))),
+                   min(self.w, max(box[2] + pad, int(np.ceil(tx1)))), min(self.h, max(box[3] + pad, int(np.ceil(ty1)))))
+            self._boxes = (box, ext)
+        return self._boxes
+
     def __call__(self, frame, f):
+        box, ext = self._box()
+        if box is None:
+            return frame
         x, y = self.positions(f)
         if self.streak > 0:
             vx, vy = self.velocities(f)
         ph = f / self.T
-        out = frame
+        ex0, ey0, ex1, ey1 = ext
+        bx0, by0, bx1, by1 = box
+        ox, oy = ex0 * 4, ey0 * 4  # draw on the extended box's canvas: whole-pixel offset in fixed point
+        out = frame.copy()
+        reg = out[by0:by1, bx0:bx1]
+        m = self.mask[by0:by1, bx0:bx1]
         for g in range(3):
             sel = self.groups == g
             if not sel.any():
                 continue
-            layer = np.zeros((self.h, self.w), np.float32)
+            layer = np.zeros((ey1 - ey0, ex1 - ex0), np.float32)
             a = self.alpha[sel] * self.intensity
+            if self.lit is not None:  # dust only sparkles where light falls on it
+                a = a * self.lit[np.clip(y[sel].astype(int), 0, self.h - 1), np.clip(x[sel].astype(int), 0, self.w - 1)]
             if self.kind == "embers":
                 a = a * (0.6 + 0.4 * np.sin(TAU * self.flick_k[sel] * ph + self.flick_ph[sel]))
                 a = a * np.clip((y[sel] - self.by0) / (self.span * 0.6), 0, 1)  # fade out while rising
@@ -247,35 +326,36 @@ class Particles(Effect):
                 if self.kind == "rain":
                     L = 6 * self.ref + si * 10
                     dx, dy = np.sin(self.angle) * L, np.cos(self.angle) * L
-                    cv2.line(layer, (int(xi * 4), int(yi * 4)), (int((xi + dx) * 4), int((yi + dy) * 4)),
+                    cv2.line(layer, (int(xi * 4) - ox, int(yi * 4) - oy), (int((xi + dx) * 4) - ox, int((yi + dy) * 4) - oy),
                              float(ai), max(1, int(si * 0.6)), cv2.LINE_AA, shift=2)
                 elif self.kind == "bubbles":
-                    cv2.circle(layer, (int(xi * 4), int(yi * 4)), int(si * 4), float(ai), 1, cv2.LINE_AA, shift=2)
+                    cv2.circle(layer, (int(xi * 4) - ox, int(yi * 4) - oy), int(si * 4), float(ai), 1, cv2.LINE_AA, shift=2)
                 elif self.streak > 0:
-                    self._tail(layer, xi, yi, si, ai, vxi, vyi)
+                    self._tail(layer, xi, yi, si, ai, vxi, vyi, ox, oy)
                 else:
-                    cv2.circle(layer, (int(xi * 4), int(yi * 4)), max(1, int(si * 2)), float(ai), -1, cv2.LINE_AA, shift=2)
+                    cv2.circle(layer, (int(xi * 4) - ox, int(yi * 4) - oy), max(1, int(si * 2)), float(ai), -1, cv2.LINE_AA, shift=2)
             blur = ((2 - g) * float(self.p.get("depth_blur", 1.2)) + 0.6) * self.ref
-            layer = cv2.GaussianBlur(layer, (0, 0), blur)
-            layer *= self.mask
-            out = out * (1 - layer[..., None] * 0.15) + layer[..., None] * self.color  # light occlusion + add
+            layer = cv2.GaussianBlur(layer, (0, 0), blur)[by0 - ey0:by1 - ey0, bx0 - ex0:bx1 - ex0]
+            layer *= m
+            reg = blend_into(reg, layer, self.color)  # light occlusion + add
+        out[by0:by1, bx0:bx1] = reg
         return out
 
 
-    def _tail(self, layer, x, y, size, alpha, vx, vy):
+    def _tail(self, layer, x, y, size, alpha, vx, vy, ox=0, oy=0):
         """Particle stretched backwards along its velocity: streak x speed px long, alpha falling to 0 at the end.
         Drawn from the tail end to the head, so the brighter part always lies on top."""
         L = self.streak * float(np.hypot(vx, vy))
         r = max(1, int(size * 2))
         if L < 0.5:
-            cv2.circle(layer, (int(x * 4), int(y * 4)), r, float(alpha), -1, cv2.LINE_AA, shift=2)
+            cv2.circle(layer, (int(x * 4) - ox, int(y * 4) - oy), r, float(alpha), -1, cv2.LINE_AA, shift=2)
             return
         ux, uy = vx / np.hypot(vx, vy), vy / np.hypot(vx, vy)
         n = int(min(24, max(2, np.ceil(L / max(size * 0.5, 0.5)))))  # steps no longer than ~half a particle
         for i in range(n, -1, -1):
             t = i / n
             px, py = x - ux * L * t, y - uy * L * t
-            cv2.circle(layer, (int(px * 4), int(py * 4)), r, float(alpha * (1 - t)), -1, cv2.LINE_AA, shift=2)
+            cv2.circle(layer, (int(px * 4) - ox, int(py * 4) - oy), r, float(alpha * (1 - t)), -1, cv2.LINE_AA, shift=2)
 
 
 class Stars(Effect):
@@ -354,11 +434,18 @@ class Fog(Effect):
         self.clouds = self.p.get("kind", "fog") == "clouds"
 
     def __call__(self, frame, f):
-        n = flow_sample(self.field, f, self.T, self.vx, self.vy, (self.w, self.h))
+        if not hasattr(self, "box"):
+            self.box = nonzero_box(self.mask)
+        if self.box is None:
+            return frame
+        x0, y0, x1, y1 = self.box
+        n = flow_sample(self.field, f, self.T, self.vx, self.vy, (self.w, self.h))[y0:y1, x0:x1]
         lo, hi = (0.45, 0.8) if self.clouds else (0.2, 0.9)
         a = np.clip((n - lo) / (hi - lo), 0, 1)
-        a = a * a * (3 - 2 * a) * self.density * self.intensity * self.mask
-        return frame * (1 - a[..., None]) + self.color * a[..., None]
+        a = a * a * (3 - 2 * a) * self.density * self.intensity * self.mask[y0:y1, x0:x1]
+        out = frame.copy()
+        out[y0:y1, x0:x1] = frame[y0:y1, x0:x1] * (1 - a[..., None]) + self.color * a[..., None]
+        return out
 
 
 class Glow(Effect):
@@ -381,6 +468,10 @@ class Glow(Effect):
         "bump": {"type": "number", "default": 0.6, "min": 0, "max": 3,
                  "description": "Extra brightness at each linked event, relative to amount"},
         "bump_fade_s": {"type": "number", "default": 0.35, "min": 0.02, "max": 5, "unit": "s"},
+        "follows": {"type": "string", "description": "Id of a footage overlay (e.g. \"footage_12\"): the glow brightens "
+                                                    "and dims with the clip's real brightness instead of its own flicker"},
+        "follow_smooth_s": {"type": "number", "default": 0.15, "min": 0, "max": 5, "unit": "s",
+                            "description": "Smoothing of the followed brightness (light reacts a little softer than the flame)"},
     }
     NOT_SUPPORTED = ["moving light sources", "shadows", "colour temperature shifts over time"]
     NEEDS_MASK = True
@@ -421,6 +512,18 @@ class Glow(Effect):
                 times.append(e["t"])
         return sorted(times), np.minimum(bumps, 1.5).astype(np.float32)
 
+    def follow(self, overlay):
+        """Take the flicker from a footage overlay's brightness (circularly smoothed, normalised to [-1, 1]).
+        Linked event bumps (crackles) still add on top."""
+        lum = overlay.luminance_curve().astype(np.float64)
+        k = int(round(float(self.p.get("follow_smooth_s", 0.15)) * self.fps))
+        if k > 1:  # circular moving average: stays periodic in the loop
+            lum = np.real(np.fft.ifft(np.fft.fft(lum) * np.fft.fft(np.r_[np.ones(k), np.zeros(len(lum) - k)] / k)))
+            lum = np.roll(lum, -(k // 2))
+        sig = lum - lum.mean()
+        self.sig = (sig / (np.abs(sig).max() + 1e-9)).astype(np.float32)
+        self.followed = overlay.cfg.get("id")
+
     def bump_onsets(self, thr: float = 0.25) -> list[int]:
         """Frames where a linked bump starts, read from the drawn curve (a rise may span two frames)."""
         if self.bumps is None:
@@ -432,10 +535,24 @@ class Glow(Effect):
         s = self.sig[f % self.T] * self.amount * self.intensity
         if self.bumps is not None:
             s = s + self.bumps[f % self.T] * float(self.p.get("bump", 0.6)) * self.amount * self.intensity
-        a = (s * self.area)[..., None]
+        if not hasattr(self, "box"):
+            self.box = nonzero_box(self.area)
+        if self.box is None:
+            return frame
+        x0, y0, x1, y1 = self.box  # outside its light area a glow changes nothing (a = 0 there)
+        a = (s * self.area[y0:y1, x0:x1])[..., None]
+        reg = frame[y0:y1, x0:x1]
+        out = frame.copy()
+        a = a[..., 0]
+        o = out[y0:y1, x0:x1]
         if self.kind == "ambient":
-            return frame * (1 + a)
-        return frame * (1 + a) + np.maximum(a, 0) * self.color * 0.35
+            for ch in range(3):  # per channel: same arithmetic as reg * (1 + a[..., None]), without the slow broadcast
+                o[..., ch] = reg[..., ch] * (1 + a)
+        else:
+            ap = np.maximum(a, 0)
+            for ch in range(3):
+                o[..., ch] = reg[..., ch] * (1 + a) + ap * self.color[ch] * 0.35
+        return out
 
 
 class Caustics(Effect):
@@ -573,16 +690,254 @@ class WindowDroplets(Effect):
         self.sr = self.rng.uniform(2.5, 4.5, k) * self.ref
 
     def __call__(self, frame, f):
-        lensed = cv2.remap(frame, self.mx, self.my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-        out = frame * (1 - self.m3) + lensed * self.m3 + (self.hl * self.mask)[..., None]
-        slide = np.zeros((self.h, self.w), np.float32)
+        if not hasattr(self, "box"):
+            self.box = nonzero_box(self.mask)
+            pad = int(np.ceil(4 * self.ref)) + 3
+            b = self.box
+            self.ext = None if b is None else (max(0, b[0] - pad), max(0, b[1] - pad), min(self.w, b[2] + pad), min(self.h, b[3] + pad))
+        if self.box is None:
+            return frame
+        # Outside the mask nothing changes; inside, the same arithmetic as on the full frame.
+        x0, y0, x1, y1 = self.box
+        ex0, ey0, ex1, ey1 = self.ext
+        m3 = self.m3[y0:y1, x0:x1]
+        lensed = cv2.remap(frame, self.mx[y0:y1, x0:x1], self.my[y0:y1, x0:x1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        reg = frame[y0:y1, x0:x1] * (1 - m3) + lensed * m3 + (self.hl[y0:y1, x0:x1] * self.mask[y0:y1, x0:x1])[..., None]
+        slide = np.zeros((ey1 - ey0, ex1 - ex0), np.float32)
         ph = f / self.T
-        for x, y0, k, r in zip(self.sx, self.sy0, self.sk, self.sr):
-            y = (y0 + k * self.h * ph) % self.h
-            cv2.ellipse(slide, (int(x * 4), int(y * 4)), (int(r * 4), int(r * 5)), 0, 0, 360, 0.25, -1, cv2.LINE_AA, shift=2)
-            cv2.line(slide, (int(x * 4), int((y - 40 * self.ref) * 4)), (int(x * 4), int(y * 4)), 0.06, 2, cv2.LINE_AA, shift=2)
-        slide = cv2.GaussianBlur(slide, (0, 0), 1.0 * self.ref) * self.mask
-        return out + slide[..., None] * self.intensity
+        ox, oy = ex0 * 4, ey0 * 4
+        for x, y0_, k, r in zip(self.sx, self.sy0, self.sk, self.sr):
+            y = (y0_ + k * self.h * ph) % self.h
+            cv2.ellipse(slide, (int(x * 4) - ox, int(y * 4) - oy), (int(r * 4), int(r * 5)), 0, 0, 360, 0.25, -1, cv2.LINE_AA, shift=2)
+            cv2.line(slide, (int(x * 4) - ox, int((y - 40 * self.ref) * 4) - oy), (int(x * 4) - ox, int(y * 4) - oy), 0.06, 2, cv2.LINE_AA, shift=2)
+        slide = cv2.GaussianBlur(slide, (0, 0), 1.0 * self.ref)[y0 - ey0:y1 - ey0, x0 - ex0:x1 - ex0] * self.mask[y0:y1, x0:x1]
+        out = frame.copy()
+        out[y0:y1, x0:x1] = reg + slide[..., None] * self.intensity
+        return out
+
+
+class WindowDrops(Effect):
+    """Water drops on window glass with a life cycle: drops form at random places, slowly grow, some trickle a
+    short way down on a slightly wobbly path (absorbing drops they touch) leaving a thin wet trail, then fade.
+    Each drop shows a blurred, shifted and inverted copy of what is behind it (like a small lens), not a dot.
+
+    Seamless by construction: every drop has a birth time and lifetime inside the loop and its state is a
+    function of its circular age, so frame T equals frame 0. Calm by design: slow growth, slow slides.
+    params: drops_per_minute, lifetime_s [min, max], slide_chance, slide_speed [min, max] (frac of frame width
+            per s), slide_distance [min, max] (frac of width), trail_length (frac of width), trail_fade_s,
+            size [min, max] (drop radius, frac of width), refraction (0..1), highlight (0..1)
+    """
+    TYPE = "window_drops"
+
+    PARAMS = {
+        "drops_per_minute": {"type": "number", "default": 60, "min": 0, "max": 2000,
+                             "description": "New drops forming per minute (inside the mask)"},
+        "lifetime_s": {"type": "range", "default": [12.0, 40.0], "min": 1, "unit": "s",
+                       "description": "How long a drop lives, from forming to fading [min, max]"},
+        "slide_chance": {"type": "number", "default": 0.3, "min": 0, "max": 1,
+                         "description": "Share of drops that trickle down once they are big enough"},
+        "slide_speed": {"type": "range", "default": [0.004, 0.012], "min": 0, "unit": "frac/s",
+                        "description": "Trickle speed, fraction of the frame width per second"},
+        "slide_distance": {"type": "range", "default": [0.02, 0.07], "min": 0, "unit": "frac",
+                           "description": "How far a drop trickles, fraction of the frame width"},
+        "trail_length": {"type": "number", "default": 0.05, "min": 0, "max": 1, "unit": "frac",
+                         "description": "Longest wet trail behind a trickling drop, fraction of the frame width"},
+        "trail_fade_s": {"type": "number", "default": 6.0, "min": 0.1, "max": 120, "unit": "s",
+                         "description": "How long a trail stays visible"},
+        "size": {"type": "range", "default": [0.0015, 0.0045], "min": 0, "max": 0.05, "unit": "frac",
+                 "description": "Drop radius [min, max], fraction of the frame width"},
+        "refraction": {"type": "number", "default": 0.7, "min": 0, "max": 1,
+                       "description": "How strongly a drop bends the view behind it (0 = clear glass dots)"},
+        "highlight": {"type": "number", "default": 0.35, "min": 0, "max": 1, "description": "Small bright glint on each drop"},
+    }
+    NOT_SUPPORTED = ["drops merging with each other while standing still (only a trickling drop absorbs others)",
+                     "rain splashes", "fog/condensation on the glass"]
+    NEEDS_MASK = True
+
+    def setup(self):
+        p, w, h = self.p, self.w, self.h
+        self.secs = self.T / self.fps
+        ys, xs = np.nonzero(self.mask > 0.5)
+        self.roi = None
+        self.drops = []
+        if not len(xs):
+            return
+        pad = int(np.ceil(0.02 * self.frame_w))
+        self.roi = (max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad),
+                    min(w, int(xs.max()) + 1 + pad), min(h, int(ys.max()) + 1 + pad))
+        W = self.frame_w
+        n = int(round(float(p.get("drops_per_minute", 60)) * self.secs / 60))
+        lmin, lmax = (float(v) for v in p.get("lifetime_s", [12.0, 40.0]))
+        lmax = min(lmax, 0.95 * self.secs)
+        lmin = min(lmin, lmax)
+        smin, smax = (float(v) * W for v in p.get("size", [0.0015, 0.0045]))
+        vmin, vmax = (float(v) * W for v in p.get("slide_speed", [0.004, 0.012]))
+        dmin, dmax = (float(v) * W for v in p.get("slide_distance", [0.02, 0.07]))
+        chance = float(p.get("slide_chance", 0.3))
+        rng = self.rng
+        pick = rng.integers(0, len(xs), n)
+        births = (np.arange(n) + rng.uniform(0, 1, n)) / max(n, 1) * self.secs  # spread over the loop
+        rng.shuffle(births)
+        for i in range(n):
+            r = float(rng.uniform(smin, smax))
+            life = float(rng.uniform(lmin, lmax))
+            d = {"x": float(xs[pick[i]]), "y": float(ys[pick[i]]), "r": r, "birth": float(births[i]), "life": life,
+                 "grow": float(rng.uniform(0.3, 0.5)), "slide": False, "end": life, "merged": [],
+                 "hl": float(rng.uniform(0.6, 1.0))}
+            if rng.uniform() < chance and vmax > 0 and dmax > 0:
+                v = float(rng.uniform(vmin, vmax)) * (0.7 + 0.6 * (r - smin) / max(smax - smin, 1e-6))  # big drops faster
+                dist = float(rng.uniform(dmin, dmax))
+                ts = life * float(rng.uniform(0.35, 0.55))
+                dur = dist / max(v, 1e-6)
+                if ts + dur < life * 0.85:  # the slide must end before the drop fades
+                    d.update(slide=True, ts=ts, dur=dur, dist=dist, wob_a=float(rng.uniform(0.15, 0.45)) * r,
+                             wob_l=float(rng.uniform(8, 16)) * r, wob_ph=float(rng.uniform(0, TAU)),
+                             lean=float(rng.uniform(-0.15, 0.15)))
+            self.drops.append(d)
+        self._merge()
+        self.refr = float(p.get("refraction", 0.7))
+        self.hl = float(p.get("highlight", 0.35))
+        self.trail_len = float(p.get("trail_length", 0.05)) * W
+        self.trail_fade = float(p.get("trail_fade_s", 6.0))
+        self.glint = None  # (frame, map over roi): lightning reads it for a highlight on the drops
+
+    # ---- motion of one drop as a function of its age (s); all closed-form, so the loop is exact
+    def _slid(self, d, age):
+        if not d["slide"] or age <= d["ts"]:
+            return 0.0
+        u = min(1.0, (age - d["ts"]) / d["dur"])
+        return d["dist"] * (u * u * (3 - 2 * u))  # eases in and out: calm, no sudden jumps
+
+    def _pos(self, d, s):
+        """(x, y) after sliding s px."""
+        if s <= 0:
+            return d["x"], d["y"]
+        x = d["x"] + d["wob_a"] * (np.sin(TAU * s / d["wob_l"] + d["wob_ph"]) - np.sin(d["wob_ph"])) + d["lean"] * s
+        return float(x), d["y"] + s
+
+    def _age(self, d, t):
+        return (t - d["birth"]) % self.secs
+
+    def _merge(self):
+        """A trickling drop absorbs the standing drops on its path: they vanish, it grows (area adds up)."""
+        for d in self.drops:
+            if not d["slide"]:
+                continue
+            for o in self.drops:
+                if o.get("absorbed_by") is not None or o is d:
+                    continue
+                dy = o["y"] - d["y"]
+                if not 0 < dy < d["dist"]:
+                    continue
+                # when does d reach o's height? invert the eased slide numerically (monotonic)
+                lo, hi = d["ts"], d["ts"] + d["dur"]
+                for _ in range(30):
+                    mid = (lo + hi) / 2
+                    lo, hi = (mid, hi) if self._slid(d, mid) < dy else (lo, mid)
+                x, _ = self._pos(d, dy)
+                if abs(x - o["x"]) > d["r"] + o["r"]:
+                    continue
+                tp = (d["birth"] + hi) % self.secs
+                ao = (tp - o["birth"]) % self.secs
+                if ao < o["life"] * o["grow"] * 0.5 or ao >= o["end"]:
+                    continue  # not there (yet / anymore) when d passes
+                o["end"] = ao
+                o["absorbed_by"] = id(d)
+                d["merged"].append((hi, o["r"]))
+
+    def _radius(self, d, age):
+        g = min(1.0, age / max(d["life"] * d["grow"], 1e-3))
+        r = d["r"] * (0.35 + 0.65 * np.sqrt(g))  # forms small, grows slowly
+        area = r * r + sum(ro * ro for at, ro in d["merged"] if age >= at)
+        return float(np.sqrt(area))
+
+    def _alpha(self, d, age):
+        if age >= d["end"]:
+            return 0.0
+        fade_in = min(1.0, age / max(0.08 * d["life"], 0.3))
+        if d.get("absorbed_by") is not None:
+            return fade_in * min(1.0, (d["end"] - age) / 0.15)  # swallowed quickly when touched
+        return fade_in * min(1.0, (d["life"] - age) / max(0.2 * d["life"], 0.5))
+
+    def state(self, f):
+        """[(x, y, r, alpha, drop, age)] of the drops visible at frame f (for drawing and tests)."""
+        t = (f % self.T) / self.fps
+        out = []
+        for d in self.drops:
+            age = self._age(d, t)
+            a = self._alpha(d, age)
+            if a <= 1e-3:
+                continue
+            x, y = self._pos(d, self._slid(d, age))
+            out.append((x, y, self._radius(d, age), a, d, age))
+        return out
+
+    def __call__(self, frame, f):
+        if self.roi is None or not self.drops:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        reg = frame[y0:y1, x0:x1]
+        rh, rw = reg.shape[:2]
+        # what the drops show: a blurred copy of the scene behind the glass (blurred at quarter size: cheap)
+        k = 4
+        small = cv2.resize(reg, (max(2, rw // k), max(2, rh // k)), interpolation=cv2.INTER_AREA)
+        blur = cv2.resize(cv2.GaussianBlur(small, (0, 0), 1.2 + 0.0015 * self.frame_w / k),
+                          (rw, rh), interpolation=cv2.INTER_LINEAR)
+        gx, gy = np.meshgrid(np.arange(rw, dtype=np.float32), np.arange(rh, dtype=np.float32))
+        mx, my = gx.copy(), gy.copy()
+        cov = np.zeros((rh, rw), np.float32)
+        rim = np.zeros((rh, rw), np.float32)
+        spec = np.zeros((rh, rw), np.float32)
+        trail = np.zeros((rh, rw), np.float32)
+        t = (f % self.T) / self.fps
+        for x, y, r, a, d, age in self.state(f):
+            if d["slide"] and age > d["ts"] and self.trail_len > 0:
+                s_now = self._slid(d, age)
+                pts = []
+                for s in np.linspace(max(0.0, s_now - self.trail_len), s_now, 24):
+                    # time since the drop passed this point: older parts of the trail have dried more
+                    passed = age - (d["ts"] + d["dur"] * (s / max(d["dist"], 1e-6)))
+                    px, py = self._pos(d, s)
+                    pts.append((px - x0, py - y0, max(0.0, 1 - max(passed, 0) / self.trail_fade)))
+                for (ax, ay, aa), (bx, by, ba) in zip(pts[:-1], pts[1:]):
+                    v = 0.55 * a * min(aa, ba)
+                    if v > 0.01:
+                        cv2.line(trail, (int(ax * 4), int(ay * 4)), (int(bx * 4), int(by * 4)), float(v),
+                                 max(1, int(r * 0.45)), cv2.LINE_AA, shift=2)
+            el = 1.0 + 0.25 * (d["slide"] and d["ts"] < age < d["ts"] + d["dur"])  # elongated while moving
+            R = int(np.ceil(r * el)) + 2
+            bx0, by0 = max(0, int(x) - x0 - R), max(0, int(y) - y0 - R)
+            bx1, by1 = min(rw, int(x) - x0 + R + 1), min(rh, int(y) - y0 + R + 1)
+            if bx1 <= bx0 or by1 <= by0:
+                continue
+            px, py = gx[by0:by1, bx0:bx1] - (x - x0), gy[by0:by1, bx0:bx1] - (y - y0)
+            dd = np.sqrt((px / r) ** 2 + (py / (r * el)) ** 2)
+            c = np.clip((1.0 - dd) * r * 0.9, 0, 1) * a  # soft 1 px edge
+            take = c > cov[by0:by1, bx0:bx1]
+            # lens: an inverted, smaller view of what is behind, shifted up a little
+            fac = 1 - 2 * self.refr * (0.75 + 0.25 * np.sqrt(np.clip(1 - dd * dd, 0, 1)))
+            sx = (x - x0) + px * fac
+            sy = (y - y0) + py * fac - 0.6 * r * self.refr
+            mx[by0:by1, bx0:bx1] = np.where(take, sx, mx[by0:by1, bx0:bx1])
+            my[by0:by1, bx0:bx1] = np.where(take, sy, my[by0:by1, bx0:bx1])
+            cov[by0:by1, bx0:bx1] = np.maximum(cov[by0:by1, bx0:bx1], c)
+            ring = np.clip(1 - np.abs(dd - 0.85) / 0.18, 0, 1) * a
+            rim[by0:by1, bx0:bx1] = np.maximum(rim[by0:by1, bx0:bx1], ring)
+            g = np.clip(1 - np.hypot(px + 0.35 * r, py + 0.4 * r * el) / (0.32 * r), 0, 1) * a * d["hl"]
+            spec[by0:by1, bx0:bx1] = np.maximum(spec[by0:by1, bx0:bx1], g)
+        m = self.mask[y0:y1, x0:x1]
+        cov *= m
+        trail = cv2.GaussianBlur(trail, (0, 0), 0.6) * m
+        lens = cv2.remap(blur, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        k3 = (cov * self.intensity)[..., None]
+        out_r = reg * (1 - k3) + (lens * (1 - 0.25 * rim[..., None])) * k3  # dark edge like real drops
+        tr = (trail * self.intensity)[..., None]
+        out_r = out_r * (1 - 0.5 * tr) + blur * (0.5 * tr) + 0.025 * tr  # a wet line: clearer, faintly bright
+        out_r = out_r + (spec * m * self.hl * self.intensity)[..., None]
+        self.glint = (f % self.T, (np.maximum(rim, spec) * m + 0.6 * trail).astype(np.float32))
+        out = frame.copy()
+        out[y0:y1, x0:x1] = out_r
+        return out
 
 
 def _publish_cache_file(tmp, out, tries: int = 5):
@@ -609,11 +964,15 @@ class VideoOverlay(Effect):
     """Real footage (e.g. a fire clip) blended into a masked region of the artwork.
 
     The clip is decoded once at the project fps and scaled to *cover* the mask's bounding box (never
-    stretched). It loops seamlessly: we pick a loop period P that divides the master length T and
-    crossfade the clip's tail into its head, so frame T wraps to frame 0 without a jump.
+    stretched). It loops seamlessly in one of two ways:
+    - crossfade (default): a loop period P that divides the master length T, with the clip's tail crossfaded
+      into its head, so frame T wraps to frame 0 without a jump;
+    - pingpong: forward, then backward, a whole number of round trips per loop (always seamless, no crossfade).
     params: _abs_path (set by the renderer), blend (screen|add|normal), opacity, suppress (0..1, dims
     the painted original under the clip), black_point (lifts the clip's dark background away),
-    brightness, crossfade_s, rect [x0,y0,x1,y1] (normalized; default = mask bounding box)
+    brightness, crossfade_s, rect [x0,y0,x1,y1] (normalized; default = mask bounding box),
+    crop [x0,y0,x1,y1] (part of the source clip, applied first), trim [start_s, end_s], speed,
+    loop_mode (crossfade|pingpong), fps_mode (repeat|blend: how a clip at another frame rate is converted)
     """
 
     PARAMS = {
@@ -627,8 +986,18 @@ class VideoOverlay(Effect):
         "crossfade_s": {"type": "number", "default": 1.0, "min": 0, "max": 30, "unit": "s",
                         "description": "Tail-to-head crossfade; 0 = clip already loops by itself"},
         "rect": {"type": "rect", "description": "[x0, y0, x1, y1] fractions of the frame; default: the mask's bounding box"},
+        "crop": {"type": "rect", "min": 0, "max": 1,
+                 "description": "[x0, y0, x1, y1] fractions of the SOURCE clip to use (applied before rect), e.g. to centre a flame"},
+        "trim": {"type": "range", "min": 0, "unit": "s", "description": "[start_s, end_s]: use only this part of the clip"},
+        "speed": {"type": "number", "default": 1.0, "min": 0.25, "max": 4,
+                  "description": "Playback rate (0.8 = calmer, 20% slower)"},
+        "loop_mode": {"type": "string", "enum": ["crossfade", "pingpong"], "default": "crossfade",
+                      "description": "pingpong: forward then backward, a whole number of times per loop (always seamless)"},
+        "fps_mode": {"type": "string", "enum": ["repeat", "blend"], "default": "repeat (blend for clips imported from now on)",
+                     "description": "Clip at another frame rate (25 fps in a 30 fps render): blend neighbouring frames "
+                                    "(smooth) or repeat frames (stutters)"},
     }
-    NOT_SUPPORTED = ["colour grading of the clip", "speed changes"]
+    NOT_SUPPORTED = ["colour grading of the clip", "motion-compensated frame interpolation (blend mixes neighbouring frames)"]
     NEEDS_MASK = True
 
     def setup(self):
@@ -649,33 +1018,41 @@ class VideoOverlay(Effect):
             raise ValueError("video_overlay: its rect lies entirely outside the frame")
         self.box = (vx0, vy0, vx1, vy1)
         self.crop = (vy0 - y0, vy1 - y0, vx0 - x0, vx1 - x0)
+        self.pingpong = p.get("loop_mode", "crossfade") == "pingpong"
         # crossfade_s > 0: stitch the clip's tail into its head (for ordinary clips).
         # crossfade_s == 0: "native loop" mode for clips made to loop by themselves (e.g. a 60 s overlay
         # rendered with loop-periodic motion): the clip plays unaltered, one pass per loop period.
-        X = int(round(float(p.get("crossfade_s", 1.0)) * self.fps))
+        X = 0 if self.pingpong else int(round(float(p.get("crossfade_s", 1.0)) * self.fps))
         max_s = self.T / self.fps + X / self.fps + 1  # decode up to one full loop (+ crossfade); disk-cached
         # Decoded frames live as uint8 in a disk cache (memory-mapped), never as one big float array:
         # RAM stays bounded no matter how long the clip or how large the mask box is.
         frames = self._decoded_frames(p["_abs_path"], rw, rh, max_s)
         L = len(frames)
-        if L < 2 * X + 2:
-            raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
-        # loop period P: the largest divisor of T that the clip covers (P + X <= L)
-        reps = int(np.ceil(self.T / (L - X)))
-        while self.T % reps:
-            reps += 1
-        P = self.T // reps
-        if X == 0 and P != len(frames) and L < self.T:
-            # A native loop must cover the whole loop period, or it would be cut at P and pop.
-            raise ValueError(f"crossfade_s is 0 (native loop) but the clip has {L} frames and the loop needs "
-                             f"{self.T}; render the overlay at the full loop length or use a crossfade")
-        self.frames, self.P, self.X = frames, P, X
+        self.frames, self.X = frames, X
+        if self.pingpong:
+            if L < 3:
+                raise ValueError(f"clip too short for pingpong ({L} frames)")
+            self.reps, self.P = pingpong_reps(L, self.T), self.T
+        else:
+            if L < 2 * X + 2:
+                raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
+            P = crossfade_period(L, X, self.T)
+            if X == 0 and P != len(frames) and L < self.T:
+                # A native loop must cover the whole loop period, or it would be cut at P and pop.
+                raise ValueError(f"crossfade_s is 0 (native loop) but the clip has {L} frames and the loop needs "
+                                 f"{self.T}; render the overlay at the full loop length or use a crossfade")
+            self.P = P
         self.bp = float(p.get("black_point", 0.06))
         self.brightness = float(p.get("brightness", 1.0))
         self.m = self.mask[vy0:vy1, vx0:vx1][..., None]
         self.opacity = float(p.get("opacity", 1.0)) * self.intensity
         self.suppress = float(p.get("suppress", 0.5))
         self.blend = p.get("blend", "screen")
+
+    def ffmpeg_args(self, path: str, rw: int, rh: int, max_s: float) -> tuple[list[str], str, str]:
+        """(input args, filter chain) for decoding: trim -> crop -> speed -> frame rate -> cover-fit the rect.
+        Without crop/trim/speed/fps_mode the chain is exactly the one used before these params existed."""
+        return overlay_decode_args(self.p, path, self.fps, rw, rh, max_s)
 
     def _decoded_frames(self, path: str, rw: int, rh: int, max_s: float) -> np.ndarray:
         import hashlib
@@ -685,7 +1062,8 @@ class VideoOverlay(Effect):
 
         from app.config.settings import get_settings
         st = Path(path).stat()
-        key = hashlib.sha256(f"{Path(path).resolve()}|{st.st_size}|{st.st_mtime_ns}|{self.fps}|{rw}|{rh}|{max_s:.2f}".encode()).hexdigest()[:24]
+        inp, vf, extra = self.ffmpeg_args(path, rw, rh, max_s)
+        key = hashlib.sha256(f"{Path(path).resolve()}|{st.st_size}|{st.st_mtime_ns}|{self.fps}|{rw}|{rh}|{max_s:.2f}{extra}".encode()).hexdigest()[:24]
         cache = get_settings().workspace / "cache" / "overlays"
         cache.mkdir(parents=True, exist_ok=True)
         out = cache / f"{key}_{rw}x{rh}.u8"
@@ -704,9 +1082,7 @@ class VideoOverlay(Effect):
                         old.unlink()
                 except OSError:
                     pass
-            cmd = [get_settings().ffmpeg, "-v", "error", "-i", path, "-t", f"{max_s:.2f}", "-an",
-                   "-vf", f"fps={self.fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}",
-                   "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+            cmd = [get_settings().ffmpeg, "-v", "error", *inp, "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
             import uuid
             # unique per writer: a cancelled job's leftover or a parallel frame-preview never shares this name
             tmp = out.with_name(out.name + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
@@ -724,6 +1100,9 @@ class VideoOverlay(Effect):
                 _publish_cache_file(tmp, out)
             finally:
                 proc.kill()
+                proc.wait()
+                for s in (proc.stdout, proc.stderr):
+                    s.close()  # release the pipe handles right away (a cancelled job must not hold anything)
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:  # Windows: still locked; it is cleaned up with the other stale .part files
@@ -733,13 +1112,47 @@ class VideoOverlay(Effect):
             raise ValueError("cannot decode clip: no frames")
         return np.memmap(out, dtype=np.uint8, mode="r", shape=(n, rh, rw, 3))
 
-    def _loop_frame(self, i: int) -> np.ndarray:
-        """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop."""
-        x = self.frames[i].astype(np.float32) / 255
-        if 0 < self.X and i < self.X:
-            a = ((np.arange(self.X) + 0.5) / self.X)[i:i + 1]  # 1-element float64 array: same math as the vectorized version
-            x = (x * a + self.frames[self.P + i].astype(np.float32) / 255 * (1 - a)).astype(np.float32)
+    def _frame(self, i, step: int = 1) -> np.ndarray:
+        return self.frames[i, ::step, ::step].astype(np.float32) / 255
+
+    def _at(self, pos: float, step: int = 1) -> np.ndarray:
+        """Clip frame at a fractional position: linear blend of the two neighbours."""
+        i = int(np.floor(pos))
+        a = pos - i
+        if a < 1e-4 or i + 1 >= len(self.frames):
+            return self._frame(min(i, len(self.frames) - 1), step)
+        return self._frame(i, step) * np.float32(1 - a) + self._frame(i + 1, step) * np.float32(a)
+
+    def source_pos(self, f: int) -> float:
+        """Pingpong: position in the clip (frames, fractional) at loop frame f; periodic in T."""
+        return pingpong_pos(f, self.T, self.reps, len(self.frames))
+
+    def _loop_frame(self, i: int, step: int = 1) -> np.ndarray:
+        """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop.
+        step > 1: every step-th pixel only (for measuring, e.g. the brightness a glow follows)."""
+        if self.pingpong:
+            x = self._at(self.source_pos(i), step)
+        else:
+            x = self.frames[i, ::step, ::step].astype(np.float32) / 255
+            if 0 < self.X and i < self.X:
+                a = ((np.arange(self.X) + 0.5) / self.X)[i:i + 1]  # 1-element float64 array: same math as the vectorized version
+                x = (x * a + self.frames[self.P + i, ::step, ::step].astype(np.float32) / 255 * (1 - a)).astype(np.float32)
         return np.clip((x - self.bp) / (1 - self.bp), 0, 1) * self.brightness
+
+    def luminance_curve(self) -> np.ndarray:
+        """Mean brightness of the clip as drawn (inside its mask), per loop frame: what a glow can follow."""
+        if getattr(self, "_lum", None) is None:
+            k = 4
+            cy0, cy1, cx0, cx1 = self.crop
+            m = self.m[::k, ::k, 0]
+            wsum = float(m.sum()) + 1e-6
+            vals = np.empty(self.P, np.float32)  # periodic in P; P divides T
+            for f in range(self.P):
+                fr = self._loop_frame(f, k).mean(axis=2)[cy0 // k:, cx0 // k:]
+                hh, ww = min(fr.shape[0], m.shape[0]), min(fr.shape[1], m.shape[1])
+                vals[f] = float((fr[:hh, :ww] * m[:hh, :ww]).sum()) / wsum
+            self._lum = np.resize(vals, self.T) if self.P != self.T else vals
+        return self._lum
 
     def __call__(self, frame, f):
         x0, y0, x1, y1 = self.box
@@ -756,6 +1169,52 @@ class VideoOverlay(Effect):
         out = frame.copy()
         out[y0:y1, x0:x1] = region * (1 - self.m) + mixed * self.m
         return out
+
+
+def crossfade_period(L: int, X: int, T: int) -> int:
+    """Loop period P (frames) of a crossfaded clip: the largest divisor of T with P + X <= L, so a whole number
+    of clip cycles fits the loop and the seam at T is a normal crossfade step."""
+    reps = int(np.ceil(T / max(1, L - X)))
+    while T % reps:
+        reps += 1
+    return T // reps
+
+
+def pingpong_reps(L: int, T: int) -> int:
+    """Whole forward+backward trips per loop, as close as possible to the clip's own speed."""
+    return max(1, int(round(T / (2 * (L - 1)))))
+
+
+def pingpong_pos(f: int, T: int, reps: int, L: int) -> float:
+    """Triangle wave over the clip: 0 -> L-1 -> 0, `reps` times per loop; exactly periodic in T."""
+    u = (f * reps / T) % 1.0
+    return (L - 1) * (1 - abs(1 - 2 * u))
+
+
+def overlay_decode_args(p: dict, path: str, fps: int, rw: int, rh: int, max_s: float) -> tuple[list[str], str, str]:
+    """(ffmpeg input args, -vf chain, cache-key suffix). Order: trim -> crop -> speed -> frame rate -> fit.
+    A config without the newer params gives exactly the old arguments and cache key."""
+    speed = float(p.get("speed", 1.0))
+    trim = p.get("trim")
+    inp = []
+    if trim:  # input options (source time): start at trim[0], read at most until trim[1]
+        a, b = float(trim[0]), float(trim[1])
+        if b <= a:
+            raise ValueError(f"video_overlay trim must be [start_s, end_s] with end > start (got {trim})")
+        inp += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}"]
+    inp += ["-i", path, "-t", f"{max_s:.2f}"]  # output time (after the speed change)
+    vf = []
+    if p.get("crop"):
+        x0, y0, x1, y1 = (float(v) for v in p["crop"])
+        if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+            raise ValueError(f"video_overlay crop must be [x0, y0, x1, y1] fractions of the clip, x0 < x1, y0 < y1 (got {p['crop']})")
+        vf.append(f"crop=trunc(iw*{x1 - x0:.5f}/2)*2:trunc(ih*{y1 - y0:.5f}/2)*2:trunc(iw*{x0:.5f}):trunc(ih*{y0:.5f})")
+    if speed != 1.0:
+        vf.append(f"setpts=PTS/{speed:.5f}")
+    vf.append(f"framerate=fps={fps}" if p.get("fps_mode") == "blend" else f"fps={fps}")
+    vf.append(f"scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh}")
+    extra = "".join(f"|{k}={p[k]}" for k in ("crop", "trim", "speed", "fps_mode") if p.get(k) not in (None, 1.0, "repeat"))
+    return inp, ",".join(vf), extra
 
 
 class Plume(Effect):
@@ -1303,6 +1762,16 @@ class Lightning(Effect):
         "spill": {"type": "number", "default": 0.0, "min": 0, "max": 1, "description": "Soft light on the room (0 = off)"},
         "spill_radius": {"type": "number", "default": 0.2, "min": 0.01, "max": 1, "unit": "frac",
                          "description": "How far the room light reaches from the window, fraction of the frame width"},
+        "spill_mask": {"type": "string", "description": "Mask that receives the room light (curtains, sill, floor near the "
+                                                       "window); it fades with distance from the window. Omitted: an even glow"},
+        "shape": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                  "description": "Uneven flash: brighter towards one side or the top, a new direction per flash (0 = even)"},
+        "clouds": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                   "description": "Cloud texture that lights up during a flash (0 = none)"},
+        "min_pulses": {"type": "integer", "default": 1, "min": 1, "max": 4,
+                       "description": "At least this many quick flickers per flash (2-3 = a double or triple flicker)"},
+        "glint": {"type": "number", "default": 0.0, "min": 0, "max": 2,
+                  "description": "Short highlight on the window drops and glass during a flash (0 = off)"},
     }
     NOT_SUPPORTED = ["visible lightning bolts", "shadows cast by the flash", "random flashes outside the schedule"]
     NEEDS_MASK = True
@@ -1319,15 +1788,68 @@ class Lightning(Effect):
         self.peak = float(p.get("peak", 0.92))
         area = self.mask.astype(np.float32)
         spill = float(p.get("spill", 0.0))
+        self.room = None
         if spill > 0:
             sigma = max(1.0, float(p.get("spill_radius", 0.2)) * self.frame_w)
-            room = cv2.GaussianBlur(self.mask.astype(np.float32), (0, 0), sigma)
+            if p.get("_mask_spill_mask") is not None:
+                # light from the window direction: only on the given surfaces, fading with distance from the glass
+                outside = (self.mask < 0.5).astype(np.uint8)
+                dist = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
+                room = p["_mask_spill_mask"].astype(np.float32) * np.exp(-dist / sigma)
+                room = cv2.GaussianBlur(room, (0, 0), max(1.0, 0.01 * self.frame_w))
+            else:
+                room = cv2.GaussianBlur(self.mask.astype(np.float32), (0, 0), sigma)
             room /= room.max() + 1e-6
-            area = np.maximum(area, spill * room)
+            self.room = spill * room
+            area = np.maximum(area, self.room)
         self.area = area
         ys, xs = np.nonzero(area > 1e-3)
         self.roi = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1) if len(xs) else None
+        mp = int(p.get("min_pulses", 1))
+        if mp > 1:  # extra quick flickers (visual only: the schedule and the thunder stay the same)
+            evs = []
+            for e in self.events:
+                pulses, r = list(e["pulses"]), np.random.default_rng([int(self.seed), e["k"], 811])
+                while len(pulses) < mp:
+                    pulses.append((round(pulses[-1][0] + float(r.uniform(0.08, 0.2)), 4), round(float(r.uniform(0.45, 0.85)), 4)))
+                evs.append({**e, "pulses": pulses})
+            self.events = evs
         self.curve = self.levels(np.arange(self.T) / self.fps).astype(np.float32)
+        self.shape_amt, self.clouds = float(p.get("shape", 0.0)), float(p.get("clouds", 0.0))
+        self.glint_amt = float(p.get("glint", 0.0))
+        self.glass = []  # window drops / droplets the flash glints on (set by build_effects)
+        self.shaped = None
+        if (self.shape_amt > 0 or self.clouds > 0) and self.roi is not None:
+            self._shape_maps()
+
+    def _shape_maps(self):
+        """Per flash: a brightness map over the window (tilted towards a random side, optional cloud texture),
+        and its own level curve, so each flash lights the sky differently."""
+        x0, y0, x1, y1 = self.roi
+        ys, xs = np.nonzero(self.mask > 0.5)
+        cx, cy = (xs.mean(), ys.mean()) if len(xs) else ((x0 + x1) / 2, (y0 + y1) / 2)
+        R = max(x1 - x0, y1 - y0) / 2 + 1
+        gy, gx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        t = np.arange(self.T) / self.fps
+        from app.media.events import circ
+        self.shaped = []
+        for e in self.events:
+            r = np.random.default_rng([int(self.seed), e["k"], 977])
+            th = float(r.uniform(-np.pi, 0))  # towards a side or the top (lightning is above the horizon)
+            u = ((gx - cx) * np.cos(th) + (gy - cy) * np.sin(th)) / R
+            g = (1 - self.shape_amt) + self.shape_amt * np.clip(0.5 + 0.5 * u, 0, 1) ** 1.5
+            if self.clouds > 0:
+                hn, wn = max(8, (y1 - y0) // 8), max(8, (x1 - x0) // 8)
+                n = cv2.resize(tileable_noise(hn, wn, 3.0, r, octaves=4), (x1 - x0, y1 - y0), interpolation=cv2.INTER_CUBIC)
+                g = g * ((1 - self.clouds) + self.clouds * np.clip(0.25 + 1.5 * n, 0, 1.6))
+            g = g / (g.max() + 1e-6)
+            win = self.mask[y0:y1, x0:x1] * g
+            room = self.room[y0:y1, x0:x1] if self.room is not None else 0
+            lv = np.zeros(self.T)
+            dt = circ(t, e["t"], self.secs)
+            for off, st in e["pulses"]:
+                lv = np.maximum(lv, e["strength"] * st * self._pulse(dt - off))
+            self.shaped.append((np.clip(lv, 0, 1).astype(np.float32), np.maximum(win, room).astype(np.float32)))
 
     def _pulse(self, dt):
         up = np.clip(dt / self.rise, 0, 1)
@@ -1363,13 +1885,41 @@ class Lightning(Effect):
             return frame
         x0, y0, x1, y1 = self.roi
         reg = frame[y0:y1, x0:x1]
-        a = (self.area[y0:y1, x0:x1] * lv * self.amount)[..., None]
+        if self.shaped is None:
+            a = (self.area[y0:y1, x0:x1] * lv * self.amount)[..., None]
+        else:  # each flash with its own uneven brightness over the sky
+            fi = f % self.T
+            a = np.zeros((y1 - y0, x1 - x0), np.float32)
+            for cv_, mp in self.shaped:
+                if cv_[fi] > 1e-4:
+                    a = np.maximum(a, mp * cv_[fi])
+            a = (a * self.amount)[..., None]
         lit = 1 - (1 - reg) * (1 - self.color * a)  # screen towards the flash colour
+        if self.glint_amt > 0:
+            lit = lit + self._glint(f, lv)[..., None] * self.color
         knee = self.peak - 0.12
         soft = np.where(lit > knee, knee + (self.peak - knee) * np.tanh((lit - knee) / (self.peak - knee)), lit)
         out = frame.copy()
         out[y0:y1, x0:x1] = np.maximum(reg, soft)  # never darker; never above peak unless it already was
         return out
+
+    def _glint(self, f, lv) -> np.ndarray:
+        """Highlight on drop edges, trails and glass for this flash level, over the lightning's roi."""
+        x0, y0, x1, y1 = self.roi
+        g = np.zeros((y1 - y0, x1 - x0), np.float32)
+        for e in self.glass:
+            if getattr(e, "glint", None) is not None and e.glint[0] == f % self.T:  # window_drops: this frame's drops
+                (ex0, ey0, ex1, ey1), m = e.roi, e.glint[1]
+            elif getattr(e, "hl", None) is not None and np.ndim(e.hl) == 2:  # window_droplets: static highlights
+                ex0, ey0, ex1, ey1 = 0, 0, e.w, e.h
+                m = e.hl * e.mask * 3
+            else:
+                continue
+            ix0, iy0, ix1, iy1 = max(x0, ex0), max(y0, ey0), min(x1, ex1), min(y1, ey1)
+            if ix1 > ix0 and iy1 > iy0:
+                g[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = np.maximum(
+                    g[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0], m[iy0 - ey0:iy1 - ey0, ix0 - ex0:ix1 - ex0])
+        return g * lv * self.glint_amt * self.amount
 
 
 EFFECTS = {
@@ -1380,4 +1930,5 @@ EFFECTS = {
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
     "pan_layer": PanLayer, "glass_reflection": GlassReflection, "lightning": Lightning,
+    "window_drops": WindowDrops,
 }

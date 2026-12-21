@@ -29,21 +29,47 @@ def generate(workflow_json: str, out_dir: Path, *, prompt: str, negative: str, s
     url = get_settings().comfyui_url
     wf = _fill(json.loads(workflow_json), {"prompt": prompt, "negative": negative, "seed": seed, "width": width, "height": height})
     with httpx.Client(timeout=30, transport=transport) as c:
-        r = c.post(f"{url}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex})
-        r.raise_for_status()
-        pid = r.json()["prompt_id"]
-        t0 = time.time()
-        while time.time() - t0 < timeout_s:
-            h = c.get(f"{url}/history/{pid}").json()
-            if pid in h:
-                outs = []
-                for node in h[pid].get("outputs", {}).values():
-                    for im in node.get("images", []):
-                        data = c.get(f"{url}/view", params={"filename": im["filename"], "subfolder": im.get("subfolder", ""),
-                                                            "type": im.get("type", "output")}).content
-                        p = out_dir / f"comfy_{pid[:8]}_{im['filename']}"
-                        p.write_bytes(data)
-                        outs.append(p)
-                return outs
-            time.sleep(2)
+        return _run(c, url, wf, out_dir, timeout_s)
+
+
+def inpaint(workflow_json: str, image: Path, mask_png: Path, out_dir: Path, *, prompt: str, negative: str, seed: int,
+            timeout_s=900, transport=None) -> list[Path]:
+    """Redo a masked area with your ComfyUI inpaint workflow (API format). The image and the mask (white = redo)
+    are uploaded with POST /upload/image; their names replace "{{image}}" and "{{mask}}" in the workflow, next to
+    "{{prompt}}", "{{negative}}", "{{seed}}", "{{width}}", "{{height}}"."""
+    import cv2
+    url = get_settings().comfyui_url
+    h, w = cv2.imread(str(image), cv2.IMREAD_UNCHANGED).shape[:2]
+    with httpx.Client(timeout=60, transport=transport) as c:
+        names = {}
+        for key, path in (("image", image), ("mask", mask_png)):
+            with open(path, "rb") as fh:
+                r = c.post(f"{url}/upload/image", files={"image": (f"driftbound_{uuid.uuid4().hex[:8]}_{path.name}", fh, "image/png")},
+                           data={"type": "input", "overwrite": "true"})
+            r.raise_for_status()
+            j = r.json()
+            names[key] = f"{j['subfolder']}/{j['name']}" if j.get("subfolder") else j["name"]
+        wf = _fill(json.loads(workflow_json), {"prompt": prompt, "negative": negative, "seed": seed, "width": w, "height": h, **names})
+        return _run(c, url, wf, out_dir, timeout_s)
+
+
+def _run(c: httpx.Client, url: str, wf: dict, out_dir: Path, timeout_s: float) -> list[Path]:
+    """Queue a workflow, wait for it, download its output images."""
+    r = c.post(f"{url}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex})
+    r.raise_for_status()
+    pid = r.json()["prompt_id"]
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        h = c.get(f"{url}/history/{pid}").json()
+        if pid in h:
+            outs = []
+            for node in h[pid].get("outputs", {}).values():
+                for im in node.get("images", []):
+                    data = c.get(f"{url}/view", params={"filename": im["filename"], "subfolder": im.get("subfolder", ""),
+                                                        "type": im.get("type", "output")}).content
+                    p = out_dir / f"comfy_{pid[:8]}_{im['filename']}"
+                    p.write_bytes(data)
+                    outs.append(p)
+            return outs
+        time.sleep(2)
     raise TimeoutError("ComfyUI did not finish in time")

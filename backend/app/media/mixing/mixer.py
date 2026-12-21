@@ -149,6 +149,11 @@ class SparseLayer(EventLayer):
         self.w = w / w.sum() if len(w) and w.sum() > 0 else None
         self.linked = self.setup_link([s["link"] for s in self.samples if s.get("link")])
         self.next = int(self._gap() * self.rng.uniform(0.3, 1.0) * self.sr) if self.free else None
+        self.forced = []
+        if p.get("_force_s") and self.free:  # preview: every random sound at least once (linked ones play every loop)
+            from app.media.synthesis.generators import force_plan
+            names = list(dict.fromkeys(s.get("name") or s["i"] for s in self.free))
+            self.forced = force_plan(self, float(p["_force_s"]), names)
 
     def _gap(self) -> float:
         p = self.p
@@ -166,15 +171,37 @@ class SparseLayer(EventLayer):
             self.next += int(self._gap() * self.sr)
         if self.linked:
             out += self.linked_times(n)
+        if self.forced:
+            from app.media.synthesis.generators import forced_in_chunk
+            out += forced_in_chunk(self, n)
         out.sort(key=lambda x: x[0])
         self._ctx = [c for _, c in out]
         return [max(0, s) for s, _ in out]
+
+    def pan_range(self, smp: dict) -> tuple[float, float]:
+        """Where a sample sits left-right: its own "pan" (number or [lo, hi]), else its "position" (a mask: where
+        the source is in the picture, +- 0.1), else the layer's pan range (default [-0.6, 0.6])."""
+        if smp.get("pan") is not None:
+            v = smp["pan"]
+            return (float(v), float(v)) if np.isscalar(v) else (float(v[0]), float(v[1]))
+        c = (self.p.get("_positions") or {}).get(smp.get("position"))
+        if c is not None:
+            return float(np.clip(c - 0.1, -1, 1)), float(np.clip(c + 0.1, -1, 1))
+        lo, hi = self.p.get("pan", [-0.6, 0.6])
+        return float(lo), float(hi)
+
+    def forced_event(self, item):
+        from app.media.events import cycle_rng
+        from app.media.synthesis.generators import FORCED_CYCLE
+        smp = next(s for s in self.free if (s.get("name") or s["i"]) == item["name"])
+        self.played.append(item["name"])
+        return self._play(smp, cycle_rng(self.seed, FORCED_CYCLE, 5000 + item["i"]))
 
     def _play(self, smp: dict, r: np.random.Generator, strength: float = 1.0) -> np.ndarray:
         p = self.p
         glo, ghi = p.get("gain_db", [-6, 0])
         slo, shi = p.get("speed", [0.95, 1.05])
-        plo, phi = p.get("pan", [-0.6, 0.6])
+        plo, phi = self.pan_range(smp)
         x = _vary_speed(smp["audio"], float(r.uniform(slo, shi))) * 10 ** (float(r.uniform(glo, ghi)) / 20) * strength
         th = (float(r.uniform(plo, phi)) + 1) * np.pi / 4
         return x * (np.array([np.cos(th), np.sin(th)]) * np.sqrt(2))[None, :]
@@ -200,12 +227,18 @@ class SparseLayer(EventLayer):
 
 
 class Channel:
-    def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None):
+    def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None, force_s: float | None = None,
+                 positions: dict | None = None):
         cls = {"file": FileLoopLayer, "sparse": SparseLayer}.get(spec["type"]) or GENERATORS[spec["type"]]
         seed = int(spec.get("seed", 0)) + base_seed * 1000
         params = dict(spec.get("params", {}))
         if spec["type"] in ("thunder", "fire", "sparse"):  # linked event schedules (scene.events) need the scene
             params["_scene"] = scene
+        if spec["type"] in ("thunder", "sparse"):
+            if force_s:  # preview: rare sounds forced in at least once
+                params["_force_s"] = force_s
+            if positions:
+                params["_positions"] = positions
         if params.get("gust_source") == "scene" and scene:
             from app.media.wind import gust_for
             params["_gust"] = gust_for(scene, float(scene.get("loop_seconds") or 60))
@@ -229,8 +262,11 @@ class Channel:
         return y * self.pan[None, :] * g[:, None]
 
 
-def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str | None = None, profile: dict | None = None):
-    """Yield (n, 2) float32 chunks of the mix. Master gain, profile low-pass and start/end fades applied."""
+def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str | None = None, profile: dict | None = None,
+           force_s: float | None = None, stats: dict | None = None):
+    """Yield (n, 2) float32 chunks of the mix. Master gain, profile low-pass and start/end fades applied.
+    force_s (previews only): rare random sounds that would not occur in the first force_s seconds are played once
+    anyway, so they can be heard and checked; stats["forced"] lists them. Finals never pass it."""
     layers = [l for l in audio_cfg.get("layers", []) if not l.get("mute")]
     solo = [l for l in layers if l.get("solo")]
     if solo:
@@ -238,7 +274,9 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
     if only_layer:
         layers = [l for l in audio_cfg.get("layers", []) if l["id"] == only_layer]
     base_seed = int(audio_cfg.get("seed", 1))
-    chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene")) for l in layers]
+    chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene"), force_s, audio_cfg.get("_positions")) for l in layers]
+    if stats is not None:
+        stats["forced"] = [{"layer": l["id"], **it} for l, c in zip(layers, chans) for it in getattr(c.layer, "forced", [])]
     master = 10 ** (audio_cfg.get("master_gain_db", 0.0) / 20)
     lp = (profile or {}).get("lowpass_hz")
     mlp = Filter(sos("lowpass", lp, sr)) if lp and not only_layer else None
@@ -266,8 +304,8 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
 
 
 def render_wav(audio_cfg: dict, duration_s: float, out: Path, sr=48000, only_layer=None, profile=None,
-               stats: dict | None = None) -> Path:
-    data = np.concatenate(list(stream(audio_cfg, duration_s, sr, only_layer, profile)))
+               stats: dict | None = None, force_s: float | None = None) -> Path:
+    data = np.concatenate(list(stream(audio_cfg, duration_s, sr, only_layer, profile, force_s=force_s, stats=stats)))
     peak = float(np.abs(data).max()) if len(data) else 0.0
     scale = 1.0
     if only_layer and peak > 0.98:  # stems are for listening only; keep them unclipped

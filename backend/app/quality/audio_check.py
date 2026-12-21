@@ -133,8 +133,20 @@ def _decode_mono(path: Path, sr: int = 8000, max_s: int = 900) -> np.ndarray:
     return np.frombuffer(raw, np.float32).astype(np.float64)
 
 
+def stereo_balance(path: Path, fade_in_s: float = 0.0) -> float | None:
+    """Left minus right loudness of a stem in dB (+ = leans left), after the fade-in; None when silent."""
+    sr, y = wavfile.read(path)
+    if y.ndim != 2 or y.shape[1] != 2:
+        return None
+    y = y[int(fade_in_s * sr):].astype(np.float64)
+    l_rms, r_rms = np.sqrt((y[:, 0] ** 2).mean()) if len(y) else 0, np.sqrt((y[:, 1] ** 2).mean()) if len(y) else 0
+    if min(l_rms, r_rms) <= 1e-7:
+        return None
+    return round(float(20 * np.log10(l_rms / r_rms)), 2)
+
+
 def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recording_durations: dict[str, float],
-          fade_in_s: float = 4.0, audio_cfg: dict | None = None) -> dict:
+          fade_in_s: float = 4.0, audio_cfg: dict | None = None, forced: list | None = None) -> dict:
     """stems: (layer config, stem path, scale applied to the stem file for listening)."""
     items = []
 
@@ -230,8 +242,29 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
             if min(l_rms, r_rms) > 1e-5:
                 worst = max(worst, abs(20 * np.log10(l_rms / r_rms)))
         metrics["stereo_imbalance_db"] = round(worst, 2)
+        # which layer leans: per stem, left minus right over the whole preview (louder layers matter more)
+        by_id = {l["id"]: l for l in layers}
+        leaning = []
+        for cfg, path, _ in stems:
+            try:
+                b = stereo_balance(path, fade_in_s)
+            except Exception:  # noqa: BLE001
+                b = None
+            if cfg["id"] in by_id:
+                by_id[cfg["id"]]["balance_db"] = b
+            if b is not None and abs(b) > 1.0:
+                leaning.append((cfg["id"], b, by_id.get(cfg["id"], {}).get("lufs_in_mix")))
+        leaning.sort(key=lambda x: -(abs(x[1]) + (x[2] or -60) / 10))
+        who = "; ".join(f"'{i}' leans {abs(b):.1f} dB {'left' if b > 0 else 'right'}" for i, b, _ in leaning)
         add("ok" if worst <= 1.0 else "warn", f"Stereo balance within 1 dB per 5 s (worst {worst:.1f} dB)",
-            None if worst <= 1.0 else "One side is louder; check pan settings")
+            None if worst <= 1.0 else ("Caused by: " + who + ". Use 'Auto centre' or change that layer's pan"
+                                       if who else "One side is louder; no single layer leans more than 1 dB, "
+                                                   "so it comes from when sounds happen (check the occasional sounds' pan)"))
+        strong = [x for x in leaning if abs(x[1]) > 2.0]
+        if worst <= 1.0 and strong:
+            add("warn", "Layers that lean to one side",
+                "; ".join(f"'{i}' leans {abs(b):.1f} dB {'left' if b > 0 else 'right'}" for i, b, _ in strong) +
+                " (the mix still balances)")
 
     # Accent recordings: where are the actual events, and does the preview contain one?
     for cfg, _, _ in stems:
@@ -272,6 +305,11 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
             add("warn", f"Recording '{lid}' is {dur / 60:.1f} min", "Repetition may be noticeable over hours; 5+ min is better")
         else:
             add("ok", f"Recording '{lid}' is {dur / 60:.1f} min (repeats rarely)", None)
+
+    if forced:
+        add("ok", "Rare sounds placed in this preview so you can hear them",
+            ", ".join(f"{f['name']} ({f['layer']}) at {_fmt(f['t'])}" for f in forced) +
+            ". They would not have occurred in this preview by chance; the final plays them at their normal random rate")
 
     errors = [i for i in items if i["level"] == "error"]
     warns = [i for i in items if i["level"] == "warn"]

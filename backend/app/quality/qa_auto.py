@@ -209,6 +209,26 @@ def _is_flash(e) -> bool:
     return _type(e) == "lightning"
 
 
+def footage_item(e) -> dict:
+    """Flashes / glitches inside the part of the clip an overlay uses: they flash every loop cycle."""
+    from app.media import footage
+    prm = e.cfg.get("params") or {}
+    try:
+        sc = footage.scan(Path(e.p["_abs_path"]))
+    except Exception as ex:  # noqa: BLE001
+        return _item("footage", f"Clip has no flashes or glitches: {_name(e)}", "warn", None, None,
+                     f"could not scan the clip: {str(ex)[:120]}", effect=_name(e))
+    bad = footage.in_range(sc["glitches"], prm.get("trim"))
+    where = ", ".join(f"{g['kind']} at {g['start_s']:.2f} s ({g['ratio']}x)" for g in bad[:6])
+    hint = None
+    if bad:
+        hint = f"{where}. They show every loop cycle (and pump a glow that follows this clip)."
+        if sc.get("clean_trim"):
+            hint += f" Clean part: trim {sc['clean_trim']}"
+    return _item("footage", f"Clip has no flashes or glitches: {_name(e)}", "warn" if bad else "pass",
+                 f"{len(bad)} found" + (" in the trimmed part" if prm.get("trim") else ""), "0", hint, effect=_name(e))
+
+
 def flash_items(e, comp, effects, fps: int) -> list[dict]:
     """Lightning: no blow-out at any flash. Each flash's brightest frame is composed with and without the
     lightning; pixels the flash newly pushes to 254-255 and the brightest pixel it lit are measured."""
@@ -325,7 +345,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     W, H = render["width"] // 4 * 2, render["height"] // 4 * 2  # half resolution
     fps, loop_s = render["fps"], render["loop_seconds"]
     T = int(round(loop_s * fps))
-    anim_q = {**anim, "grain": 0.0}
+    anim_q = {**anim, "grain": 0.0, "camera": None}  # effects are checked in a still frame; the camera on its own below
     base = fit_image(image_path, W, H, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
     effects = build_effects(base, anim_q, W, H, T, fps, workspace)
     items, crops = [], []
@@ -481,6 +501,8 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                                "the measured average over the outer crown is lower", effect=_name(e)))
         elif t == "window_lights":
             items.append(window_lights_item(e, T, fps))
+        elif t == "video_overlay":
+            items.append(footage_item(e))
         elif t == "pan_layer":
             if e.roi is None:
                 items.append(_item("strength", f"Real displacement: {_name(e)}", "fail", "not visible", None,
@@ -554,6 +576,19 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                            f"{n_shapes} shapes / {n_poly} polygons", "equal",
                            None if st == "pass" else "Neighbouring polygons merge: lower 'feather' or space them",
                            blocking=True, effect=_name(e)))
+
+    # 7b. slow camera move: exactly the start frame at the loop point, and small
+    if (anim.get("camera") or {}).get("zoom"):
+        from app.media.rendering.render import CAMERA_MAX_ZOOM, camera_matrix
+        cam = anim["camera"]
+        at_seam = camera_matrix(cam, T, T, W, H) is None and camera_matrix(cam, 0, T, W, H) is None
+        z = float(cam["zoom"])
+        steps = [camera_matrix(cam, f, T, W, H) for f in range(0, T, max(1, T // 400))]
+        peak_px = max((abs(m[0, 0] - 1) * W / 2 + abs(m[0, 2] - (1 - m[0, 0]) * float(cam.get("focus", (0.5, 0.5))[0]) * W)
+                       for m in steps if m is not None), default=0.0)
+        items.append(_item("loop", "Camera move returns exactly to the start frame", "pass" if at_seam else "fail",
+                           f"zoom up to {min(z, CAMERA_MAX_ZOOM):.1%}, ~{peak_px * render['width'] / W:.0f} px at the edges",
+                           f"identity at the loop point; zoom <= {CAMERA_MAX_ZOOM:.0%}", None, blocking=True))
 
     # 8. brightness pumping (lightning flashes are brief light events by design: checked on their own above)
     steady = [e for e in effects if not _is_flash(e)]

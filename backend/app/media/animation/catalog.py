@@ -24,7 +24,12 @@ ANIMATION_KEYS = {
     "grain_seed": {"type": "integer", "default": 1},
     "fit": {"type": "string", "enum": ["cover", "pad"], "default": "cover"},
     "focus": {"type": "point", "default": [0.5, 0.5], "description": "Crop focus for fit=cover, fractions of the image"},
+    "camera": {"type": "object", "default": None,
+               "description": "Very slow camera move (off when omitted): {zoom: 0.012 (max 0.02 = 2%), focus: [x, y] "
+                              "point it pushes towards, drift: 0..1 sideways drift inside the zoom margin, cycles: 1}. "
+                              "Returns exactly to the start frame at the loop point"},
 }
+CAMERA_KEYS = {"zoom": (0, 0.02), "focus": None, "drift": (0, 1), "cycles": (1, 8)}
 RENDER_KEYS = {
     "width": {"type": "integer", "description": "Output width (16:9 with height)"},
     "height": {"type": "integer", "enum": [1080, 1440, 2160]},
@@ -112,6 +117,20 @@ def validate_animation(anim: dict) -> list[dict]:
     """Every problem in animation.effects: unknown effect types, unknown or misspelled params, wrong types and
     out-of-range values. Returns [{effect, param, message}] (empty when valid)."""
     issues = []
+    cam = (anim or {}).get("camera")
+    if cam is not None:
+        if not isinstance(cam, dict):
+            issues.append({"effect": "camera", "param": None, "message": "camera must be an object like {\"zoom\": 0.012}"})
+        else:
+            for k, v in cam.items():
+                rng_ = CAMERA_KEYS.get(k, "unknown")
+                if rng_ == "unknown":
+                    issues.append({"effect": "camera", "param": k, "message": f"unknown camera setting {k!r} (allowed: {sorted(CAMERA_KEYS)})"})
+                elif k == "focus":
+                    if _check_value(k, v, {"type": "point", "min": 0, "max": 1}):
+                        issues.append({"effect": "camera", "param": k, "message": "focus must be [x, y] fractions of the frame"})
+                elif not _is_num(v) or not rng_[0] <= v <= rng_[1]:
+                    issues.append({"effect": "camera", "param": k, "message": f"{k} must be a number from {rng_[0]} to {rng_[1]} (got {v!r})"})
     effects = (anim or {}).get("effects") or []
     if not isinstance(effects, list):
         return [{"effect": None, "param": None, "message": "animation.effects must be a list"}]

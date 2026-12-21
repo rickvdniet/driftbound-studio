@@ -138,7 +138,77 @@ def anim_cfg(project: Project) -> dict:
 
 
 def audio_cfg_of(project: Project) -> dict:
-    return with_scene(project.data["audio"], project.data)
+    cfg = with_scene(project.data["audio"], project.data)
+    pos = picture_positions(project)
+    return {**cfg, "_positions": pos} if pos else cfg
+
+
+def linked_source_mask(project: Project, link: str) -> str | None:
+    """The mask of the visible effect that shows a scene schedule (glow/lightning with that link), if any."""
+    for e in project.data["animation"].get("effects", []):
+        names = [n.strip() for n in str((e.get("params") or {}).get("link") or "").split(",")]
+        if e.get("type") == "lightning" and not (e.get("params") or {}).get("link"):
+            names = ["lightning"]
+        if link in names and isinstance(e.get("mask"), str):
+            return e["mask"]
+    return None
+
+
+def pan_for_centre(pan: float, balance_db: float) -> float:
+    """New pan for a layer that measured balance_db (left minus right) at `pan`, so it measures 0 dB.
+    Constant-power pan: L/R = cos/sin of (pan + 1) * pi / 4."""
+    th = (float(pan) + 1) * np.pi / 4
+    own = balance_db - 20 * np.log10(max(np.cos(th), 1e-6) / max(np.sin(th), 1e-6))  # the sound's own lean
+    th2 = np.arctan(10 ** (own / 20))  # cos/sin = 10^(-own/20)
+    return round(float(np.clip(th2 * 4 / np.pi - 1, -1, 1)), 3)
+
+
+def auto_centre(db: Session, p: Project) -> list[dict]:
+    """Pan corrections from the last audio build's stems (they must belong to the current audio config)."""
+    from app.quality.audio_check import stereo_balance
+    mix = db.scalars(select(Asset).where(Asset.project_id == p.id, Asset.kind == "audio_mix").order_by(Asset.id.desc())).first()
+    if not mix or (mix.meta or {}).get("audio") != audio_cfg_of(p):
+        raise StageError("Build the audio first (Rebuild audio only): auto centre measures the stems of the current audio settings")
+    stems = {(a.meta or {}).get("layer_id"): a for a in db.scalars(select(Asset).where(
+        Asset.project_id == p.id, Asset.kind == "audio_layer"))}
+    audio = dict(p.data["audio"])
+    layers, changes = [dict(l) for l in audio.get("layers", [])], []
+    for l in layers:
+        a = stems.get(l["id"])
+        if a is None or l.get("mute") or not wsp.resolve(a.path).exists():
+            continue
+        b = stereo_balance(wsp.resolve(a.path), float(audio.get("fade_in_s", 4)))
+        if b is None or abs(b) <= 0.5:
+            continue
+        new = pan_for_centre(float(l.get("pan", 0.0)), b)
+        changes.append({"layer": l["id"], "measured_db": b, "pan_before": float(l.get("pan", 0.0)), "pan_after": new})
+        l["pan"] = new
+    if changes:
+        audio["layers"] = layers
+        update_config(db, p, audio=audio)
+    return changes
+
+
+def picture_positions(project: Project) -> dict | None:
+    """Stereo position (-1 left .. +1 right) of each mask in the picture, for sounds placed with "position": <mask>
+    (e.g. a log pop at the hearth, thunder at the window). None when no layer uses positions (configs unchanged)."""
+    layers = project.data["audio"].get("layers", [])
+    used = {(l.get("params") or {}).get("position") for l in layers} | {
+        sm_.get("position") for l in layers for sm_ in ((l.get("params") or {}).get("samples") or [])}
+    used.discard(None)
+    if not used:
+        return None
+    from app.media.animation.masks import build_mask
+    out = {}
+    for name in sorted(used):
+        spec = (project.data["animation"].get("masks") or {}).get(name)
+        if spec is None:
+            continue
+        m = build_mask(spec, 192, 108, wsp.ws())
+        if float(m.sum()) > 0:
+            cx = float((m.sum(axis=0) * np.arange(192)).sum() / m.sum()) / 191
+            out[name] = round(float(np.clip((cx - 0.5) * 2 * 0.8, -0.8, 0.8)), 3)  # never hard left/right
+    return out or None
 
 
 def update_config(db: Session, project: Project, animation: dict | None = None, audio: dict | None = None,
@@ -302,13 +372,14 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         for layer in cfg.get("layers", []):
             out = d / "audio" / "layers" / f"stem_{wsp.safe_filename(layer['id'])}_{stamp}.wav"
             st = {}
-            render_wav(cfg, seconds, out, only_layer=layer["id"], stats=st)
+            render_wav(cfg, seconds, out, only_layer=layer["id"], stats=st, force_s=seconds)
             stems.append((layer["id"], out))
             solo = any(l.get("solo") for l in cfg.get("layers", []))
             if not layer.get("mute") and (layer.get("solo") or not solo):
                 check_stems.append((layer, out, st.get("scale", 1.0)))
+        mix_stats = {}
         mix = rnd.audio_to_wav(cfg, seconds, d / "audio" / "mixes" / f"preview_mix_{stamp}.wav", 48000, profile,
-                              profile["true_peak_db"] - LIMITER_HEADROOM_DB)
+                              profile["true_peak_db"] - LIMITER_HEADROOM_DB, force_s=seconds, stats=mix_stats)
         result["audio_loudness"] = ff.loudness(mix)
         ctx.progress(0.88, "audio check")
         from app.quality.audio_check import check as audio_check
@@ -319,7 +390,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                     rec_durations[layer["id"]] = float(ff.probe(Path(layer["params"]["path"]))["format"]["duration"])
                 except Exception:
                     pass
-        result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4), audio_cfg=cfg)
+        result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4), audio_cfg=cfg,
+                                            forced=mix_stats.get("forced"))
         result["audio_check"]["built_at"] = datetime.now(timezone.utc).isoformat()
         with session() as db:  # keep the audio as soon as it exists (same reason as the visual master)
             p = db.get(Project, project_id)
@@ -811,7 +883,7 @@ def job_quick_preview(ctx, project_id: str, payload: dict):
     rnd.encode_frames(frames, video, w=w, h=h, fps=fps, total=n, encoder="libx264", crf=23, preset="veryfast",
                       progress=lambda f, m: ctx.progress(f * 0.85, m))
     wav = rnd.audio_to_wav(dict(audio_cfg, master_gain_db=gain, fade_out_s=0), seconds, d / "audio" / "mixes" / f"quick_{stamp}.wav",
-                           48000, profile, profile["true_peak_db"] - LIMITER_HEADROOM_DB)
+                           48000, profile, profile["true_peak_db"] - LIMITER_HEADROOM_DB, force_s=seconds)
     out = rnd.mux_preview(video, wav, d / "previews" / f"quick_{stamp}.mp4", seconds)
     for tmp in (video, wav):
         try:
@@ -847,6 +919,81 @@ def job_upscale_image(ctx, project_id: str, payload: dict):
     return {"asset_id": a.id, **info}
 
 
+def composite_inpaint(original: np.ndarray, result: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Keep the original everywhere outside the (feathered) mask: only the masked area changes. uint8 BGR."""
+    import cv2
+    if result.shape[:2] != original.shape[:2]:
+        result = cv2.resize(result, (original.shape[1], original.shape[0]), interpolation=cv2.INTER_LANCZOS4)
+    m = mask.astype(np.float32)[..., None]
+    out = original.astype(np.float32) * (1 - m) + result[..., :3].astype(np.float32) * m
+    return np.where(m > 0, np.clip(out + 0.5, 0, 255), original).astype(np.uint8)
+
+
+def job_inpaint_image(ctx, project_id: str, payload: dict):
+    """Redo a small masked area of an image with the local ComfyUI (e.g. scribbles on book pages). The result is a
+    new candidate (approve it like any image); the original stays as it is, and the change is recorded."""
+    import cv2
+
+    from app.media.animation.masks import build_mask
+    from app.providers.image import comfyui
+    with session() as db:
+        p = db.get(Project, project_id)
+        src = db.get(Asset, int(payload["asset_id"]))
+        if not src or src.project_id != project_id or src.kind != "image":
+            raise StageError("Image not found in this project")
+        workflow = settings_store.get(db, "providers").get("comfyui_inpaint_workflow")
+        if not workflow:
+            raise StageError("No ComfyUI inpaint workflow configured (Settings → Providers → comfyui_inpaint_workflow)")
+        spec = payload.get("mask")
+        if isinstance(spec, str):
+            name, spec = spec, (p.data["animation"].get("masks") or {}).get(spec)
+            if spec is None:
+                raise StageError(f"Mask '{name}' is not drawn in this project")
+        if not spec:
+            raise StageError("Choose the area to redo (a mask)")
+        src_path, lic, commercial, src_id = wsp.resolve(src.path), dict(src.license or {}), src.commercial_ok, src.id
+    if not str(payload.get("prompt") or "").strip():
+        raise StageError("Describe what should be in the area (the prompt)")
+    original = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+    h, w = original.shape[:2]
+    mask = build_mask({**spec, "feather": float(payload.get("feather", spec.get("feather", 0.004)))}, w, h, wsp.ws())
+    if float(mask.max()) <= 0:
+        raise StageError("The mask is empty")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    d = wsp.project_dir(project_id) / "images" / "candidates"
+    d.mkdir(parents=True, exist_ok=True)
+    mask_png = wsp.project_dir(project_id) / "masks" / f"inpaint_{src_id}_{stamp}.png"
+    mask_png.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(mask_png), (build_mask({**spec, "feather": 0}, w, h, wsp.ws()) > 0.5).astype(np.uint8) * 255)
+    seed = int(payload.get("seed") or int(time.time()) % 100000)
+    ctx.progress(0.1, "inpainting with ComfyUI")
+    outs = comfyui.inpaint(workflow, src_path, mask_png, d, prompt=str(payload["prompt"]),
+                           negative=str(payload.get("negative") or ""), seed=seed)
+    if not outs:
+        raise StageError("ComfyUI returned no image")
+    res = cv2.imread(str(outs[0]), cv2.IMREAD_COLOR)
+    out = d / f"{src_path.stem}_inpaint_{stamp}.png"
+    cv2.imwrite(str(out), composite_inpaint(original, res, mask))
+    for o in outs:  # the raw ComfyUI output is replaced by the composite (outside the mask = the original)
+        try:
+            o.unlink()
+        except OSError:
+            pass
+    changed = float((mask > 0).mean())
+    with session() as db:
+        a = wsp.register(db, out, kind="image", project_id=project_id, role="candidate", provider="comfyui",
+                         model="inpaint (see workflow)", license={**lic, "ai_generated": True, "inpainted": True},
+                         commercial_ok=commercial,
+                         meta={"inpainted_from": src_id,
+                               "inpaint": {"mask": payload.get("mask") if isinstance(payload.get("mask"), str) else "custom",
+                                           "mask_png": wsp.rel(mask_png), "prompt": payload["prompt"],
+                                           "negative": payload.get("negative") or "", "seed": seed,
+                                           "changed_fraction": round(changed, 4),
+                                           "at": datetime.now(timezone.utc).isoformat()}})
+    return {"asset_id": a.id, "changed_fraction": round(changed, 4)}
+
+
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
+         "inpaint_image": job_inpaint_image,
          "quick_preview": job_quick_preview, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}
