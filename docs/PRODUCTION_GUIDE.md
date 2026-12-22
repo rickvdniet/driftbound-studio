@@ -131,6 +131,15 @@ them and tells you which masks to draw. Glows that followed a footage clip come 
 "follows" again after importing a clip. Recipes are files in `workspace/recipes/`, so you can copy or edit them.
 Applying is a config change (an approved preview needs a rebuild) and is refused from the final render onwards.
 
+**Light rays.** Effect `light_rays` on a window mask: soft shafts of light falling into the room, streaked like light
+in dusty air, breathing slowly. `angle` is where the light travels (90 = straight down, 45 = down and right),
+`length` how far (fraction of the width), `strength` 0.1-0.25, `color` (default cool moonlight; `#FFE2B0` for sun).
+Give dust `"lit_by": "<the window mask>"` so it sparkles inside the shafts.
+
+**Behind things.** Any effect takes `"behind": 0.6` (needs the depth map): it is drawn only behind what is nearer
+than that depth (0 = far, 1 = near), with a soft edge. Dust then drifts behind the armchair and mantel instead of
+over them, and fog stays behind the near trees. Find the value by trying 0.4-0.8 in the frame preview.
+
 **Firelight with shape.** On a fire or candle `glow`: `"shape": 0.5` (slider "room shape") lets the depth map shape
 the light: surfaces facing the flame get more, surfaces facing away less, so a mantel, chair or book spine reads as
 solid. The total amount of light stays the same. Use 0.3-0.6 with a wider `radius` (0.15-0.3); at higher values, soft
@@ -195,6 +204,11 @@ Generators (`backend/app/media/synthesis/generators.py`), each seeded and stream
 band-pass + gusts), `ocean` (independent L/R wave envelopes + foam), `drone` (slow breathing partials), `rain` (hiss +
 individually synthesized drops), `fire` (roar + crackles; synthetic approximation), `rhythm` (rail-joint clack pairs
 with jitter), `thunder` (rare, slow-attack, low-passed: safe for sleep), `underwater` (pressure bed + bubbles).
+
+**Room.** `audio.room = {"amount": 0.2, "size": 0.4}` ("room" and "size" above the layer table) puts the sounds in
+a room: a soft reverb, size 0 = small study with books and wood (0.3 s), 1 = stone hall (2 s). 0.15-0.3 sounds natural.
+Untick "in room" (`"dry": true`) for sounds from outside, like rain behind the window. Adds ~4 min to an 8 h render.
+The loudness is measured with the room, so the target stays the same.
 
 **Slow ebb over the hours.** Per layer `arc_db` and `arc_period_min` ("Slow ebb" in the layer table): the layer
 slowly drops by up to `arc_db` (at least half of it) and comes back once per period, a different depth each time. Rain with 8 dB over 40 min

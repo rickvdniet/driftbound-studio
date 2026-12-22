@@ -176,3 +176,59 @@ def test_recipes_carry_settings_but_not_files(client, ws):
     assert not any(r["name"] == "Test library" for r in client.get("/api/recipes").json())
     with pytest.raises(ValueError):
         recipes.save("../..", src, "a")
+
+
+def test_room_reverb_is_off_by_default_and_independent_of_chunks():
+    from app.media.mixing.mixer import Room, stream
+    cfg = {"seed": 2, "fade_in_s": 0, "fade_out_s": 0, "layers": [
+        {"id": "fire", "type": "fire", "gain_db": -6, "seed": 1}, {"id": "rain", "type": "rain", "gain_db": -6, "seed": 2, "dry": True}]}
+    sr = 48000
+    mix = lambda c: np.concatenate(list(stream(c, 2, sr)))
+    dry = mix(cfg)
+    assert np.array_equal(dry, mix({**cfg, "room": {"amount": 0}}))
+    wet = mix({**cfg, "room": {"amount": 0.5, "size": 0.8}})
+    assert wet.shape == dry.shape and not np.allclose(wet, dry) and np.isfinite(wet).all()
+    only_rain = {**cfg, "layers": cfg["layers"][1:]}
+    assert np.array_equal(mix(only_rain), mix({**only_rain, "room": {"amount": 0.5}}))  # a dry layer stays out of the room
+    x = np.random.default_rng(1).standard_normal((4000, 2))
+    a, b = Room({"amount": 0.3, "size": 0.2}, sr, 1), Room({"amount": 0.3, "size": 0.2}, sr, 1)
+    one = np.vstack([a.process(x[:2000]), a.process(x[2000:])])
+    many = np.vstack([b.process(x[i:i + 500]) for i in range(0, 4000, 500)])
+    assert np.allclose(one, many, atol=1e-9)
+    tail = Room({"amount": 1, "size": 1}, sr, 1)
+    imp = np.zeros((sr, 2)); imp[0] = 1
+    y = tail.process(imp)
+    e = (y ** 2).sum(axis=1)
+    assert e[:sr // 2].sum() > 5 * e[sr // 2:].sum() > 0  # it rings on, and dies away
+
+
+def test_light_rays_fall_from_the_window_in_their_direction(tmp_path):
+    base = np.full((H, W, 3), 0.15, np.float32)
+    anim = {"effects": [{"type": "light_rays", "id": "moon", "mask": {"rect": [0.2, 0.1, 0.4, 0.4], "feather": 0},
+                         "params": {"angle": 45, "length": 0.4, "strength": 0.3}}]}
+    assert validate_animation(anim) == []
+    eff = rnd.build_effects(base, anim, W, H, T, 12, tmp_path)
+    fr = rnd.compose_frame(base, eff, 5, T, anim).astype(int)
+    still = rnd.compose_frame(base, [], 5, T, {}).astype(int)
+    lit = (fr - still).mean(axis=2)
+    assert lit[100:130, 150:200].mean() > 3 and lit[:15, :40].max() == 0 and lit[150:, :40].max() == 0  # down-right only
+    assert abs(lit[30:60, 80:110]).max() <= 1  # the glass itself keeps its look
+    assert np.array_equal(rnd.compose_frame(base, eff, 0, T, anim), rnd.compose_frame(base, eff, T, T, anim))
+
+
+def test_behind_hides_an_effect_where_things_are_nearer(tmp_path):
+    depth = np.zeros((100, 200), np.uint16)
+    depth[:, 100:] = 65535  # right half: something near
+    cv2.imwrite(str(tmp_path / "d.png"), depth)
+    base = np.full((H, W, 3), 0.1, np.float32)
+    fog = {"type": "fog", "id": "mist", "mask": None, "params": {"density": 0.8}}
+    plain = {"effects": [fog]}
+    anim = {"effects": [{**fog, "params": {**fog["params"], "behind": 0.5}}], "depth": "d.png"}
+    assert validate_animation(anim) == []
+    a = rnd.compose_frame(base, rnd.build_effects(base, plain, W, H, T, 12, tmp_path), 3, T, plain).astype(int)
+    b = rnd.compose_frame(base, rnd.build_effects(base, anim, W, H, T, 12, tmp_path), 3, T, anim).astype(int)
+    still = rnd.compose_frame(base, [], 3, T, {}).astype(int)
+    assert np.array_equal(b[:, :W // 2 - 4], a[:, :W // 2 - 4]) and np.abs(b[:, W // 2 + 4:] - still[:, W // 2 + 4:]).max() <= 1
+    assert np.abs(a - still).max() > 5
+    with pytest.raises(ValueError, match="needs a depth map"):
+        rnd.build_effects(base, {"effects": anim["effects"]}, W, H, T, 12, tmp_path)

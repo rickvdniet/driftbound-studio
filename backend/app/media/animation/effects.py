@@ -1788,6 +1788,76 @@ class GlassReflection(Effect):
         return out
 
 
+class LightRays(Effect):
+    """Soft shafts of light falling into the room from a window (moonlight, daylight, a street lamp): the mask
+    is the window, the light leaves it in `angle` direction and fades over `length`. The shafts breathe slowly
+    and are streaked, like light through dusty air. Dust with "lit_by": "<the same window mask>" pairs well.
+
+    params: angle (degrees; 0 = to the right, 90 = straight down, 135 = down and to the left), length (fraction
+            of the frame width), strength, color, spread (how much the shafts widen), streaks (0-1), breathe (0-1)
+    """
+    TYPE = "light_rays"
+
+    PARAMS = {
+        "angle": {"type": "number", "default": 60, "min": -180, "max": 180,
+                  "description": "Direction the light travels, degrees: 0 = right, 90 = down, 180 = left"},
+        "length": {"type": "number", "default": 0.35, "min": 0.02, "max": 1.5, "unit": "frac"},
+        "strength": {"type": "number", "default": 0.12, "min": 0, "max": 1},
+        "color": {"type": "color", "default": "#C9D8FF (moonlight); try #FFE2B0 for sun"},
+        "spread": {"type": "number", "default": 0.25, "min": 0, "max": 1, "description": "How much the shafts widen and soften"},
+        "streaks": {"type": "number", "default": 0.5, "min": 0, "max": 1, "description": "Bright and dim bands inside the light"},
+        "breathe": {"type": "number", "default": 0.15, "min": 0, "max": 1, "description": "Slow brightness change over the loop"},
+    }
+    NOT_SUPPORTED = ["shadows of objects inside the light", "rays that move across the room"]
+    NEEDS_MASK = True
+
+    def setup(self):
+        p, w, h = self.p, self.w, self.h
+        ds = max(1, int(round(self.frame_w / 480)))  # the light is soft: built small, scaled up once
+        sw, sh = max(8, w // ds), max(8, h // ds)
+        src = cv2.resize(self.mask.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+        ang = np.deg2rad(float(p.get("angle", 60)))
+        dx, dy = float(np.cos(ang)), float(np.sin(ang))
+        steps = max(4, int(float(p.get("length", 0.35)) * self.frame_w / ds))
+        spread = float(p.get("spread", 0.25))
+        # streaks: bands across the travel direction, fixed in the glass they come through
+        ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+        across = (-dy * xs + dx * ys) / sw
+        band = np.zeros_like(across)
+        for k in range(1, 7):
+            band += self.rng.uniform(0.4, 1.0) / k * np.sin(TAU * (k * 6.3 * across + self.rng.uniform()))
+        band = np.clip(1 + float(p.get("streaks", 0.5)) * 1.6 * band / (np.abs(band).max() + 1e-6), 0.05, None)
+        src = src * band
+        acc = np.zeros((sh, sw), np.float32)
+        for k in range(steps):
+            fade = (1 - k / steps) ** 1.5
+            M = np.float32([[1, 0, dx * k], [0, 1, dy * k]])
+            acc += cv2.warpAffine(src, M, (sw, sh), flags=cv2.INTER_LINEAR) * fade
+        acc *= 1 - np.clip(cv2.resize(self.mask.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA), 0, 1)  # the glass keeps its own look
+        acc /= acc.max() + 1e-6
+        soft = cv2.GaussianBlur(acc, (0, 0), 0.6 + spread * 0.02 * sw)
+        self.area = cv2.resize(np.clip(soft, 0, 1), (w, h), interpolation=cv2.INTER_CUBIC).clip(0, 1)
+        self.box = nonzero_box(self.area > 0.004)
+        self.color = hex2bgr(p.get("color", "#C9D8FF"))
+        secs = self.T / self.fps
+        self.sig = periodic_signal(self.T, self.rng, 1, max(2, int(0.08 * secs)), slope=1.2)
+        self.strength = float(p.get("strength", 0.12)) * self.intensity
+        self.breathe = float(p.get("breathe", 0.15))
+        if self.box:
+            x0, y0, x1, y1 = self.box
+            self.light = self.area[y0:y1, x0:x1, None] * self.color * self.strength
+
+    def __call__(self, frame, f):
+        if self.box is None:
+            return frame
+        x0, y0, x1, y1 = self.box
+        c = self.light * (1 + self.breathe * float(self.sig[f % self.T]))
+        out = frame.copy()
+        reg = frame[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = reg + c - reg * c  # screen: light adds up without burning out
+        return out
+
+
 class Lightning(Effect):
     """Lightning flashes in a window: the masked area brightens with a fast rise and a slower fade, sometimes as a
     double or triple flicker, at the moments of a scene event schedule ("lightning"). Thunder layers linked to
@@ -1981,5 +2051,5 @@ EFFECTS = {
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
     "pan_layer": PanLayer, "glass_reflection": GlassReflection, "lightning": Lightning,
-    "window_drops": WindowDrops,
+    "window_drops": WindowDrops, "light_rays": LightRays,
 }

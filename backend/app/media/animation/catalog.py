@@ -13,6 +13,9 @@ from app.media.rendering.look import LOOK_KEYS
 
 COMMON_PARAMS = {
     "intensity": {"type": "number", "default": 1.0, "min": 0, "max": 5, "description": "Overall strength multiplier"},
+    "behind": {"type": "number", "default": None, "min": 0, "max": 1,
+               "description": "Draw this effect behind everything nearer than this depth (0 = far, 1 = near; needs a depth "
+                              "map). Dust at 0.6 drifts behind the armchair, fog at 0.3 behind the near trees"},
 }
 EFFECT_KEYS = {"type", "id", "mask", "params", "seed", "enabled", "attach_to"}
 COLOR_RE = re.compile(r"^#?[0-9A-Fa-f]{6}$")

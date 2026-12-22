@@ -19,7 +19,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops"];
+const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -547,6 +547,12 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
         onClick={async () => { const r = await api.post(`/projects/${p.id}/audio/auto-centre`);
           alert(r.changes.length ? r.changes.map((c: any) => `${c.layer}: ${c.measured_db > 0 ? "leaned left" : "leaned right"} ${Math.abs(c.measured_db).toFixed(1)} dB, pan ${c.pan_before} → ${c.pan_after}`).join("\n") : "All layers are already centred.");
           reload(); }}>Auto centre</Btn>
+      <label className="text-xs" title="A soft reverb, so the sounds are heard inside a room. 0 = off. 0.15-0.3 is natural; more sounds like a cave.">room
+        <input aria-label="Room amount" type="range" min={0} max={0.6} step={0.05} defaultValue={audio.room?.amount ?? 0} key={`ra${audio.room?.amount ?? 0}`}
+          onPointerUp={(e) => { const v = +(e.target as HTMLInputElement).value; if (v !== (audio.room?.amount ?? 0)) put(audio.layers, { room: { ...(audio.room ?? { size: 0.4 }), amount: v } }); }} /> {audio.room?.amount ?? 0}</label>
+      <label className="text-xs" title="0 = small study with books and wood, 1 = large stone hall">size
+        <input aria-label="Room size" type="range" min={0} max={1} step={0.1} defaultValue={audio.room?.size ?? 0.4} key={`rs${audio.room?.size ?? 0.4}`} disabled={!audio.room?.amount}
+          onPointerUp={(e) => { const v = +(e.target as HTMLInputElement).value; if (v !== (audio.room?.size ?? 0.4)) put(audio.layers, { room: { ...audio.room, size: v } }); }} /></label>
       <label className="text-xs">mix seed <input className={`${inputCls} w-16`} type="number" defaultValue={audio.seed} onBlur={(e) => put(audio.layers, { seed: +e.target.value })} /></label></>}>
       <div className="overflow-x-auto"><table>
         <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th title="The layer slowly gets quieter by up to this much and comes back, once per period. It is at full strength at the start, so the preview is the loudest moment. Example: rain 8 dB over 40 min.">Slow ebb dB / min</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
@@ -566,7 +572,8 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
               <td className="whitespace-nowrap"><input className={`${inputCls} w-16`} type="number" placeholder="hp" defaultValue={l.highpass_hz ?? ""} onBlur={(e) => setL(i, { highpass_hz: e.target.value ? +e.target.value : null })} />
                 <input className={`${inputCls} w-16`} type="number" placeholder="lp" defaultValue={l.lowpass_hz ?? ""} onBlur={(e) => setL(i, { lowpass_hz: e.target.value ? +e.target.value : null })} /></td>
               <td><input className={`${inputCls} w-16`} type="number" defaultValue={l.seed} onBlur={(e) => setL(i, { seed: +e.target.value })} /></td>
-              <td><label className="text-xs"><input type="checkbox" checked={!l.mute} onChange={(e) => setL(i, { mute: !e.target.checked })} /> in mix</label></td>
+              <td><label className="text-xs"><input type="checkbox" checked={!l.mute} onChange={(e) => setL(i, { mute: !e.target.checked })} /> in mix</label>
+                {!!audio.room?.amount && <label className="ml-2 text-xs" title="Off for sounds from outside the room, like rain behind the window"><input type="checkbox" checked={!l.dry} onChange={(e) => setL(i, { dry: !e.target.checked })} /> in room</label>}</td>
               <td className="whitespace-nowrap">{stem ? <>
                 <audio ref={(el) => { players.current[l.id] = el; }} src={file(stem.path, stem.id)} preload="none" loop />
                 <button className="mr-1 text-xs" onClick={() => setMute({ ...mute, [l.id]: !mute[l.id] })}><Badge tone={mute[l.id] ? "bad" : "dim"}>M</Badge></button>

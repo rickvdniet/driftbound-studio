@@ -71,6 +71,10 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
         params["_depth"] = read_depth(anim, w, h, workspace, f"Glow '{e.get('id', 'glow')}' with shape")
     obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
     obj.cfg = e  # QA reports and measures per effect
+    if params.get("behind") is not None and w == frame_w:
+        d = read_depth(anim, w, h, workspace, f"Effect '{e.get('id', e['type'])}' with behind")
+        edge = 0.04  # soft edge in depth, so the effect fades out behind an object instead of being cut
+        obj.in_front = cv2.merge([np.clip((d - float(params["behind"])) / edge + 0.5, 0, 1).astype(np.float32)] * 3)
     return obj
 
 
@@ -232,7 +236,12 @@ def compose_frame(base, effects, f: int, T: int, anim: dict, depth: np.ndarray |
     """One output frame. Single code path for serial previews, parallel workers and loop checks."""
     fr = base.copy()
     for e in effects:
-        fr = e(fr, f % T)
+        nearer = getattr(e, "in_front", None)
+        if nearer is None:
+            fr = e(fr, f % T)
+        else:  # things nearer than the effect's depth keep the picture as it was before the effect
+            new = e(fr, f % T)
+            fr = new + (fr - new) * nearer
     M = camera_matrix(anim.get("camera"), f, T, fr.shape[1], fr.shape[0])
     if M is not None and depth is not None:
         mx, my = parallax_maps(M, depth, float(anim["camera"]["parallax"]))

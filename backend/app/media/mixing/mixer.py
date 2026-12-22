@@ -276,6 +276,37 @@ class Channel:
         return y * self.pan[None, :] * g[:, None]
 
 
+class Room:
+    """The room the sounds are heard in: a soft reverb on the mix (audio.room = {"amount": 0.2, "size": 0.4}).
+
+    size 0 = small panelled study (0.3 s), 1 = big stone hall (2 s). The reverb is a convolution with a seeded
+    decaying-noise response, overlap-added across chunks, so the result does not depend on the chunk size."""
+
+    def __init__(self, spec: dict, sr: int, seed: int):
+        self.amount = float(np.clip(spec.get("amount", 0.2), 0, 1))
+        size = float(np.clip(spec.get("size", 0.4), 0, 1))
+        rt60 = 0.3 + 1.7 * size
+        n = int(sr * min(3.0, rt60 * 1.2))
+        t = np.arange(n) / sr
+        rng = np.random.default_rng([int(seed), 9311])
+        ir = rng.standard_normal((n, 2)) * np.exp(-6.91 * t / rt60)[:, None]  # -60 dB after rt60
+        ir = Filter(sos("lowpass", min(5200 - 2200 * size, 0.45 * sr), sr))(ir)  # walls and books swallow the highs
+        pre = int(sr * (0.008 + 0.02 * size))  # the first reflection arrives a little later in a bigger room
+        ir = np.vstack([np.zeros((pre, 2)), ir])
+        self.ir = ir / np.sqrt((ir ** 2).sum(axis=0, keepdims=True))
+        self.tail = np.zeros((len(self.ir) - 1, 2))
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        from scipy.signal import fftconvolve
+        n = len(x)
+        wet = np.stack([fftconvolve(x[:, c], self.ir[:, c]) for c in (0, 1)], axis=1)
+        wet[:len(self.tail)] += self.tail[:len(wet)]
+        if len(self.tail) > len(wet):
+            wet = np.vstack([wet, self.tail[len(wet):]])
+        self.tail = wet[n:]
+        return wet[:n] * self.amount
+
+
 def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str | None = None, profile: dict | None = None,
            force_s: float | None = None, stats: dict | None = None):
     """Yield (n, 2) float32 chunks of the mix. Master gain, profile low-pass and start/end fades applied.
@@ -298,10 +329,19 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
     fi, fo = int(audio_cfg.get("fade_in_s", 4) * sr), int(audio_cfg.get("fade_out_s", 10) * sr)
     chunk = int(CHUNK_S * sr)
     done = 0
+    rspec = audio_cfg.get("room") or {}
+    room = Room(rspec, sr, base_seed) if float(rspec.get("amount", 0) or 0) > 0 else None
+    wet_ch = [not l.get("dry") for l in layers]  # "dry": true keeps a layer out of the room (e.g. rain outside)
     while done < total:
         y = np.zeros((chunk, 2))
-        for c in chans:
-            y += c.render(chunk)
+        send = np.zeros((chunk, 2)) if room else None
+        for c, w in zip(chans, wet_ch):
+            r = c.render(chunk)
+            y += r
+            if room and w:
+                send += r
+        if room:
+            y += room.process(send)
         if mlp:
             y = mlp(y)
         n = min(chunk, total - done)
