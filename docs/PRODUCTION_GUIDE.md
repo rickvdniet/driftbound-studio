@@ -123,6 +123,14 @@ Near things make the full move, the far background almost none, so a painting re
 a hand-made PNG works too. Object edges stretch softly by a few pixels; above ~0.7, check straight lines near big depth
 steps. Make a new map after approving another image.
 
+**Scene recipes.** When a scene works, save it ("Scene recipes" card, above section 3) and start the next video of
+that kind from it. A recipe holds the effects with their settings, the look, the camera move, the linked events with
+loop variations and the generated sound layers. It does not hold what belongs to one image or one project's files:
+mask shapes, footage overlays, pan layers, imported sounds and the depth map; applying keeps those as the project has
+them and tells you which masks to draw. Glows that followed a footage clip come back with their own flicker: set
+"follows" again after importing a clip. Recipes are files in `workspace/recipes/`, so you can copy or edit them.
+Applying is a config change (an approved preview needs a rebuild) and is refused from the final render onwards.
+
 **Firelight with shape.** On a fire or candle `glow`: `"shape": 0.5` (slider "room shape") lets the depth map shape
 the light: surfaces facing the flame get more, surfaces facing away less, so a mantel, chair or book spine reads as
 solid. The total amount of light stays the same. Use 0.3-0.6 with a wider `radius` (0.15-0.3); at higher values, soft

@@ -363,6 +363,60 @@ def project_config(pid: str, body: ConfigIn, db: Session = DB):
     return {**ser(p), "config_warnings": kept}
 
 
+@api.get("/recipes")
+def recipe_list():
+    from app.services import recipes
+    return recipes.listing()
+
+
+@api.post("/projects/{pid}/recipe")
+def recipe_save(pid: str, body: dict, db: Session = DB):
+    """Save this project's reusable settings as a recipe. The project itself is only read."""
+    from app.services import recipes
+    p = project_or_404(db, pid)
+    try:
+        return recipes.save(str(body.get("name") or ""), p.data, pid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@api.delete("/recipes/{name}")
+def recipe_delete(name: str):
+    from app.services import recipes
+    try:
+        recipes.delete(name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@api.post("/projects/{pid}/apply-recipe")
+def recipe_apply(pid: str, body: dict, db: Session = DB):
+    """Replace this project's effects, look, camera, linked events and generated sound layers by a recipe's.
+    Masks, footage, pan layers, imported sounds and the depth map stay. A config change like any other: an
+    approved preview is invalidated. Refused from the final render onwards."""
+    from app.media.animation.catalog import validate_animation
+    from app.services import recipes
+    from app.services import state_machine as sm
+    p = project_or_404(db, pid)
+    if p.state in sm.ORDER and sm.ORDER.index(p.state) >= sm.ORDER.index("RENDERING") or p.state == "ARCHIVED":
+        raise HTTPException(409, "This project is rendering, finished or archived: recipes are not applied to it")
+    try:
+        rec = recipes.load(str(body.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    anim, audio, scene = recipes.merged(p.data, rec)
+    issues = validate_animation(anim)
+    if issues:
+        raise HTTPException(422, f"The recipe does not fit this version of the studio: {_issue_text(issues)}")
+    try:
+        pipeline.update_config(db, p, anim, audio, None, scene if scene is not None else {})
+    except pipeline.StageError as e:
+        err(e)
+    missing = [m for m in recipes.mask_names(anim["effects"]) if m not in (anim.get("masks") or {})]
+    return {**ser(p), "masks_to_draw": missing, "left_out": rec.get("left_out", [])}
+
+
 @api.get("/effects")
 def effect_catalog(db: Session = DB):
     """Every effect type the renderer supports, with its parameters, ranges and what it does not support."""

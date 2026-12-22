@@ -142,3 +142,37 @@ def test_slow_ebb_starts_at_full_strength_and_never_gets_louder():
     # chunking does not matter: same samples in 1 s and 0.25 s pieces
     c = Channel({**spec, "arc_db": 12, "arc_period_min": 2}, sr, 1)
     assert np.allclose(np.concatenate([c.render(sr // 4) for _ in range(8)]), b[:2 * sr], atol=1e-9)
+
+
+def test_recipes_carry_settings_but_not_files(client, ws):
+    from app.services import recipes
+    src = {"animation": {"effects": [
+               {"type": "glow", "id": "fireglow", "mask": "hearth", "params": {"kind": "fire", "follows": "footage_1", "shape": 0.5}},
+               {"type": "video_overlay", "id": "footage_1", "mask": "flames", "params": {"path": "projects/a/x.mp4"}},
+               {"type": "particles", "id": "dust", "mask": None, "params": {"kind": "dust", "lit_by": "window"}}],
+               "masks": {"hearth": {"rect": [0, 0, 1, 1]}}, "look": {"bloom": 0.5}, "grain": 0.002, "depth": "projects/a/d.png",
+               "camera": {"zoom": 0.02, "parallax": 0.6, "depth": "projects/a/d.png"}},
+           "audio": {"seed": 4, "layers": [{"id": "rain", "type": "rain", "gain_db": -10, "arc_db": 8},
+                                           {"id": "song", "type": "file", "params": {"path": "projects/a/s.wav"}}]},
+           "scene": {"events": {"fire": {"per_loop": 8, "seed": 2}}, "variations": 3}}
+    rec = recipes.save("Test library", src, "a")
+    assert [e["id"] for e in rec["effects"]] == ["fireglow", "dust"] and "follows" not in rec["effects"][0]["params"]
+    assert rec["masks_needed"] == ["hearth", "window"] and rec["left_out"] == ["footage_1", "song"]
+    assert rec["camera"] == {"zoom": 0.02, "parallax": 0.6} and "projects/a" not in str({k: rec[k] for k in ("effects", "camera", "audio")})
+    assert any(r["name"] == "Test library" for r in client.get("/api/recipes").json())
+    # onto a project with its own footage, sound file and masks, without a depth map
+    dst = {"animation": {"effects": [{"type": "stars", "id": "old"},
+                                     {"type": "video_overlay", "id": "footage_9", "mask": "m", "params": {"path": "projects/b/y.mp4"}}],
+                         "masks": {"m": {"rect": [0, 0, 1, 1]}}, "fit": "pad"},
+           "audio": {"seed": 1, "layers": [{"id": "wind", "type": "wind"}, {"id": "own", "type": "sparse", "params": {"samples": []}}]}}
+    anim, audio, scene = recipes.merged(dst, recipes.load("Test library"))
+    assert [e["id"] for e in anim["effects"]] == ["fireglow", "dust", "footage_9"] and anim["masks"] == dst["animation"]["masks"]
+    assert anim["fit"] == "pad" and anim["look"] == {"bloom": 0.5} and anim["camera"] == {"zoom": 0.02}
+    assert "shape" not in anim["effects"][0]["params"]
+    assert [l["id"] for l in audio["layers"]] == ["rain", "own"] and audio["seed"] == 4 and scene["variations"] == 3
+    assert dst["animation"]["effects"][0]["id"] == "old"  # the input is not modified
+    assert client.post("/api/projects/nope/apply-recipe", json={"name": "Test library"}).status_code == 404
+    client.delete("/api/recipes/Test library")
+    assert not any(r["name"] == "Test library" for r in client.get("/api/recipes").json())
+    with pytest.raises(ValueError):
+        recipes.save("../..", src, "a")

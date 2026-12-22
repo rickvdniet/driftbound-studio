@@ -51,10 +51,12 @@ export function ProjectWorkspace({ id }: { id: string }) {
       {d.last_error && !running && <Card title={`Last error (job #${d.last_error.job}${d.last_error.at ? `, ${new Date(d.last_error.at).toLocaleString()}` : ""})`}><div className="text-sm text-rose-300">{d.last_error.type}: {d.last_error.error}</div>
         <div className="mt-2"><Btn onClick={() => api.post(`/jobs/${d.last_error.job}/retry`).then(reload)}>Retry that stage</Btn></div></Card>}
 
+      <Guide p={p} />
       <Brief brief={d.brief} />
       <Images p={p} images={assets("image")} reload={reload} />
       {d.approved_image_asset_id && <>
         <Masks p={p} reload={reload} />
+        <Recipes p={p} reload={reload} />
         <Animation p={p} reload={reload} />
         <LinkedEvents p={p} reload={reload} />
         <Audio p={p} stems={assets("audio_layer")} reload={reload} />
@@ -64,6 +66,51 @@ export function ProjectWorkspace({ id }: { id: string }) {
       {d.qa_technical && <Review p={p} thumbs={assets("thumbnail").filter((t: any) => t.role !== "history")} reload={reload} />}
       <Provenance p={p} reload={reload} />
     </div>
+  );
+}
+
+/** Where this project stands and what to do next, in plain words. Reads the project only. */
+function Guide({ p }: { p: any }) {
+  const d = p.data, anim = d.animation ?? {};
+  const [open, setOpen] = useState(true);
+  const order = ["IMAGE_APPROVED", "PREVIEW_READY", "PREVIEW_APPROVED", "RENDERING", "QUALITY_CHECK", "FINAL_REVIEW", "APPROVED", "READY_FOR_UPLOAD", "UPLOADING_PRIVATE", "UPLOADED_PRIVATE", "PUBLISH_APPROVED", "SCHEDULED", "PUBLISHED"];
+  const at = (s: string) => order.indexOf(p.state) >= order.indexOf(s) && order.includes(p.state);
+  const hasImage = !!d.approved_image_asset_id;
+  const maskNames = [...new Set((anim.effects ?? []).filter((e: any) => e.enabled !== false).flatMap((e: any) =>
+    [e.mask, e.params?.spill_mask, e.params?.lit_by].filter((m: any) => typeof m === "string" && m !== "glow")))] as string[];
+  const noMask = maskNames.filter((m) => !anim.masks?.[m]);
+  const hasDepth = p.assets.some((a: any) => a.kind === "depth_map" && a.meta?.image_asset_id === d.approved_image_asset_id);
+  const usesDepth = !!(anim.camera?.parallax || (anim.effects ?? []).some((e: any) => e.params?.shape));
+  const items: any[] = d.qa_auto?.items ?? [];
+  const fails = items.filter((i) => i.status === "fail"), warns = items.filter((i) => i.status === "warn");
+  const built = at("PREVIEW_READY") || p.preview_approved;
+  const nvar = d.scene?.variations ?? 1;
+  const steps: [boolean, string, string][] = [
+    [hasImage, "Choose the picture", "Section 1: import or generate, upscale to 4K if it is smaller, then Approve."],
+    [hasImage && !noMask.length, "Mark the areas",
+      noMask.length ? `Section 2: draw ${noMask.join(", ")}. Effects without their area cover the whole picture or fail to build.`
+        : "Section 2: one area per thing that moves or glows (window, flames, candle)."],
+    [hasImage && (anim.effects ?? []).length > 0, "Add motion and light", "Section 3: start from a scene recipe, or add effects one by one. Check each with \"Refresh frame\"."],
+    [hasDepth || !hasImage ? hasDepth : false, "Optional: depth", hasDepth ? (usesDepth ? "In use by the camera or the firelight." : "Depth map made. Try camera depth 0.5 and room shape 0.4 on the fire glow.")
+      : "\"Make depth map\" in section 3 unlocks the camera with depth and firelight that follows the room."],
+    [!!d.audio?.layers?.length, "Build the sound", "Sound section: layers, their levels, and a slow ebb on rain or wind so the hours differ."],
+    [built, "Build the preview", `Start with the fast preview (half size) to judge the look. Then build the real preview${nvar > 1 ? ` (${nvar} loop variations: ${nvar}× as long)` : ""}.`],
+    [built && !fails.length, "Read the checks",
+      !items.length ? "After a preview build, the automatic checks appear here."
+        : fails.length ? `${fails.length} to fix: ${fails.slice(0, 3).map((i) => i.check).join("; ")}${fails.length > 3 ? "…" : ""}. Each one names the effect and what was measured.`
+        : `All passed${warns.length ? `, ${warns.length} to look at: ${warns.slice(0, 2).map((i) => i.check).join("; ")}` : ""}.`],
+    [!!p.preview_approved, "Approve the preview", "Watch one whole loop, with sound, on the screen people will use. This is your decision; any later change to effects or sound asks for it again."],
+    [at("QUALITY_CHECK"), "Render the full video", "The approved loop is repeated without re-encoding, so this is mostly waiting for the sound."],
+    [at("APPROVED"), "Review and approve the final", "Skip through the start, the middle and the end. Check thumbnail, title and description."],
+    [at("UPLOADED_PRIVATE"), "Upload as private", "Uploads are always private first. Publishing is a separate approval."],
+  ];
+  const next = steps.findIndex(([done, title]) => !done && !title.startsWith("Optional"));
+  return (
+    <Card title={next < 0 ? "Guide: everything is done" : `Guide: next is "${steps[next][1]}"`} actions={<Btn onClick={() => setOpen(!open)}>{open ? "Hide" : "Show steps"}</Btn>}>
+      {open && <ol className="space-y-1 text-sm">{steps.map(([done, title, text], i) => (
+        <li key={title} className={i === next ? "text-white" : "text-white/50"}>
+          <span className="inline-block w-5">{done ? "✓" : i === next ? "→" : "·"}</span><b>{title}.</b> {text}</li>))}</ol>}
+    </Card>
   );
 }
 
@@ -267,6 +314,37 @@ const LOOK_PRESETS: Record<string, any> = {
 };
 
 /** Finishing pass (animation.look) and camera move with optional depth (animation.camera). */
+/** Scene recipes: reuse a finished scene's effects, look, camera, linked events and generated sound. */
+function Recipes({ p, reload }: { p: any; reload: () => void }) {
+  const [list, setList] = useState<any[]>([]);
+  const [pick, setPick] = useState("");
+  const [name, setName] = useState("");
+  const [msg, setMsg] = useState("");
+  const load = () => api.get("/recipes").then((r: any) => { setList(r); if (!r.some((x: any) => x.name === pick)) setPick(r[0]?.name ?? ""); }).catch(() => {});
+  useEffect(() => { load(); }, []);
+  const cur = list.find((r) => r.name === pick);
+  const fail = (x: any) => setMsg(String(x.message ?? x));
+  return (
+    <Card title="Scene recipes (reuse a finished scene)">
+      <div className="flex flex-wrap items-end gap-2 text-xs">
+        <Field label="Start from a recipe"><select aria-label="Recipe" className={inputCls} value={pick} onChange={(e) => setPick(e.target.value)}>
+          {!list.length && <option value="">(none saved yet)</option>}{list.map((r) => <option key={r.name}>{r.name}</option>)}</select></Field>
+        <Btn disabled={!cur} onClick={() => confirmThen(`Apply "${pick}"? This replaces this project's effects, look, camera, linked events and generated sound layers. Masks, footage, pan layers and imported sounds stay. An approved preview needs a rebuild.`,
+          () => api.post(`/projects/${p.id}/apply-recipe`, { name: pick }).then((r: any) => {
+            setMsg(r.masks_to_draw?.length ? `Applied. Draw these masks in section 2: ${r.masks_to_draw.join(", ")}.` : "Applied."); reload(); }).catch(fail))}>Apply to this project</Btn>
+        {cur && <Btn kind="danger" onClick={() => confirmThen(`Delete the recipe "${pick}"? Projects that used it keep their settings.`, () => api.del(`/recipes/${encodeURIComponent(pick)}`).then(load).catch(fail))}>Delete</Btn>}
+        <span className="mx-2 text-white/30">|</span>
+        <Field label="Save this project as a recipe"><input aria-label="Recipe name" className={inputCls} value={name} placeholder="e.g. Rainy library" onChange={(e) => setName(e.target.value)} /></Field>
+        <Btn disabled={!name.trim()} onClick={() => api.post(`/projects/${p.id}/recipe`, { name }).then((r: any) => {
+          setMsg(`Saved "${r.name}".${r.left_out?.length ? ` Not included (they belong to this project's files): ${r.left_out.join(", ")}.` : ""}`); setName(""); load(); }).catch(fail)}>Save</Btn>
+      </div>
+      {cur && <p className="mt-2 text-xs text-white/60">Effects: {cur.effects.join(", ") || "none"}. Sound: {cur.layers.join(", ") || "none"}.
+        {cur.masks_needed.length ? ` Needs masks: ${cur.masks_needed.join(", ")}.` : ""}{cur.from_project ? ` Saved from ${cur.from_project}.` : ""}</p>}
+      {msg && <p className="mt-1 text-xs text-amber-200">{msg}</p>}
+    </Card>
+  );
+}
+
 function LookCamera({ p, reload, refresh }: { p: any; reload: () => void; refresh: () => void }) {
   const anim = p.data.animation;
   const look = anim.look ?? {}, cam = anim.camera ?? {};
