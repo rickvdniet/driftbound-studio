@@ -123,6 +123,12 @@ Near things make the full move, the far background almost none, so a painting re
 a hand-made PNG works too. Object edges stretch softly by a few pixels; above ~0.7, check straight lines near big depth
 steps. Make a new map after approving another image.
 
+**Firelight with shape.** On a fire or candle `glow`: `"shape": 0.5` (slider "room shape") lets the depth map shape
+the light: surfaces facing the flame get more, surfaces facing away less, so a mantel, chair or book spine reads as
+solid. The total amount of light stays the same. Use 0.3-0.6 with a wider `radius` (0.15-0.3); at higher values, soft
+outlines can show where the depth map's edges don't match the artwork exactly. Costs nothing per frame. The depth map
+is `animation.depth` (set by the slider).
+
 **Look** (finishing pass, off by default): `animation.look = {"bloom": 0.5, "vignette": 0.4, "warmth": 0.25,
 "contrast": 0.15}` (also `saturation`, and `bloom_threshold` 0.4: lower = more things glow). It works on the whole
 frame, effects included, so fire and candle light spill softly and pulse with the flame. `contrast` also deepens the

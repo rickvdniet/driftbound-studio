@@ -67,6 +67,8 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
                 raise ValueError(f"Effect '{e.get('id', e['type'])}': {key} '{name}' is not a mask of this project "
                                  f"(masks: {sorted(anim.get('masks') or {})})")
             params["_mask_" + key] = build_mask(spec, w, h, workspace)
+    if e["type"] == "glow" and float(params.get("shape", 0) or 0) > 0 and w == frame_w:  # not on pan strips
+        params["_depth"] = read_depth(anim, w, h, workspace, f"Glow '{e.get('id', 'glow')}' with shape")
     obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
     obj.cfg = e  # QA reports and measures per effect
     return obj
@@ -176,17 +178,28 @@ def camera_matrix(cam: dict | None, f: int, T: int, w: int, h: int):
 PARALLAX_SMOOTH = 0.008  # depth blur (fraction of the width): object edges stretch softly instead of tearing
 
 
+def depth_path(anim: dict) -> str | None:
+    return anim.get("depth") or (anim.get("camera") or {}).get("depth")
+
+
 def load_depth(anim: dict, w: int, h: int, workspace: Path) -> np.ndarray | None:
     """Depth map for camera.parallax (white = near), cropped exactly like the artwork; None when not used."""
     cam = anim.get("camera") or {}
     if not float(cam.get("parallax", 0) or 0) or not float(cam.get("zoom", 0) or 0):
         return None
-    if not cam.get("depth"):
-        raise ValueError("camera.parallax needs a depth map: make one for the approved image (section 3), or set camera.depth")
-    path = Path(workspace) / cam["depth"]
+    d = read_depth(anim, w, h, workspace, "camera.parallax")
+    return np.clip(cv2.GaussianBlur(d, (0, 0), PARALLAX_SMOOTH * w), 0, 1)
+
+
+def read_depth(anim: dict, w: int, h: int, workspace: Path, user: str) -> np.ndarray:
+    """The project's depth map (0 = far, 1 = near) fitted to the frame exactly like the artwork."""
+    rel = depth_path(anim)
+    if not rel:
+        raise ValueError(f"{user} needs a depth map: click \"Make depth map\" in section 3 (or set animation.depth)")
+    path = Path(workspace) / rel
     raw = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_ANYDEPTH) if path.exists() else None
     if raw is None:
-        raise ValueError(f"cannot read the depth map {cam['depth']}")
+        raise ValueError(f"cannot read the depth map {rel}")
     d = raw.astype(np.float32) / (65535 if raw.dtype == np.uint16 else 255)
     ih, iw = d.shape
     fx, fy = anim.get("focus", (0.5, 0.5))
@@ -201,7 +214,7 @@ def load_depth(anim: dict, w: int, h: int, workspace: Path) -> np.ndarray | None
     else:
         x, y = int((nw - w) * fx), int((nh - h) * fy)
         d = d[y:y + h, x:x + w]
-    return np.clip(cv2.GaussianBlur(d, (0, 0), PARALLAX_SMOOTH * w), 0, 1)
+    return np.ascontiguousarray(d)
 
 
 def parallax_maps(M, depth: np.ndarray, parallax: float) -> tuple[np.ndarray, np.ndarray]:

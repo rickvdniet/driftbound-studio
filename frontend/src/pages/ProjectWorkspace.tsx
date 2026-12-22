@@ -227,6 +227,15 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                 streak {e.params.streak}: each particle gets a fading tail of {e.params.streak} × its speed per frame</div> : null}
               {e.type === "glass_reflection" && <div className="text-xs text-white/50">
                 static mirror image of the room on the glass, drawn on top of everything (pan layers, snow); blur radius {e.params?.radius ?? 0.025} of the width, opacity {e.params?.opacity ?? 0.1}</div>}
+              {e.type === "glow" && e.params?.kind !== "ambient" && !e.attach_to && (() => {
+                const dm = p.assets.filter((a: any) => a.kind === "depth_map" && a.meta?.image_asset_id === p.data.approved_image_asset_id).sort((a: any, b: any) => b.id - a.id)[0];
+                const path = anim.depth ?? anim.camera?.depth ?? dm?.path;
+                if (!path) return <div className="text-xs text-white/50">Light that follows the room's shape: make a depth map first (Camera, below).</div>;
+                return <label className="text-xs" title="Surfaces facing the flame get more light, surfaces facing away less. 0.3-0.6 is a good range; check object edges in the frame preview">
+                  room shape <input aria-label="Glow room shape" type="range" min={0} max={1} step={0.05} defaultValue={e.params?.shape ?? 0}
+                    onPointerUp={async (ev) => { const v = +(ev.target as HTMLInputElement).value; if (v === (e.params?.shape ?? 0)) return;
+                      await api.put(`/projects/${p.id}/config`, { animation: { ...anim, depth: path, effects: anim.effects.map((x: any, j: number) => j === i ? { ...x, params: { ...x.params, shape: v } } : x) } }); reload(); setBust(Date.now()); }} /> {e.params?.shape ?? 0}</label>;
+              })()}
               {e.type === "video_overlay" && <FootageScan p={p} e={e} set={(params) => setFx(i, { params })} reload={reload} />}
               {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>

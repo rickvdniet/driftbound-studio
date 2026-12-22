@@ -30,6 +30,8 @@ ANIMATION_KEYS = {
                               "point it pushes towards, drift: 0..1 sideways drift inside the zoom margin, cycles: 1}. "
                               "Returns exactly to the start frame at the loop point. With parallax (0..1) and depth "
                               "(workspace path of a depth PNG, white = near) near things move more than far things"},
+    "depth": {"type": "string", "default": None,
+              "description": "Workspace path of the image's depth map (PNG, white = near); used by glow shape and camera parallax"},
     "look": {"type": "object", "default": None,
              "description": "Finishing pass over the whole frame (off when omitted): {bloom: 0..1 glow around lights, "
                             "bloom_threshold: 0.4, vignette: 0..1, warmth: -1..1, saturation: -1..1, contrast: 0..1}"},
@@ -119,6 +121,11 @@ def _check_value(key: str, v, s: dict) -> str | None:
     return None
 
 
+def _workspace_path(v) -> bool:
+    return isinstance(v, str) and bool(v) and not v.startswith(("/", "\\")) and ":" not in v \
+        and ".." not in v.replace("\\", "/").split("/")
+
+
 def validate_animation(anim: dict) -> list[dict]:
     """Every problem in animation.effects: unknown effect types, unknown or misspelled params, wrong types and
     out-of-range values. Returns [{effect, param, message}] (empty when valid)."""
@@ -136,11 +143,13 @@ def validate_animation(anim: dict) -> list[dict]:
                     if _check_value(k, v, {"type": "point", "min": 0, "max": 1}):
                         issues.append({"effect": "camera", "param": k, "message": "focus must be [x, y] fractions of the frame"})
                 elif k == "depth":
-                    if v is not None and (not isinstance(v, str) or v.startswith(("/", "\\")) or ":" in v
-                                          or ".." in v.replace("\\", "/").split("/")):
+                    if v is not None and not _workspace_path(v):
                         issues.append({"effect": "camera", "param": k, "message": "depth must be a workspace path to a PNG"})
                 elif not _is_num(v) or not rng_[0] <= v <= rng_[1]:
                     issues.append({"effect": "camera", "param": k, "message": f"{k} must be a number from {rng_[0]} to {rng_[1]} (got {v!r})"})
+    dp = (anim or {}).get("depth")
+    if dp is not None and not _workspace_path(dp):
+        issues.append({"effect": "depth", "param": None, "message": "depth must be a workspace path to a PNG"})
     look = (anim or {}).get("look")
     if look is not None and not isinstance(look, dict):
         issues.append({"effect": "look", "param": None, "message": "look must be an object like {\"bloom\": 0.4}"})
@@ -205,7 +214,7 @@ def apply_overrides(anim: dict, overrides: dict | None) -> dict:
     """
     out = copy.deepcopy(anim)
     ov = overrides or {}
-    unknown = set(ov) - {"effects", "add_effects", "masks", "grain", "grain_seed", "fit", "focus", "look", "camera"}
+    unknown = set(ov) - {"effects", "add_effects", "masks", "grain", "grain_seed", "fit", "focus", "look", "camera", "depth"}
     if unknown:
         raise ValueError(f"unknown override keys {sorted(unknown)}; allowed: effects, add_effects, masks, grain, grain_seed, fit, focus, look, camera")
     by_id = {e.get("id"): e for e in out.get("effects", [])}
@@ -225,7 +234,7 @@ def apply_overrides(anim: dict, overrides: dict | None) -> dict:
     out["effects"] = out.get("effects", []) + copy.deepcopy(list(ov.get("add_effects") or []))
     if ov.get("masks"):
         out["masks"] = {**(out.get("masks") or {}), **ov["masks"]}
-    for k in ("grain", "grain_seed", "fit", "focus", "look", "camera"):
+    for k in ("grain", "grain_seed", "fit", "focus", "look", "camera", "depth"):
         if k in ov:
             out[k] = ov[k]
     return out

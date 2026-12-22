@@ -448,6 +448,36 @@ class Fog(Effect):
         return out
 
 
+RELIEF = 0.35  # how deep the scene is, relative to its width (depth maps have no real scale)
+
+
+def facing_light(depth: np.ndarray, source: np.ndarray, area: np.ndarray) -> np.ndarray:
+    """How much each surface faces a light source (the centre of `source`, at its depth), from the depth map.
+
+    The depth map is read as a relief: its slopes give the surface directions. Result: 0 for surfaces turned away,
+    scaled so the light over `area` keeps its total (the glow gets a shape, not another strength), at most 2.5."""
+    h, w = depth.shape
+    ht = cv2.GaussianBlur(depth.astype(np.float32), (0, 0), max(1.0, 0.008 * w)) * (RELIEF * w)
+    gx, gy = cv2.Sobel(ht, cv2.CV_32F, 1, 0, ksize=3) / 8, cv2.Sobel(ht, cv2.CV_32F, 0, 1, ksize=3) / 8
+    inv = 1 / np.sqrt(gx * gx + gy * gy + 1)
+    m = float(source.sum())
+    if m <= 0:
+        return np.ones((h, w), np.float32)
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    sx, sy = float((xs * source).sum() / m), float((ys * source).sum() / m)
+    sz = float((ht * source).sum() / m) + 0.04 * w  # a flame burns a little in front of what is behind it
+    lx, ly, lz = sx - xs, sy - ys, sz - ht
+    ln = np.sqrt(lx * lx + ly * ly + lz * lz) + 1e-6
+    facing = np.clip((-gx * lx - gy * ly + lz) * inv / ln, 0, 1)
+    # A jump in depth (the edge of an object in front of a wall) is not a surface: there the light falls as on
+    # a flat wall, or every object would get an embossed outline.
+    trust = 1 / (1 + (gx * gx + gy * gy) / 0.6 ** 2)
+    facing = trust * facing + (1 - trust) * np.clip(lz / ln, 0, 1)
+    facing = cv2.GaussianBlur(facing, (0, 0), max(1.0, 0.002 * w))
+    mean = float((facing * area).sum() / (area.sum() + 1e-6))
+    return np.minimum(facing / max(mean, 0.05), 2.5).astype(np.float32)
+
+
 class Glow(Effect):
     """Fireplace glow / candle flicker / subtle lighting variation inside the (blurred) mask.
     params: kind(fire|candle|ambient), amount, color, radius (fraction of width; light spill around the mask for
@@ -472,8 +502,11 @@ class Glow(Effect):
                                                     "and dims with the clip's real brightness instead of its own flicker"},
         "follow_smooth_s": {"type": "number", "default": 0.15, "min": 0, "max": 5, "unit": "s",
                             "description": "Smoothing of the followed brightness (light reacts a little softer than the flame)"},
+        "shape": {"type": "number", "default": 0, "min": 0, "max": 1,
+                  "description": "Fire/candle: how much the room's shape (from the depth map) shapes the light. Surfaces "
+                                 "facing the flame get more of it, surfaces facing away less. Needs a depth map"},
     }
-    NOT_SUPPORTED = ["moving light sources", "shadows", "colour temperature shifts over time"]
+    NOT_SUPPORTED = ["moving light sources", "cast shadows", "colour temperature shifts over time"]
     NEEDS_MASK = True
 
     def setup(self):
@@ -489,6 +522,9 @@ class Glow(Effect):
             rad = float(self.p.get("radius", 0.06)) * self.w
             self.area = cv2.GaussianBlur(self.mask, (0, 0), max(1, rad))
         self.area /= self.area.max() + 1e-6
+        shape = float(self.p.get("shape", 0) or 0)
+        if shape > 0 and kind != "ambient" and self.p.get("_depth") is not None:
+            self.area = (self.area * ((1 - shape) + shape * facing_light(self.p["_depth"], self.mask, self.area))).astype(np.float32)
         self.color = hex2bgr(self.p.get("color", {"fire": "#FF9A40", "candle": "#FFC070", "ambient": "#FFFFFF"}[kind]))
         self.amount = float(self.p.get("amount", {"fire": 0.18, "candle": 0.12, "ambient": 0.03}[kind]))
         self.kind = kind

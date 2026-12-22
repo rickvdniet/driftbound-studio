@@ -104,3 +104,25 @@ def test_depth_map_needs_the_model(tmp_path, monkeypatch):
     monkeypatch.setattr(depth, "find_model", lambda: None)
     with pytest.raises(ValueError, match="Depth maps"):
         depth.make_depth_map(tmp_path / "a.png", tmp_path / "b.png")
+
+
+def test_glow_shape_lights_surfaces_facing_the_flame(tmp_path):
+    from app.media.animation.effects import Glow, facing_light
+    w, h = 200, 100
+    x = np.arange(w, dtype=np.float32)[None, :].repeat(h, 0)
+    depth = np.clip(1 - np.abs(x - 130) / 30, 0, 1) * 0.5  # a ridge at x = 130; the flame is left of it
+    src = np.zeros((h, w), np.float32)
+    src[45:55, 30:40] = 1
+    area = np.ones((h, w), np.float32)
+    f = facing_light(depth, src, area)
+    assert f[50, 115] > 1.5 * f[50, 145] and f.max() <= 2.5 and abs(float(f.mean()) - 1) < 0.15
+    base = np.full((h, w, 3), 0.3, np.float32)
+    mk = lambda p: Glow(w, h, 30, 10, {"kind": "fire", "radius": 0.5, **p}, src, 1, base)
+    plain, shaped = mk({}), mk({"shape": 1.0, "_depth": depth})
+    assert np.array_equal(plain.area, mk({"shape": 0, "_depth": depth}).area)
+    assert shaped.area[50, 115] > shaped.area[50, 145] * 1.5 and plain.area[50, 115] > plain.area[50, 145] * 0.9
+    assert validate_animation({"effects": [{"type": "glow", "mask": "m", "params": {"shape": 0.5}}], "depth": "p/d.png"}) == []
+    assert validate_animation({"effects": [], "depth": "/etc/x.png"})[0]["effect"] == "depth"
+    with pytest.raises(ValueError, match="needs a depth map"):
+        rnd.build_effects(base, {"effects": [{"type": "glow", "mask": {"rect": [0.1, 0.4, 0.2, 0.6]}, "params": {"shape": 0.5}}]},
+                          w, h, 30, 10, tmp_path)
