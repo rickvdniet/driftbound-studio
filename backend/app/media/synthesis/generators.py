@@ -555,8 +555,57 @@ def forced_in_chunk(layer, n):
             if t0 <= int(round(it["t"] * layer.sr)) < t1]
 
 
+class GlassTapsLayer(EventLayer):
+    """Single taps on a window pane: rain drops ("rain") or dry snow grains ("dry_snow") hitting the glass.
+    Never a rhythm: the moments come from a random process whose rate itself drifts, and every tap has its own
+    level, tone, length and small left/right position. Not tied to the loop: it is different over the whole video.
+
+    params: per_minute (40), softness 0-1 (0.6; higher = duller and quieter), character "rain" | "dry_snow",
+            pan_width (0.35), position (-1..1, where the window is), gust_source "scene" (more taps in a gust)"""
+
+    def setup(self):
+        super().setup()
+        self.base = max(0.0, float(self.p.get("per_minute", 40))) / 60
+        self.soft = float(np.clip(self.p.get("softness", 0.6), 0, 1))
+        self.snow = self.p.get("character", "rain") == "dry_snow"
+        self.drift = SmoothRandom(self.rng, 1 / 25, self.sr)  # slow swell of the rate: lulls and denser moments
+        self.gust = SceneGust(self.p["_gust"], self.sr) if self.p.get("_gust") is not None else None
+        self.centre, self.width = float(self.p.get("position", 0.0)), float(self.p.get("pan_width", 0.35))
+
+    def times(self, n):
+        rate = self.base * float(np.clip(1 + 0.7 * self.drift(n)[n // 2], 0.15, 2.2))
+        if self.gust is not None:  # the scene's gust signal, the same one that moves the trees
+            rate *= float(np.clip(1 + 0.9 * self.gust(n)[n // 2], 0.2, 2.2))
+        return np.sort(self.rng.integers(0, n, self.rng.poisson(rate * n / self.sr)))
+
+    def grain(self, f, tau_ms, ms):
+        d = self.decay(ms, tau_ms)
+        att = np.minimum(np.arange(len(d)) / max(1.0, self.sr * (0.0004 + 0.002 * self.soft)), 1)  # softer = slower onset
+        return signal.sosfilt(sos("band", (f * 0.7, f * 1.4), self.sr), self.rng.standard_normal(len(d))) * d * att
+
+    def event(self):
+        r, top = self.rng, 1 - 0.6 * self.soft  # softness lowers the tone and the level
+        if self.snow:  # one to three tiny dry grains, close together
+            n_g = int(r.integers(1, 4))
+            mono = np.zeros(int(self.sr * 0.09))
+            for _ in range(n_g):
+                g = self.grain(r.uniform(2500, 7000) * top, r.uniform(0.6, 2.0), 12)
+                s = int(r.uniform(0, 0.05) * self.sr)
+                mono[s:s + len(g)] += g[:len(mono) - s] * r.uniform(0.5, 1.0)
+            amp = np.exp(min(r.normal(-2.6, 0.5), -2.2))  # no single loud grain
+        else:  # a drop: a short tick plus the lower knock of the pane
+            tick = self.grain(r.uniform(1400, 4200) * top, r.uniform(1.5, 5.0), 30)
+            body = self.grain(r.uniform(280, 700), r.uniform(8, 18), 70)
+            mono = np.zeros(len(body))
+            mono[:len(tick)] += tick
+            mono += body * r.uniform(0.25, 0.7)
+            amp = np.exp(min(r.normal(-2.0, 0.65), -1.5))  # no single loud tap: calm for sleep
+        level = 4.0 * self.p.get("level", 1.0) * (1 - 0.5 * self.soft)
+        return self.pan(mono * amp * level, float(np.clip(self.centre + r.uniform(-self.width, self.width), -1, 1)))
+
+
 GENERATORS = {
     "noise": NoiseLayer, "hum": HumLayer, "ventilation": VentilationLayer, "wind": WindLayer, "ocean": OceanLayer,
     "drone": DroneLayer, "rain": RainLayer, "fire": FireLayer, "rhythm": RhythmLayer, "thunder": ThunderLayer,
-    "underwater": UnderwaterLayer,
+    "underwater": UnderwaterLayer, "glass_taps": GlassTapsLayer,
 }

@@ -20,7 +20,7 @@ function Heartbeat({ job }: { job: any }) {
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
 const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops"];
-const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater"];
+const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater", "glass_taps"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
   const { data: p, error, reload } = useData<any>(`/projects/${id}`, 3000);
@@ -619,7 +619,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
   const all = (fn: (a: HTMLAudioElement) => void) => Object.values(players.current).forEach((a) => a && fn(a));
   return (
     <Card title="4 · Soundscape (procedural synthesis + licensed recordings)" actions={<>
-      <select aria-label="Add layer" className={inputCls} onChange={(e) => { if (e.target.value) put([...audio.layers, { id: `${e.target.value}_${audio.layers.length}`, type: e.target.value, gain_db: -18, seed: audio.layers.length + 11, params: {}, ...(e.target.value === "thunder" ? { highpass_hz: 40 } : {}) }]); e.target.value = ""; }}>
+      <select aria-label="Add layer" className={inputCls} onChange={(e) => { if (e.target.value) put([...audio.layers, { id: `${e.target.value}_${audio.layers.length}`, type: e.target.value, gain_db: -18, seed: audio.layers.length + 11, params: e.target.value === "glass_taps" ? { per_minute: 40, softness: 0.6, character: "rain" } : {}, ...(e.target.value === "thunder" ? { highpass_hz: 40 } : {}) }]); e.target.value = ""; }}>
         <option value="">+ add layer</option>{LAYER_TYPES.map((x) => <option key={x}>{x}</option>)}</select>
       <label className="text-xs">profile <select className={inputCls} value={audio.profile} onChange={(e) => put(audio.layers, { profile: e.target.value })}><option>sleep</option><option>focus</option></select></label>
       <Btn title="Set each layer's pan so it averages to the middle, measured on the stems of the last preview build"

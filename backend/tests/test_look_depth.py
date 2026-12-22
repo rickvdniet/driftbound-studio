@@ -216,6 +216,28 @@ def test_light_rays_fall_from_the_window_in_their_direction(tmp_path):
     assert np.array_equal(rnd.compose_frame(base, eff, 0, T, anim), rnd.compose_frame(base, eff, T, T, anim))
 
 
+def test_linked_light_rays_rise_with_the_lightning_and_stay_seamless(tmp_path):
+    from app.media import events as ev
+    base = np.full((H, W, 3), 0.15, np.float32)
+    fps, loop = 12, 20.0
+    n = int(fps * loop)
+    scene = {"events": {"lightning": {"per_loop": 2, "seed": 1, "distance": "close"}}, "loop_seconds": loop}
+    rays = {"type": "light_rays", "id": "moon", "mask": {"rect": [0.2, 0.1, 0.4, 0.4], "feather": 0},
+            "params": {"angle": 45, "length": 0.4, "strength": 0.2, "breathe": 0}}
+    plain = {"effects": [rays], "_scene": scene}
+    linked = {"effects": [{**rays, "params": {**rays["params"], "link": "lightning"}}], "_scene": scene}
+    assert validate_animation(linked) == []
+    e0, e1 = rnd.build_effects(base, plain, W, H, n, fps, tmp_path), rnd.build_effects(base, linked, W, H, n, fps, tmp_path)
+    spot = lambda eff, anim, f: float(rnd.compose_frame(base, eff, f, n, anim)[100:130, 150:200].mean())
+    t_flash = ev.get(scene, "lightning", loop)[1][0]["t"]
+    at, calm = int(round((t_flash + 0.08) * fps)) % n, int(round((t_flash - 1.0) * fps)) % n
+    assert 2 < spot(e1, linked, at) - spot(e0, plain, at) < 6  # brighter at the flash, but soft
+    assert abs(spot(e1, linked, calm) - spot(e0, plain, calm)) < 0.6  # and exactly the normal light before it
+    assert np.array_equal(rnd.compose_frame(base, e1, 0, n, linked), rnd.compose_frame(base, e1, n, n, linked))
+    assert np.array_equal(rnd.compose_frame(base, e0, at, n, plain), rnd.compose_frame(base, rnd.build_effects(
+        base, {"effects": [rays]}, W, H, n, fps, tmp_path), at, n, {"effects": [rays]}))  # without link: as before
+
+
 def test_behind_hides_an_effect_where_things_are_nearer(tmp_path):
     depth = np.zeros((100, 200), np.uint16)
     depth[:, 100:] = 65535  # right half: something near
@@ -277,3 +299,32 @@ def test_audio_check_names_rumble_limiter_and_event_levels(tmp_path):
     assert any(i["check"] == "The limiter never had to work" for i in r["items"])
     r = run(new * 60, "loud")
     assert any(i["level"] == "warn" and "loud for a calm video" in i["check"] for i in r["items"])
+
+
+def test_glass_taps_are_irregular_seeded_and_not_tied_to_the_loop():
+    from app.media.synthesis.generators import GENERATORS
+    from app.media.wind import gust_for
+    sr = 16000
+    def make(secs, seed=3, **p):
+        layer = GENERATORS["glass_taps"](sr=sr, seed=seed, **p)
+        return np.concatenate([layer.render(sr) for _ in range(secs)]), layer
+    y, layer = make(120, per_minute=60)
+    assert np.array_equal(y, make(120, per_minute=60)[0]) and not np.array_equal(y, make(120, seed=4, per_minute=60)[0])
+    assert 60 < layer.n_events < 200 and not np.allclose(y[:60 * sr], y[60 * sr:])  # the second minute is new
+    env = np.abs(y).max(axis=1).reshape(-1, sr // 100).max(axis=1)
+    on = np.flatnonzero((env[1:] > 0.02 * env.max()) & (env[:-1] <= 0.02 * env.max())) / 100
+    gaps = np.diff(on)
+    assert gaps.std() / gaps.mean() > 0.5  # no steady rhythm (a metronome would be 0)
+    peaks = np.array([np.abs(y[int(t * sr):int(t * sr) + sr // 20]).max() for t in on])
+    assert peaks.max() / np.median(peaks) > 1.5  # levels differ
+    assert abs(float(np.sqrt((y[:, 0] ** 2).mean()) / np.sqrt((y[:, 1] ** 2).mean())) - 1) < 0.25  # centred on average
+    left = make(60, per_minute=60, position=-0.8, pan_width=0.1)[0]
+    assert (left[:, 0] ** 2).mean() > 4 * (left[:, 1] ** 2).mean()
+    centroid = lambda x: float((np.abs(np.fft.rfft(x[:, 0])) * np.fft.rfftfreq(len(x), 1 / sr)).sum() / np.abs(np.fft.rfft(x[:, 0])).sum())
+    hard, soft = make(60, per_minute=60, softness=0.1)[0], make(60, per_minute=60, softness=0.95)[0]
+    assert centroid(soft) < centroid(hard) and np.abs(soft).max() < np.abs(hard).max()
+    snow = make(60, per_minute=60, character="dry_snow")[0]
+    assert centroid(snow) > centroid(make(60, per_minute=60)[0])  # dry snow: lighter, without the knock of the pane
+    scene = {"wind": {"direction": [1, 0], "strength": 0.6, "gustiness": 0.8, "seed": 2}}
+    gusty = make(120, per_minute=60, _gust=gust_for(scene, 60.0))
+    assert gusty[1].n_events != layer.n_events and np.isfinite(gusty[0]).all()

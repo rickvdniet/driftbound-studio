@@ -130,6 +130,17 @@ automatic ones from before your changes (one per 5 minutes at most, the last 40)
 settings change, so a preview of other settings needs a rebuild. "Duplicate" (top right) makes a copy to experiment
 on. The version under the logo has "Check for updates" and "Download update"; restart the studio afterwards.
 
+**Light rays that react to lightning (optional).** Give a `light_rays` effect `"link": "lightning"` (the name of the
+flash schedule). The rays then rise softly with each flash and fade in about a second: `flash` is the strength
+(default 0.8), `flash_fade_s` the fade (default 1.0). Without `link` nothing changes. The reaction is counted in
+the brightness pumping check, so keep it soft.
+
+**Taps on the glass (sound layer `glass_taps`).** Single taps on the window pane on top of the steady rain. Never a
+rhythm: moments, level, tone and left/right position differ per tap, and it is new over the whole video, not per
+loop. `per_minute` (40), `softness` 0-1 (0.6; higher is duller and quieter), `character` "rain" or "dry_snow",
+`position` (-1 left to 1 right, where the window is), `pan_width` (0.35). `"gust_source": "scene"` gives more
+taps during the scene's wind gusts. Start around gain -18 dB and listen; it should be barely there.
+
 **Before/after and close-ups.** Under the frame preview in section 3, "compare with" shows the same frame without
 one effect (or without all) behind a divider you can drag. "5 s close-up" on an effect renders five seconds of that
 effect's area at full output resolution, with every effect on and no sound, starting at the frame preview's time:

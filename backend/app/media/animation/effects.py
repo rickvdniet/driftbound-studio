@@ -1837,6 +1837,13 @@ class LightRays(Effect):
         "spread": {"type": "number", "default": 0.25, "min": 0, "max": 1, "description": "How much the shafts widen and soften"},
         "streaks": {"type": "number", "default": 0.5, "min": 0, "max": 1, "description": "Bright and dim bands inside the light"},
         "breathe": {"type": "number", "default": 0.15, "min": 0, "max": 1, "description": "Slow brightness change over the loop"},
+        "link": {"type": "string", "description": "Scene event schedule (e.g. \"lightning\"): the light rises for a moment "
+                                                  "at every flash of that schedule. Omitted: no reaction"},
+        "flash": {"type": "number", "default": 0.8, "min": 0, "max": 4,
+                  "description": "With link: strength of the reaction (0.8 = 1.8 times the normal light at the peak). "
+                                 "Keep it soft: it counts in the brightness pumping check"},
+        "flash_fade_s": {"type": "number", "default": 1.0, "min": 0.05, "max": 5, "unit": "s",
+                         "description": "With link: how slowly the extra light fades after the flash"},
     }
     NOT_SUPPORTED = ["shadows of objects inside the light", "rays that move across the room"]
     NEEDS_MASK = True
@@ -1876,12 +1883,27 @@ class LightRays(Effect):
         if self.box:
             x0, y0, x1, y1 = self.box
             self.light = self.area[y0:y1, x0:x1, None] * self.color * self.strength
+        # linked to a flash schedule: the same moments as the lightning effect and the thunder, in every loop cycle
+        self.flash = None
+        if p.get("link"):
+            from app.media import events as ev
+            _, events, _ = ev.get(p.get("_scene"), p["link"], secs)
+            t, lv = np.arange(self.T) / self.fps, np.zeros(self.T)
+            fade = float(p.get("flash_fade_s", 1.0))
+            for e in events:
+                dt = ev.circ(t, e["t"], secs)
+                for off, st in e["pulses"]:
+                    lv = np.maximum(lv, e["strength"] * st * ev.bump(dt - off, 0.05, fade))
+            self.flash = (float(p.get("flash", 0.8)) * np.clip(lv, 0, 1)).astype(np.float32)
 
     def __call__(self, frame, f):
         if self.box is None:
             return frame
         x0, y0, x1, y1 = self.box
-        c = self.light * (1 + self.breathe * float(self.sig[f % self.T]))
+        gain = 1 + self.breathe * float(self.sig[f % self.T])
+        c = self.light * gain
+        if self.flash is not None:  # rises with the flash, never burns out
+            c = np.minimum(self.light * (gain + float(self.flash[f % self.T])), 0.9)
         out = frame.copy()
         reg = frame[y0:y1, x0:x1]
         out[y0:y1, x0:x1] = reg + c - reg * c  # screen: light adds up without burning out

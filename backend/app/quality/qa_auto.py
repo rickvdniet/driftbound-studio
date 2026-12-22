@@ -654,6 +654,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
 
     # 8. brightness pumping (lightning flashes are brief light events by design: checked on their own above)
     steady = [e for e in effects if not _is_flash(e)]
+    # light rays linked to the flashes are counted here: they must stay soft
     means = [float(compose_frame(base, steady, f, T, anim_q).mean()) for f in range(0, T, max(1, fps // 2))]
     rng_b = max(means) - min(means)
     items.append(_item("visual", "No brightness pumping (whole frame)",

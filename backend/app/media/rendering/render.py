@@ -55,7 +55,7 @@ def _effect_mask(e: dict, anim: dict, w, h, workspace: Path):
 def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, base, mask, frame_w: int):
     params = dict(e.get("params", {}))
     params["_frame_w"] = frame_w
-    if e["type"] in ("sway", "particles", "glow", "lightning"):  # scene wind / linked event schedules (shared with audio)
+    if e["type"] in ("sway", "particles", "glow", "lightning", "light_rays"):  # scene wind / linked event schedules (shared with audio)
         params["_scene"] = anim.get("_scene")
     if e["type"] in ("video_overlay", "pan_layer"):  # asset path is workspace-relative in the config
         params["_abs_path"] = str((workspace / params["path"]).resolve())
