@@ -1,4 +1,5 @@
 """End-to-end production pipeline: stage functions (sync, for API calls) and job handlers (worker)."""
+import copy
 import json
 import shutil
 import time
@@ -906,6 +907,35 @@ def job_quick_preview(ctx, project_id: str, payload: dict):
     return {"asset_id": a.id, "seconds": seconds}
 
 
+def job_qa_check(ctx, project_id: str, payload: dict):
+    """The visual checks and the picture-sound sync on the current settings, on frames computed in memory: no
+    master is built. Finds a loop jump, an invisible or leaking effect or a missing mask before the long build.
+    Stored as data.qa_check (never as the preview's QA): state, approvals and the preview stay as they are.
+    Also brings the stored QA of an existing preview of this configuration up to the current rules."""
+    from app.quality import qa_auto
+    with session() as db:
+        p = db.get(Project, project_id)
+        img, r = _image_path(db, p), p.data["render"]
+        anim, audio_cfg, h = anim_cfg(p), audio_cfg_of(p), sm.preview_hash(p)
+    d = wsp.project_dir(project_id)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ctx.progress(0.05, "checking the effects on frames in memory")
+    polys = {k: len((v or {}).get("polygons", [])) for k, v in (anim.get("masks") or {}).items()}
+    vis = qa_auto.run(img, anim, r, wsp.ws(), d / "quality" / f"check_{stamp}", polys)
+    ctx.progress(0.9, "checking picture and sound together")
+    items = list(vis["items"]) + qa_auto.sync_items(anim, audio_cfg, r, wsp.ws())
+    out = {"built_at": datetime.now(timezone.utc).isoformat(), "preview_hash": h, "items": items,
+           "crops": [{**c, "path": wsp.rel(c["path"])} for c in vis["crops"]], "blocking": any(i.get("blocking") for i in items)}
+    with session() as db:
+        p = db.get(Project, project_id)
+        kw = {"qa_check": out}
+        stored = copy.deepcopy(p.data.get("qa_auto"))
+        if stored and stored.get("preview_hash") == sm.preview_hash(p) and qa_auto.reevaluate(stored, p.data.get("animation") or {}):
+            kw["qa_auto"] = stored
+        _set(p, **kw)
+    return {"blocking": out["blocking"], "failed": [i["check"] for i in items if i["status"] == "fail"]}
+
+
 def job_upscale_image(ctx, project_id: str, payload: dict):
     """Upscale an image candidate for sharp 1440p/4K output (Real-ESRGAN if installed, else Lanczos)."""
     from app.media import upscale
@@ -1022,5 +1052,5 @@ def job_inpaint_image(ctx, project_id: str, payload: dict):
 
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
          "inpaint_image": job_inpaint_image, "make_depth": job_make_depth,
-         "quick_preview": job_quick_preview, "upscale_image": job_upscale_image,
+         "quick_preview": job_quick_preview, "qa_check": job_qa_check, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}

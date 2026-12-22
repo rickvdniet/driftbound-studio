@@ -647,6 +647,8 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   return (
     <Card title="5 · Representative preview" actions={<>
       <ReviewPromptButton pid={p.id} />
+      <Btn title="Runs the automatic checks (loop point, visible effects, masks, picture and sound together) on the current settings in a minute or two, without building a preview. Changes nothing."
+        onClick={() => api.post(`/projects/${p.id}/qa-check`).then(reload)}>Check now (no build)</Btn>
       <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
         onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
       <Btn title="One whole loop at half resolution with every effect and the sound: good enough to judge the look; not approvable"
@@ -671,7 +673,11 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
           {p.data.audio_check && <AudioCheck c={p.data.audio_check} />}
         </div>
       </div> : <p className="text-sm text-white/50">Build a preview to hear and see the scene. The full render is locked until a preview is approved.</p>}
-      {qaCurrent && <QaTable qa={qa} />}
+      {p.data.qa_check && (p.qa_check_current
+        ? <div><div className="mt-3 text-xs text-atmo">Check without build · {new Date(p.data.qa_check.built_at).toLocaleString()} · same checks the preview build runs on the picture; the sound levels are only checked in a build</div>
+            <QaTable qa={p.data.qa_check} /></div>
+        : <p className="mt-3 text-xs text-white/50">The last "Check now" was for other settings. Run it again.</p>)}
+      {qaCurrent && <div>{p.data.qa_check && p.qa_check_current && <div className="mt-3 text-xs text-atmo">Checks of the built preview</div>}<QaTable qa={qa} /></div>}
     </Card>
   );
 }

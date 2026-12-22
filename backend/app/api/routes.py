@@ -328,6 +328,7 @@ def project(pid: str, db: Session = DB):
             "jobs": [ser(j) for j in db.scalars(select(Job).where(Job.project_id == pid).order_by(Job.id.desc()).limit(20))],
             "uploads": [ser(u) for u in db.scalars(select(Upload).where(Upload.project_id == pid))],
             "preview_approved": bool(sm.valid_approval(db, p, "preview", sm.preview_hash(p))),
+            "qa_check_current": (p.data.get("qa_check") or {}).get("preview_hash") == sm.preview_hash(p),
             "estimated_output_bytes": est, "disk_free_bytes": wsp.disk_free_bytes(),
             "publisher": settings_store.get(db, "providers").get("youtube_publisher", "mock"),
             "api_cost_eur": budget.api_spend(db, pid)}
@@ -691,6 +692,15 @@ def make_depth(pid: str, aid: int, db: Session = DB):
     if missing():
         raise HTTPException(400, missing())
     return _job(db, "make_depth", pid, {"asset_id": aid})
+
+
+@api.post("/projects/{pid}/qa-check")
+def qa_check(pid: str, db: Session = DB):
+    """Run the visual checks on the current settings without building anything. Changes no state or approvals."""
+    p = project_or_404(db, pid)
+    if not p.data.get("approved_image_asset_id"):
+        raise HTTPException(400, "Approve an image first")
+    return _job(db, "qa_check", pid, {})
 
 
 @api.post("/projects/{pid}/quick-preview")

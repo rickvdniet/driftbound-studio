@@ -490,6 +490,15 @@ def test_quick_preview_upscale_job_and_resolution_guard(client):
     proj = client.get(f"/api/projects/{pid}").json()
     q = [a for a in proj["assets"] if a["kind"] == "quick_preview"]
     assert len(q) == 1 and q[0]["duration_s"] == 10 and proj["state"] == state_before
+    # "Check now": the visual checks on the current settings, without a build; state, approvals and files stay
+    hash_before, approvals = proj["data"].get("preview_hash"), len(proj["approvals"])
+    assert client.post(f"/api/projects/{pid}/qa-check").status_code == 200
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    chk = proj["data"]["qa_check"]
+    assert proj["qa_check_current"] and any(i["check"].startswith("Seamless loop") or i["group"] == "visibility" for i in chk["items"])
+    assert proj["state"] == state_before and proj["data"].get("preview_hash") == hash_before and len(proj["approvals"]) == approvals
+    assert not [a for a in proj["assets"] if a["kind"] in ("preview", "visual_master")] or state_before != "IMAGE_APPROVED"
     # upscale job creates a new candidate with provenance
     img = next(a for a in proj["assets"] if a["kind"] == "image" and a["role"] == "approved")
     client.post(f"/api/projects/{pid}/images/{img['id']}/upscale", json={"target_width": 3840})
