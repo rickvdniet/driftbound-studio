@@ -145,8 +145,42 @@ def stereo_balance(path: Path, fade_in_s: float = 0.0) -> float | None:
     return round(float(20 * np.log10(l_rms / r_rms)), 2)
 
 
+def short_term(y: np.ndarray, sr: int, win_s: float = 3.0, hop_s: float = 0.5) -> np.ndarray:
+    """Short-term loudness (LUFS) per 3 s window: K-weighted as in ITU-R BS.1770, so it follows what is heard
+    (deep rumble below ~40 Hz counts for little, however much room it takes in the signal)."""
+    from scipy import signal
+    y = y[:, None] if y.ndim == 1 else y
+    f0, g, q = 1681.974450955533, 3.999843853973347, 0.7071752369554196  # high shelf, then a 38 Hz high-pass
+    k, vh, vb = np.tan(np.pi * f0 / sr), 10 ** (g / 20), (10 ** (g / 20)) ** 0.4996667741545416
+    a0 = 1 + k / q + k * k
+    shelf = ([(vh + vb * k / q + k * k) / a0, 2 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
+             [1, 2 * (k * k - 1) / a0, (1 - k / q + k * k) / a0])
+    k, q = np.tan(np.pi * 38.13547087602444 / sr), 0.5003270373238773
+    hp = ([1, -2, 1], [1, 2 * (k * k - 1) / (1 + k / q + k * k), (1 - k / q + k * k) / (1 + k / q + k * k)])
+    p = (signal.lfilter(*hp, signal.lfilter(*shelf, y, axis=0), axis=0) ** 2).sum(axis=1)
+    n, hop = int(win_s * sr), int(hop_s * sr)
+    if len(p) < n:
+        return np.array([-0.691 + 10 * np.log10(max(float(p.mean()) if len(p) else 0.0, 1e-12))])
+    c = np.concatenate([[0.0], np.cumsum(p)])
+    i = np.arange(0, len(p) - n + 1, hop)
+    return -0.691 + 10 * np.log10(np.maximum((c[i + n] - c[i]) / n, 1e-12))
+
+
+def low_share(y: np.ndarray, sr: int, below_hz: float = 30.0) -> float:
+    """Share (0-1) of a signal's energy below `below_hz`: rumble nobody hears on normal speakers."""
+    from scipy import signal
+    f, p = signal.welch(y.mean(axis=1) if y.ndim == 2 else y, sr, nperseg=min(len(y), 1 << 16))
+    return float(p[f < below_hz].sum() / max(float(p.sum()), 1e-20))
+
+
+EVENT_LOUD_DB = 3.0     # heuristic: an occasional sound more than this above the bed can wake a sleeper
+EVENT_QUIET_DB = -20.0  # heuristic: more than this below the bed it is probably not heard at all
+EVENT_TARGET_DB = -8.0  # heuristic: "audible but calm" for the suggested gain
+
+
 def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recording_durations: dict[str, float],
-          fade_in_s: float = 4.0, audio_cfg: dict | None = None, forced: list | None = None) -> dict:
+          fade_in_s: float = 4.0, audio_cfg: dict | None = None, forced: list | None = None,
+          limiter: dict | None = None) -> dict:
     """stems: (layer config, stem path, scale applied to the stem file for listening)."""
     items = []
 
@@ -231,6 +265,74 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
                         f"only {abs(gap)} dB quieter" if gap <= 0 else f"{gap} dB LOUDER than the main sound: lower it")
             if not any(i["check"].startswith("Background layer") for i in items):
                 add("ok", f"Main sound '{main['id']}' leads the mix", None)
+
+    # Loudest moments (3 s, K-weighted) per layer against the bed, wasted rumble, and what makes the limiter work
+    start_i = int(fade_in_s * sr)
+    mix_st = short_term(y[start_i:] if len(y) > start_i + 3 * sr else y, sr)
+    metrics["short_term_max_lufs"] = round(float(mix_st.max()), 1)
+    loud, by_id = {}, {l["id"]: l for l in layers}
+    for cfg, path, scale in stems:
+        try:
+            ssr, s = wavfile.read(path)
+        except Exception:  # noqa: BLE001
+            continue
+        s = s.astype(np.float32) / (scale or 1.0)
+        if not len(s) or float(np.abs(s).max()) < 1e-6:
+            continue
+        st = short_term(s[start_i:] if len(s) > start_i + 3 * ssr else s, ssr)
+        sec = np.abs(s[: len(s) // ssr * ssr]).reshape(len(s) // ssr, -1).max(axis=1)  # peak per second
+        loud[cfg["id"]] = {"max": float(st.max()), "at": float(st.argmax()) * 0.5 + fade_in_s, "median": float(np.median(st)),
+                           "sec_peak": sec, "low": low_share(s, ssr), "peak": float(np.abs(s).max())}
+        by_id[cfg["id"]].update(st_max_lufs=round(float(st.max()), 1), st_max_at_s=round(float(st.argmax()) * 0.5 + fade_in_s, 1),
+                                below_30hz_pct=round(100 * loud[cfg["id"]]["low"]))
+        del s
+    types = {cfg["id"]: cfg.get("type") for cfg, _, _ in stems}
+    steady = [i for i in loud if types.get(i) not in ("thunder", "sparse")] or list(loud)
+    bed = max(steady, key=lambda i: loud[i]["median"]) if steady else None  # the sound that is always there
+    if bed:
+        metrics["bed"] = {"id": bed, "short_term_lufs": round(loud[bed]["median"], 1)}
+        for i, v in loud.items():
+            by_id[i]["st_vs_bed_db"] = round(v["max"] - loud[bed]["median"], 1)
+        for cfg, _, _ in stems:
+            i = cfg["id"]
+            if i == bed or i not in loud or cfg.get("type") not in ("thunder", "sparse"):
+                continue
+            gap, what = loud[i]["max"] - loud[bed]["median"], f"Occasional sound '{i}'"
+            move = round(EVENT_TARGET_DB - gap)
+            tip = (f"Loudest 3 s at {_fmt(loud[i]['at'])}: {gap:+.1f} dB against the bed '{bed}'. For audible but calm, about "
+                   f"{EVENT_TARGET_DB:.0f} dB under the bed: change its gain by {move:+d} dB (to {cfg.get('gain_db', 0) + move:.0f} dB). "
+                   "A rule of thumb, not a measurement of what you hear: listen at that moment")
+            if gap > EVENT_LOUD_DB:
+                add("warn", f"{what} is loud for a calm video ({gap:+.1f} dB against the bed)", tip)
+            elif gap < EVENT_QUIET_DB:
+                add("warn", f"{what} is probably too quiet to hear ({gap:+.1f} dB against the bed)", tip)
+            else:
+                add("ok", f"{what} sits {abs(gap):.1f} dB {'under' if gap <= 0 else 'over'} the bed at its loudest", None)
+    ceiling = 10 ** (profile.get("true_peak_db", -2.0) / 20)
+    for i, v in loud.items():
+        if v["low"] > 0.5 and v["peak"] > 0.25 * ceiling:
+            add("warn", f"Layer '{i}': {100 * v['low']:.0f}% of its energy is rumble below 30 Hz",
+                f"Nobody hears it, but it peaks at {_db(v['peak'])} dBFS and pushes the whole mix into the limiter. "
+                f"Set 'hp' on this layer to 40 (Hz) in the sound table")
+    if limiter is not None:
+        total = max(1, len(y) // sr)
+        secs = {int(s): float(d) for s, d in limiter.items() if int(s) < total}
+        metrics["limiter"] = {"seconds": len(secs), "of": total, "max_db": round(max(secs.values()), 1) if secs else 0.0}
+        cause = {}
+        for s in secs:  # the layer with the highest peak in that second
+            who = max(loud, key=lambda i: loud[i]["sec_peak"][s] if s < len(loud[i]["sec_peak"]) else 0.0, default=None)
+            if who:
+                cause[who] = cause.get(who, 0) + 1
+        metrics["limiter"]["by_layer"] = cause
+        if not secs:
+            add("ok", "The limiter never had to work", None)
+        else:
+            worst = max(secs, key=secs.get)
+            much = len(secs) > 0.02 * total or secs[worst] > 3.0
+            add("warn" if much else "ok",
+                f"The limiter worked in {len(secs)} of {total} s (at most {secs[worst]:.1f} dB, at {_fmt(worst)})",
+                "Loudest layer in those seconds: " + ", ".join(f"'{i}' ({n} s)" for i, n in sorted(cause.items(), key=lambda x: -x[1])) +
+                (". While it works, every other sound is turned down with it: lower that layer or its rumble" if much else ""))
 
     # Stereo balance: left vs right loudness per 5 s window
     if y.ndim == 2 and y.shape[1] == 2 and len(y) >= sr:

@@ -84,9 +84,11 @@ def sway_report(e, render: dict, W: int) -> dict:
             "lean": e.lean, "has_wind": e.gust is not None and abs(e.lean) > 1e-6}
 
 
-def flake_visibility(e, delta: np.ndarray, f: int) -> list[float]:
+def flake_visibility(e, delta: np.ndarray, f: int, lit_only: bool = False) -> list[float]:
     """Peak change at each particle that is inside the frame and its mask (sparse effects: per flake, not
-    averaged over the whole mask)."""
+    averaged over the whole mask). lit_only: dust with "lit_by" is meant to show only where light falls, so
+    only the particles in the light (at least half lit) are judged."""
+    lit = getattr(e, "lit", None) if lit_only else None
     pos = e.positions(f)
     x, y = pos[0], pos[1]
     rad = pos[2] if len(pos) > 2 else np.ones(len(x))  # window drops: anywhere on the drop, not only its centre
@@ -94,7 +96,7 @@ def flake_visibility(e, delta: np.ndarray, f: int) -> list[float]:
     out = []
     for xi, yi, ri in zip(x, y, rad):
         xi, yi, k = int(round(xi)), int(round(yi)), max(1, int(np.ceil(ri)))
-        if 1 <= xi < w - 1 and 1 <= yi < h - 1 and e.mask[yi, xi] > 0.5:
+        if 1 <= xi < w - 1 and 1 <= yi < h - 1 and e.mask[yi, xi] > 0.5 and (lit is None or lit[yi, xi] >= 0.5):
             out.append(float(delta[max(0, yi - k):yi + k + 1, max(0, xi - k):xi + k + 1].max()))
     return out
 
@@ -396,7 +398,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     for i, e in enumerate(effects):
         r = _region(e, W, H)
         others = effects[:i] + effects[i + 1:]
-        diffs, leak_px, inside_px, flakes = [], 0, 0, []
+        diffs, leak_px, inside_px, flakes, in_light = [], 0, 0, [], []
         is_particles = (getattr(e, "cfg", {}) or {}).get("type") in ("particles", "window_drops")
         m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         at = [pk for _, pk in e.flashes()][:4] if _is_flash(e) else samples  # a flash is only visible while it flashes
@@ -407,20 +409,32 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                 diffs.append(float(_crop(delta[..., None], r).mean()))
             if is_particles:
                 flakes += flake_visibility(e, delta, f)
+                if getattr(e, "lit", None) is not None:
+                    in_light += flake_visibility(e, delta, f, lit_only=True)
             if not _full_mask(e) and not _spills_light(e):
                 leak_px = max(leak_px, int(((delta > 2) & ~m_in).sum()))
                 inside_px = max(inside_px, int(m_in.sum()))
         vis = max(diffs) if diffs else 0.0
         if is_particles:  # sparse effects: a few bright flakes in a big mask are visible, even if the area mean is low
-            per = float(np.median(flakes)) if flakes else 0.0
+            # dust with "lit_by" is drawn at lit_min outside the light on purpose: judge it where the light falls
+            judged, where = (in_light, " in the light") if in_light else (flakes, "")
+            per = float(np.median(judged)) if judged else 0.0
             ok = per >= FLAKE_VISIBLE_MIN
             one = "drop" if e.cfg["type"] == "window_drops" else "particle"
+            hint = "Drops too faint: raise highlight or size, or check the mask" if one == "drop" else \
+                "Particles too faint: raise opacity or size, or check the mask"
+            prm = e.cfg.get("params") or {}
+            if one == "particle" and prm.get("kind") == "dust":  # what takes the brightness away, with the values in use
+                blur, lm = float(prm.get("depth_blur", 1.2)), float(prm.get("lit_min", 0.15))
+                hint = (f"Dust too faint. Opacity and size change little here: depth_blur {blur:g} spreads the far half of "
+                        f"these small motes over several pixels (try 0.3-0.5)"
+                        + (f", and lit_min {lm:g} draws dust outside the light at {lm:.0%} (try 0.25-0.4)" if e.lit is not None else "")
+                        + (". No dust mote was in the light in the sampled frames: is the light area very small?"
+                           if e.lit is not None and not in_light else ""))
             items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if ok else "fail",
-                               f"{per:.1f} per {one} ({len(flakes)} measured; area mean {vis:.2f})",
-                               f">= {FLAKE_VISIBLE_MIN} median peak change per {one}",
-                               None if ok else ("Drops too faint: raise highlight or size, or check the mask" if one == "drop"
-                                                else "Particles too faint: raise opacity or size, or check the mask"),
-                               blocking=True, effect=_name(e)))
+                               f"{per:.1f} per {one}{where} ({len(judged)} of {len(flakes)} measured; area mean {vis:.2f})",
+                               f">= {FLAKE_VISIBLE_MIN} median peak change per {one}{where}",
+                               None if ok else hint, blocking=True, effect=_name(e)))
         else:
             items.append(_item("visibility", f"Visible: {_name(e)}", "pass" if vis >= VISIBLE_MIN else "fail",
                                round(vis, 2), f">= {VISIBLE_MIN} mean change in its area",

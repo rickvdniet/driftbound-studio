@@ -2333,7 +2333,7 @@ def test_sync_check_with_a_glow_that_follows_footage(ws):
     assert _find({"items": items}, "Every linked sound has its visible bump: 'fire'")[0]["status"] == "pass"
 
 
-def _slide_clip(ws, name, fps, n, period=None):
+def _slide_clip(ws, name, fps, n, period=None, grain=0):
     """Lossless clip: a smooth texture sliding exactly 1 px per source frame (every true frame step is equal).
     With `period`, the texture repeats every `period` px, so frame k + period equals frame k."""
     import subprocess
@@ -2345,8 +2345,12 @@ def _slide_clip(ws, name, fps, n, period=None):
     tex = ((tex - tex.min()) / (tex.max() - tex.min()) * 230 + 10).astype(np.uint8)
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}", "-r", str(fps),
                           "-i", "-", "-c:v", "ffv1", str(ws / name)], stdin=subprocess.PIPE)
+    rng = np.random.default_rng(5)
     for k in range(n):
-        p.stdin.write(np.take(tex, np.arange(k, k + w) % width, axis=1).tobytes())
+        fr = np.take(tex, np.arange(k, k + w) % width, axis=1)
+        if grain:  # film grain: new in every frame, like real footage
+            fr = np.clip(fr + rng.normal(0, grain, fr.shape), 0, 255).astype(np.uint8)
+        p.stdin.write(fr.tobytes())
     p.stdin.close()
     p.wait()
     return str(ws / name)
@@ -2396,6 +2400,42 @@ def test_overlay_frame_steps_at_wrap_and_turnarounds(ws):
         for k in (1, 2, 3):  # ... f2, f1, f0, f1, f2 ...: the motion mirrors exactly around each reversal
             assert np.abs(fr[(t - k) % 900] - fr[t + k]).max() < 1e-6, (t, k)
     assert d.min() / med > 0.8  # never a held frame anywhere in the loop
+
+
+def test_pingpong_on_grainy_footage_has_no_jump_at_the_loop_point(ws):
+    """Grain is new in every frame, so a blend of two frames is softer than a whole one. The loop point and the
+    turnaround must not be the only sharp steps of the trip (they measured 2.1-2.5x the median before)."""
+    from app.media.animation.effects import VideoOverlay
+    mask, base = np.ones((32, 96), np.float32), np.zeros((32, 96, 3), np.float32)
+    ov = lambda T, prm: VideoOverlay(96, 32, T, 30, {"black_point": 0, "loop_mode": "pingpong", **prm}, mask, 1, base)
+
+    # a trip one frame longer than the clip (stretch 0.998): whole clip frames, never a blend of two
+    o = ov(900, {"_abs_path": _slide_clip(ws, "grain30.mkv", 30, 451, grain=14)})
+    assert o.whole and o.reps == 1
+    fr, d = _loop_steps(o)
+    med = np.median(d)
+    pos = [o.source_pos(f) for f in range(900)]
+    assert all(p == int(p) for p in pos) and max(pos) == 449 and pos[0] == 0
+    assert all(np.array_equal(fr[f], np.asarray(o.frames[int(pos[f])], np.float32) / 255) for f in (0, 1, 200, 449, 450, 451, 899))
+    for t in (0, 450):
+        assert 0.85 <= d[t - 1] / med <= 1.15 and 0.85 <= d[t] / med <= 1.15, (t, d[t - 1] / med, d[t] / med)
+        assert all(np.array_equal(fr[(t - k) % 900], fr[t + k]) for k in (1, 2, 3))  # still mirrors exactly
+    assert int((d < 0.05 * med).sum()) == 2  # the one missing frame per half trip is shown twice, mid-trip
+    # a clip a little longer than the trip: its tail is left out, no frame is shown twice
+    o = ov(900, {"_abs_path": _slide_clip(ws, "grain30b.mkv", 30, 456, grain=14)})
+    _, d = _loop_steps(o)
+    assert o.whole and o.Lp == 451 and d.min() > 0.85 * np.median(d) and d[-1] <= 1.15 * np.median(d)
+    # far from the clip's own speed the frames are still blended (smooth slow motion)
+    o = ov(900, {"_abs_path": _slide_clip(ws, "grain30c.mkv", 30, 300, grain=14)})
+    assert not o.whole and o.source_pos(100) != int(o.source_pos(100))
+
+    # frame blending from 25 fps: the decoder's first step is a whole source frame; the trip must not turn on it
+    o = ov(900, {"_abs_path": _slide_clip(ws, "grain25.mkv", 25, 400, grain=14), "fps_mode": "blend", "trim": [1, 14.5], "speed": 0.9})
+    raw = lambda i: np.asarray(o.frames[i], np.float32)
+    first = [float(np.abs(raw(i + 1) - raw(i)).mean()) for i in range(40)]
+    assert o.first == 1 and first[0] > 1.2 * np.median(first)  # why: an unblended step at the very start
+    _, d = _loop_steps(o)
+    assert d[-1] <= np.percentile(d, 90) * 1.1 and d[0] <= np.percentile(d, 90) * 1.1, (d[-1] / np.median(d), np.percentile(d, 90) / np.median(d))
 
 
 def test_loop_variations_keep_picture_and_sound_together(ws):
@@ -2451,3 +2491,21 @@ def test_master_with_variations_is_n_loops_long(ws):
     out = ws / "var_master.mp4"
     info = render_master(_qa_scene(ws), anim, out, w=160, h=90, fps=10, loop_s=4, workspace=ws, variants=2)
     assert info["frames"] == 80 and abs(float(ff.probe(out)["format"]["duration"]) - 8.0) < 0.11
+
+
+def test_lit_dust_is_judged_where_the_light_falls(ws):
+    """Dust with lit_by is drawn at lit_min outside the light on purpose. The check must not fail it for the motes
+    in the dark, and when it is too faint it names what takes the brightness away."""
+    masks = {"lamp": {"rect": [0.3, 0.2, 0.7, 0.8], "feather": 0.02}}
+    glow = {"type": "glow", "id": "lamp_glow", "mask": "lamp", "params": {"kind": "candle", "amount": 0.2, "radius": 0.05}}
+    dust = lambda **prm: {"type": "particles", "id": "dust", "mask": None,
+                          "params": {"kind": "dust", "count": 600, "size": [2, 4], "lit_by": "glow", "lit_min": 0.02, **prm}}
+    r = _qa(ws, [glow, dust(opacity=1.0, depth_blur=0.3)], masks, "qa_dust1")
+    it = _find(r, "Visible: dust")[0]
+    assert it["status"] == "pass" and "in the light" in it["measured"], it  # most motes are in the dark: the old median failed
+    r = _qa(ws, [glow, dust(opacity=0.004)], masks, "qa_dust2")
+    it = _find(r, "Visible: dust")[0]
+    assert it["status"] == "fail" and "depth_blur 1.2" in it["detail"] and "lit_min 0.02" in it["detail"], it
+    # dust that is not lit by anything is judged as before, over all motes
+    it = _find(_qa(ws, [dust(opacity=1.0, depth_blur=0.3, lit_by=None)], {}, "qa_dust3"), "Visible: dust")[0]
+    assert it["status"] == "pass" and "in the light" not in it["measured"], it

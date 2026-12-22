@@ -142,9 +142,15 @@ over them, and fog stays behind the near trees. Find the value by trying 0.4-0.8
 
 **Firelight with shape.** On a fire or candle `glow`: `"shape": 0.5` (slider "room shape") lets the depth map shape
 the light: surfaces facing the flame get more, surfaces facing away less, so a mantel, chair or book spine reads as
-solid. The total amount of light stays the same. Use 0.3-0.6 with a wider `radius` (0.15-0.3); at higher values, soft
-outlines can show where the depth map's edges don't match the artwork exactly. Costs nothing per frame. The depth map
-is `animation.depth` (set by the slider).
+solid. It shapes both the flicker and the light that is always there: surfaces turned towards the flame become up
+to 35% brighter (at shape 1), those turned away darker; flat walls stay as painted. Use 0.3-0.6; at higher values,
+soft outlines can show where the depth map's edges don't match the artwork exactly. Costs nothing per frame. The depth
+map is `animation.depth` (set by the slider).
+
+**Dust that is hard to see.** Two settings take most of the brightness, more than opacity or size: `depth_blur`
+(default 1.2) spreads the far half of small motes over several pixels, try 0.3-0.5; and with `lit_by`, `lit_min`
+(default 0.15) is how bright dust outside the light is drawn, try 0.25-0.4. The check "Visible" judges lit dust only
+where the light falls.
 
 **Look** (finishing pass, off by default): `animation.look = {"bloom": 0.5, "vignette": 0.4, "warmth": 0.25,
 "contrast": 0.15}` (also `saturation`, and `bloom_threshold` 0.4: lower = more things glow). It works on the whole
@@ -160,9 +166,12 @@ effect and the sound, without touching state or approvals. Good enough to judge 
 **Checking a footage loop frame by frame.** `cd backend && .venv/bin/python -m app.cli.overlay_seams <project-id>`
 measures every footage overlay over one whole loop in memory (about 15 s): the step at the loop point, at each
 pingpong turnaround and at the clip seams inside the loop, against the clip's own median step and spread. A
-skipped frame shows as about 2x, a held frame as 0x. Measure here rather than on the preview mp4: the encoder puts
-a keyframe every 2 s (also at frame 0 and at the middle of a 180 s loop), and the compression differs a little
-around keyframes, so identical frames can measure different in the mp4. The QA seam check compares the loop point
+skipped frame shows as about 2x, a held frame as 0x. Add `--video <preview or master .mp4>` to print the same steps
+as they are in the encoded file next to the in-memory ones, around the loop point and each turnaround: equal columns
+mean the encoder adds nothing (measured so with libx264; not yet measured with Intel QSV). Grain matters: a frame
+that is a blend of two clip frames has softer grain than a whole one, so pingpong plays whole clip frames when the
+trip is within 2% of the clip's own speed (a trip a few frames longer than the clip shows that many frames twice),
+and with `fps_mode: blend` it starts one frame into the clip. The QA seam check compares the loop point
 with the median of 24 frame steps spread over the loop; for real footage it also passes when the loop point lies
 within the area's own step range (flames step unevenly; a loop point above 4x the median always fails).
 
@@ -204,6 +213,13 @@ Generators (`backend/app/media/synthesis/generators.py`), each seeded and stream
 band-pass + gusts), `ocean` (independent L/R wave envelopes + foam), `drone` (slow breathing partials), `rain` (hiss +
 individually synthesized drops), `fire` (roar + crackles; synthetic approximation), `rhythm` (rail-joint clack pairs
 with jitter), `thunder` (rare, slow-attack, low-passed: safe for sleep), `underwater` (pressure bed + bubbles).
+
+**Thunder and rumble.** The thunder (and fire) synth is mostly rumble below 30 Hz: nobody hears it, but it fills the
+headroom and pushes the whole mix into the limiter. Set "hp" to 40 on that layer in the sound table (new thunder
+layers start with it; existing projects keep their sound until you set it). The audio check lists, per layer, the
+loudest 3 seconds against the bed (the sound that is always there) and the share of energy below 30 Hz, says in how
+many seconds the limiter worked and which layer was loudest then, and warns when an occasional sound is more than
+3 dB over the bed or more than 20 dB under it, with a gain suggestion (rules of thumb: listen at the moment it names).
 
 **Room.** `audio.room = {"amount": 0.2, "size": 0.4}` ("room" and "size" above the layer table) puts the sounds in
 a room: a soft reverb, size 0 = small study with books and wood (0.3 s), 1 = stone hall (2 s). 0.15-0.3 sounds natural.

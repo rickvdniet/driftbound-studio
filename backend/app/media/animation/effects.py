@@ -448,21 +448,25 @@ class Fog(Effect):
         return out
 
 
+SHAPE_STEADY = 0.35  # glow "shape": strongest steady brightening/darkening of a surface, at shape 1
 RELIEF = 0.35  # how deep the scene is, relative to its width (depth maps have no real scale)
 
 
-def facing_light(depth: np.ndarray, source: np.ndarray, area: np.ndarray) -> np.ndarray:
+def facing_light(depth: np.ndarray, source: np.ndarray, area: np.ndarray, relief: bool = False):
     """How much each surface faces a light source (the centre of `source`, at its depth), from the depth map.
 
     The depth map is read as a relief: its slopes give the surface directions. Result: 0 for surfaces turned away,
-    scaled so the light over `area` keeps its total (the glow gets a shape, not another strength), at most 2.5."""
+    scaled so the light over `area` keeps its total (the glow gets a shape, not another strength), at most 2.5.
+    relief=True: also return how much more (+) or less (-) each surface faces the light than a flat wall at that
+    spot would: the furniture and mouldings only, without the fall-off with distance."""
     h, w = depth.shape
     ht = cv2.GaussianBlur(depth.astype(np.float32), (0, 0), max(1.0, 0.008 * w)) * (RELIEF * w)
     gx, gy = cv2.Sobel(ht, cv2.CV_32F, 1, 0, ksize=3) / 8, cv2.Sobel(ht, cv2.CV_32F, 0, 1, ksize=3) / 8
     inv = 1 / np.sqrt(gx * gx + gy * gy + 1)
     m = float(source.sum())
     if m <= 0:
-        return np.ones((h, w), np.float32)
+        one = np.ones((h, w), np.float32)
+        return (one, one * 0) if relief else one
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     sx, sy = float((xs * source).sum() / m), float((ys * source).sum() / m)
     sz = float((ht * source).sum() / m) + 0.04 * w  # a flame burns a little in front of what is behind it
@@ -472,10 +476,14 @@ def facing_light(depth: np.ndarray, source: np.ndarray, area: np.ndarray) -> np.
     # A jump in depth (the edge of an object in front of a wall) is not a surface: there the light falls as on
     # a flat wall, or every object would get an embossed outline.
     trust = 1 / (1 + (gx * gx + gy * gy) / 0.6 ** 2)
-    facing = trust * facing + (1 - trust) * np.clip(lz / ln, 0, 1)
+    flat = np.clip(lz / ln, 0, 1)
+    facing = trust * facing + (1 - trust) * flat
     facing = cv2.GaussianBlur(facing, (0, 0), max(1.0, 0.002 * w))
     mean = float((facing * area).sum() / (area.sum() + 1e-6))
-    return np.minimum(facing / max(mean, 0.05), 2.5).astype(np.float32)
+    out = np.minimum(facing / max(mean, 0.05), 2.5).astype(np.float32)
+    if not relief:
+        return out
+    return out, (facing - cv2.GaussianBlur(flat, (0, 0), max(1.0, 0.002 * w))).astype(np.float32)
 
 
 class Glow(Effect):
@@ -503,7 +511,7 @@ class Glow(Effect):
         "follow_smooth_s": {"type": "number", "default": 0.15, "min": 0, "max": 5, "unit": "s",
                             "description": "Smoothing of the followed brightness (light reacts a little softer than the flame)"},
         "shape": {"type": "number", "default": 0, "min": 0, "max": 1,
-                  "description": "Fire/candle: how much the room's shape (from the depth map) shapes the light. Surfaces "
+                  "description": "Fire/candle: how much the room's shape (from the depth map) shapes the light, the steady light and the flicker. Surfaces "
                                  "facing the flame get more of it, surfaces facing away less. Needs a depth map"},
     }
     NOT_SUPPORTED = ["moving light sources", "cast shadows", "colour temperature shifts over time"]
@@ -523,8 +531,14 @@ class Glow(Effect):
             self.area = cv2.GaussianBlur(self.mask, (0, 0), max(1, rad))
         self.area /= self.area.max() + 1e-6
         shape = float(self.p.get("shape", 0) or 0)
+        self.steady = None
         if shape > 0 and kind != "ambient" and self.p.get("_depth") is not None:
-            self.area = (self.area * ((1 - shape) + shape * facing_light(self.p["_depth"], self.mask, self.area))).astype(np.float32)
+            facing, relief = facing_light(self.p["_depth"], self.mask, self.area, relief=True)
+            # The flicker alone is a few brightness levels, so shaping only that is not seen. The shape also models
+            # the light that is always there: surfaces turned towards the flame a little brighter, those turned away
+            # a little darker, up to SHAPE_STEADY at shape 1. Flat walls stay as painted.
+            self.steady = (shape * SHAPE_STEADY * self.intensity * self.area * np.clip(relief * 3, -1, 1)).astype(np.float32)
+            self.area = (self.area * ((1 - shape) + shape * facing)).astype(np.float32)
         self.color = hex2bgr(self.p.get("color", {"fire": "#FF9A40", "candle": "#FFC070", "ambient": "#FFFFFF"}[kind]))
         self.amount = float(self.p.get("amount", {"fire": 0.18, "candle": 0.12, "ambient": 0.03}[kind]))
         self.kind = kind
@@ -580,6 +594,8 @@ class Glow(Effect):
         reg = frame[y0:y1, x0:x1]
         out = frame.copy()
         a = a[..., 0]
+        if self.steady is not None:
+            a = a + self.steady[y0:y1, x0:x1]
         o = out[y0:y1, x0:x1]
         if self.kind == "ambient":
             for ch in range(3):  # per channel: same arithmetic as reg * (1 + a[..., None]), without the slow broadcast
@@ -1083,7 +1099,19 @@ class VideoOverlay(Effect):
             # frame-rate conversion or trim ending between source frames). Turning on it would hold the motion for a
             # moment, so the trip turns one frame earlier: ... f(n-2), f(n-1), f(n-2) ... with even steps.
             self.Lp = L - 1
+            # Frame blending (ffmpeg's framerate filter) starts with two unblended source frames: the first step of
+            # the clip is a whole source frame in one output frame, and frame 0 is sharper than its neighbours. The
+            # trip would turn on exactly that step at every loop point, so it starts one frame later.
+            self.first = 1 if p.get("fps_mode") == "blend" else 0
+            self.Lp -= self.first
             self.reps, self.P = pingpong_reps(self.Lp, self.T), self.T
+            # Nearly the clip's own speed (within 2 %): play whole clip frames. A stretch of a fraction of a percent
+            # would blend neighbouring frames half-way through each trip and none at the loop point and turnaround,
+            # so the grain is soft in between and sharp there, which reads as a jump (measured 2.1-2.3x).
+            half = self.T / (2 * self.reps)
+            self.whole = abs((self.Lp - 1) / half - 1) <= 0.02
+            if self.whole and self.Lp - 1 >= half and half == int(half):
+                self.Lp = int(half) + 1  # the clip is a few frames longer than the trip: leave its tail out
         else:
             if L < 2 * X + 2:
                 raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
@@ -1176,7 +1204,9 @@ class VideoOverlay(Effect):
 
     def source_pos(self, f: int) -> float:
         """Pingpong: position in the clip (frames, fractional) at loop frame f; periodic in T."""
-        return pingpong_pos(f, self.T, self.reps, self.Lp)
+        pos = pingpong_pos(f, self.T, self.reps, self.Lp)
+        # whole frames: a trip a few frames longer than the clip shows that many frames twice, spread over the trip
+        return self.first + (float(np.floor(pos + 0.5)) if self.whole else pos)
 
     def _loop_frame(self, i: int, step: int = 1) -> np.ndarray:
         """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop.

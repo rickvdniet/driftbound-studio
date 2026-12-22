@@ -25,7 +25,7 @@ AUDIO = {
     "ocean": [L("ocean", "ocean", -12), L("wind", "wind", -28)],
     "wind": [L("wind", "wind", -14), L("air", "noise", -32, params={"color": "brown", "lowpass": 400})],
     "storm": [L("rain", "rain", -12, params={"drops_per_second": 220}), L("wind", "wind", -20),
-              L("thunder", "thunder", -16, params={"per_minute": 0.4})],
+              L("thunder", "thunder", -16, params={"per_minute": 0.4}, highpass_hz=40)],
     "water": [L("stream", "noise", -16, params={"color": "pink", "highpass": 300, "lowpass": 7000}),
               L("babble", "rain", -22, params={"drops_per_second": 300, "drop_band": [600, 2500], "hiss": 0.2})],
 }

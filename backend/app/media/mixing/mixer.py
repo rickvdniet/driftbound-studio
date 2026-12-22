@@ -398,6 +398,7 @@ class TruePeakLimiter:
         self.hold = 2 * self.L + 32  # samples kept back until their future context is known
         self.prev = np.zeros((0, 2))
         self.pend = np.zeros((0, 2))
+        self.sr, self.done, self.reduced = sr, 0, {}  # second -> lowest gain used in it (only where it worked)
 
     def _gain(self, x: np.ndarray) -> np.ndarray:
         from scipy.ndimage import minimum_filter1d, uniform_filter1d
@@ -415,6 +416,12 @@ class TruePeakLimiter:
             return np.zeros((0, 2))
         g = self._gain(x)
         out = x[a:b] * g[a:b, None]
+        for s0 in range(0, b - a, self.sr):  # which seconds the limiter turned down, and how far
+            lo = float(g[a + s0:min(b, a + s0 + self.sr)].min())
+            if lo < 0.989:  # more than 0.1 dB
+                sec = (self.done + s0) // self.sr
+                self.reduced[sec] = min(lo, self.reduced.get(sec, 1.0))
+        self.done += b - a
         self.prev = x[max(0, b - self.hold):b]
         self.pend = x[b:]
         return out
@@ -434,9 +441,12 @@ class TruePeakLimiter:
         return out.astype(np.float32)
 
 
-def limited(chunks, ceiling_db: float, sr: int = 48000):
-    """Wrap a chunk stream with the true-peak limiter (yields the same total number of samples)."""
+def limited(chunks, ceiling_db: float, sr: int = 48000, stats: dict | None = None):
+    """Wrap a chunk stream with the true-peak limiter (yields the same total number of samples).
+    stats["limiter"]: the seconds in which it turned the mix down by more than 0.1 dB, as {second: dB}."""
     lim = TruePeakLimiter(ceiling_db, sr)
+    if stats is not None:
+        stats["limiter"] = lim.reduced  # filled while the stream is consumed
     for c in chunks:
         y = lim.process(c)
         if len(y):

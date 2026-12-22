@@ -540,7 +540,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
   const all = (fn: (a: HTMLAudioElement) => void) => Object.values(players.current).forEach((a) => a && fn(a));
   return (
     <Card title="4 · Soundscape (procedural synthesis + licensed recordings)" actions={<>
-      <select aria-label="Add layer" className={inputCls} onChange={(e) => { if (e.target.value) put([...audio.layers, { id: `${e.target.value}_${audio.layers.length}`, type: e.target.value, gain_db: -18, seed: audio.layers.length + 11, params: {} }]); e.target.value = ""; }}>
+      <select aria-label="Add layer" className={inputCls} onChange={(e) => { if (e.target.value) put([...audio.layers, { id: `${e.target.value}_${audio.layers.length}`, type: e.target.value, gain_db: -18, seed: audio.layers.length + 11, params: {}, ...(e.target.value === "thunder" ? { highpass_hz: 40 } : {}) }]); e.target.value = ""; }}>
         <option value="">+ add layer</option>{LAYER_TYPES.map((x) => <option key={x}>{x}</option>)}</select>
       <label className="text-xs">profile <select className={inputCls} value={audio.profile} onChange={(e) => put(audio.layers, { profile: e.target.value })}><option>sleep</option><option>focus</option></select></label>
       <Btn title="Set each layer's pan so it averages to the middle, measured on the stems of the last preview build"
@@ -713,9 +713,11 @@ function AudioCheck({ c }: { c: any }) {
       <div className="mb-1 flex items-center gap-2 text-sm font-medium">Audio check <Badge tone={tone}>{c.verdict_text}</Badge></div>
       <ul>{c.items.map((i: any, k: number) => (
         <li key={k} className={color[i.level]}>{icon[i.level]} {i.check}{i.detail && <span className="text-white/50">: {i.detail}</span>}</li>))}</ul>
-      {c.layers?.length > 0 && <table className="mt-2"><thead><tr><th>Layer</th><th>LUFS in mix</th><th>vs main</th></tr></thead><tbody>
+      {c.layers?.length > 0 && <table className="mt-2"><thead><tr><th>Layer</th><th>LUFS in mix</th><th>vs main</th><th title="Loudest 3 seconds (K-weighted) and when">Loudest 3 s</th><th title="Loudest 3 s against the always-present sound">vs bed</th><th title="Energy below 30 Hz: not heard, but uses headroom">&lt; 30 Hz</th></tr></thead><tbody>
         {c.layers.map((l: any) => <tr key={l.id}><td>{l.id} {l.main && <Badge tone="info">main</Badge>}</td><td>{l.lufs_in_mix ?? "silent"}</td>
-          <td>{l.vs_main_db != null ? `${l.vs_main_db > 0 ? "+" : ""}${l.vs_main_db} dB` : "–"}</td></tr>)}
+          <td>{l.vs_main_db != null ? `${l.vs_main_db > 0 ? "+" : ""}${l.vs_main_db} dB` : "–"}</td>
+          <td>{l.st_max_lufs != null ? `${l.st_max_lufs} at ${Math.floor(l.st_max_at_s / 60)}:${String(Math.floor(l.st_max_at_s % 60)).padStart(2, "0")}` : "–"}</td>
+          <td>{l.st_vs_bed_db != null ? `${l.st_vs_bed_db > 0 ? "+" : ""}${l.st_vs_bed_db} dB` : "–"}</td><td>{l.below_30hz_pct != null ? `${l.below_30hz_pct}%` : "–"}</td></tr>)}
       </tbody></table>}
       <div className="mt-1 text-white/40">Sample peak {c.metrics.sample_peak_db} dBFS · measured {c.built_at ? new Date(c.built_at).toLocaleString() : ""}. Numbers can't judge how it sounds: always listen too.</div>
     </div>

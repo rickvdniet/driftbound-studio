@@ -232,3 +232,45 @@ def test_behind_hides_an_effect_where_things_are_nearer(tmp_path):
     assert np.abs(a - still).max() > 5
     with pytest.raises(ValueError, match="needs a depth map"):
         rnd.build_effects(base, {"effects": anim["effects"]}, W, H, T, 12, tmp_path)
+
+
+def test_audio_check_names_rumble_limiter_and_event_levels(tmp_path):
+    from scipy.io import wavfile
+    from app.media.mixing.mixer import limited, stream
+    from app.quality.audio_check import check, low_share, short_term
+    sr = 48000
+    scene = {"events": {"lightning": {"per_loop": 2, "seed": 1, "distance": "close"}}, "loop_seconds": 30}
+    thunder = {"id": "thunder", "type": "thunder", "gain_db": -10, "seed": 3, "params": {"link": "lightning"}}
+    one = lambda layer: np.concatenate(list(stream({"seed": 3, "fade_in_s": 0, "fade_out_s": 0, "layers": [layer], "_scene": scene}, 30, sr)))
+    old, new = one(thunder), one({**thunder, "highpass_hz": 40})
+    assert low_share(old, sr) > 0.9 and low_share(new, sr) < 0.3  # the synth is almost only rumble below 30 Hz
+    assert np.abs(new).max() < 0.2 * np.abs(old).max()  # ... which is where its peaks come from
+    assert abs(short_term(old, sr).max() - short_term(new, sr).max()) < 3  # and it is heard about as loud without it
+    # K-weighted short-term loudness: a 1 kHz sine with a peak of -23 dBFS in both channels reads -23 LUFS
+    t = np.arange(sr * 6) / sr
+    tone = np.stack([np.sin(2 * np.pi * 1000 * t)] * 2, 1) * 10 ** (-23.0 / 20)
+    assert abs(float(np.median(short_term(tone, sr))) + 23.0) < 0.3
+
+    rain = 0.05 * np.random.default_rng(1).standard_normal((len(old), 2)).astype(np.float32)
+    def run(th, name):
+        st = {}
+        mix = np.concatenate(list(limited(iter([rain + th]), -2.0, sr, stats=st)))
+        paths = {}
+        for k, x in (("mix", mix), ("rain", rain), ("thunder", th)):
+            paths[k] = tmp_path / f"{name}_{k}.wav"
+            wavfile.write(paths[k], sr, x.astype(np.float32))
+        lim = {int(s): -20 * float(np.log10(g)) for s, g in st["limiter"].items()}
+        return check(paths["mix"], [({"id": "rain", "type": "rain"}, paths["rain"], 1.0), (thunder, paths["thunder"], 1.0)],
+                     {"target_lufs": -20.0, "true_peak_db": -2.0}, {}, fade_in_s=0, limiter=lim)
+    r = run(old * 3, "old")
+    text = " | ".join(f"{i['level']}: {i['check']} {i['detail'] or ''}" for i in r["items"])
+    assert "warn: Layer 'thunder'" in text and "rumble below 30 Hz" in text and "'hp'" in text
+    assert "warn: The limiter worked in" in text and "'thunder' (" in text
+    assert r["metrics"]["limiter"]["seconds"] > 0 and r["metrics"]["bed"]["id"] == "rain"
+    th = next(l for l in r["layers"] if l["id"] == "thunder")
+    assert th["below_30hz_pct"] > 90 and th["st_max_lufs"] is not None and th["st_vs_bed_db"] is not None
+    r = run(new * 0.02, "quiet")
+    assert any(i["level"] == "warn" and "too quiet to hear" in i["check"] and "change its gain by +" in i["detail"] for i in r["items"])
+    assert any(i["check"] == "The limiter never had to work" for i in r["items"])
+    r = run(new * 60, "loud")
+    assert any(i["level"] == "warn" and "loud for a calm video" in i["check"] for i in r["items"])

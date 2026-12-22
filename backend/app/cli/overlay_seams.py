@@ -1,11 +1,15 @@
 """Measure the footage overlays of a project frame by frame over one whole loop, in memory (no video encoding).
 
-    python -m app.cli.overlay_seams <project_id> [--full]
+    python -m app.cli.overlay_seams <project_id> [--full] [--video <preview or master .mp4>]
 
 For each video_overlay: the median frame step, the step at the loop point (frame T-1 -> 0), at every pingpong
 turnaround and crossfade start, how far the clip's own steps spread, and whether the motion mirrors exactly
 around each reversal. A skipped frame shows as about 2x the median, a repeated (held) frame as 0x.
 Measures at half resolution like the QA (--full: output resolution). Reads the project only; changes nothing.
+
+--video: also decode that file and print, per overlay area, the step sizes of the encoded frames next to the frames
+as rendered in memory, around the loop point, each turnaround and a few ordinary places. Equal columns: the
+encoder adds nothing. A step that is large only in the file: the encoder (for example a keyframe).
 """
 import argparse
 import sys
@@ -45,12 +49,42 @@ def measure(o) -> dict:
     return out
 
 
+def video_frames(path: str, idx: list[int], w: int, h: int) -> dict:
+    """Frames `idx` of a video file, scaled to w x h (float32 BGR in [0,1]); decodes the file once."""
+    import subprocess
+    sel = "+".join(f"eq(n\\,{i})" for i in sorted(set(idx)))
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", f"select={sel},scale={w}:{h}:flags=area", "-vsync", "0",
+                          "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], capture_output=True, check=True).stdout
+    fr = np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3).astype(np.float32) / 255
+    return dict(zip(sorted(set(idx)), fr))
+
+
+def compare_with_video(path, base, anim, effects, W, H, T, fps, workspace) -> None:
+    from app.media.rendering.render import build_effects, compose_frame
+    allfx = build_effects(base, {**anim, "camera": None, "look": None, "grain": 0.0}, W, H, T, fps, workspace)
+    for o in effects:
+        turns = [int(round(T * (k + 0.5) / o.reps)) for k in range(o.reps)] if o.pingpong else []
+        starts = sorted({T - 2, T - 1, 0, 1, T // 3, T // 3 + 1, 2 * T // 3} | {t + k for t in turns for k in (-2, -1, 0, 1)})
+        need = sorted({f % T for s in starts for f in (s, s + 1)})
+        enc = video_frames(path, need, W, H)
+        x0, y0, x1, y1 = o.box
+        raw = {f: compose_frame(base, allfx, f, T, {})[y0:y1, x0:x1].astype(np.float32) for f in need}  # 0-255
+        print(f"\n{o.cfg.get('id')}: step inside its area, in memory vs in the file (0-255)")
+        for s in starts:
+            a, b = s % T, (s + 1) % T
+            note = "  <- loop point" if a == T - 1 else "  <- turnaround" if (b in turns or a in turns) else ""
+            print(f"  {a:>5} -> {b:<5} in memory {np.abs(raw[b] - raw[a]).mean():6.2f}   in the file "
+                  f"{np.abs(enc[b][y0:y1, x0:x1] - enc[a][y0:y1, x0:x1]).mean() * 255:6.2f}{note}")
+    print("\nThe file also holds the look, camera move and grain, which the in-memory frames leave out.")
+
+
 def main(argv=None) -> int:
     from app.media.rendering.render import build_effects, fit_image
     from app.services import pipeline
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("project_id")
     ap.add_argument("--full", action="store_true", help="measure at output resolution (slower)")
+    ap.add_argument("--video", help="a preview or master file of this project to compare the encoded frames with")
     a = ap.parse_args(argv)
     with session() as db:
         p = db.get(Project, a.project_id)
@@ -85,6 +119,8 @@ def main(argv=None) -> int:
         elif m["same_seam_inside"] is not None:
             print(f"  the same clip seam inside the loop: {m['same_seam_inside']:.2f}x; steps during the crossfade: {m['during_crossfade']:.2f}x")
         print(f"  largest steps (frame, x): {m['worst']}")
+    if a.video:
+        compare_with_video(a.video, base, anim, effects, W, H, T, fps, wsp.ws())
     return 0
 
 

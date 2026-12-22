@@ -398,7 +398,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                 except Exception:
                     pass
         result["audio_check"] = audio_check(mix, check_stems, profile, rec_durations, cfg.get("fade_in_s", 4), audio_cfg=cfg,
-                                            forced=mix_stats.get("forced"))
+                                            forced=mix_stats.get("forced"), limiter=mix_stats.get("limiter"))
         result["audio_check"]["built_at"] = datetime.now(timezone.utc).isoformat()
         with session() as db:  # keep the audio as soon as it exists (same reason as the visual master)
             p = db.get(Project, project_id)

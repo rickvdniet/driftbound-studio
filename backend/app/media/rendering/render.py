@@ -466,7 +466,9 @@ def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: 
 def audio_to_wav(audio_cfg, duration_s, out: Path, sr, profile, ceiling_db, force_s=None, stats=None):
     from scipy.io import wavfile
     data = np.concatenate(list(limited(stream(audio_cfg, duration_s, sr, profile=profile, force_s=force_s, stats=stats),
-                                       ceiling_db, sr)))
+                                       ceiling_db, sr, stats=stats)))
+    if stats is not None:
+        stats["limiter"] = {int(s): round(-20 * float(np.log10(g)), 2) for s, g in stats["limiter"].items()}
     wavfile.write(out, sr, data)
     return out
 
