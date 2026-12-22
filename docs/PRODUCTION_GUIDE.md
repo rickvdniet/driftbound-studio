@@ -230,8 +230,14 @@ event can only stay in sync with its sound if both come from the same schedule. 
   peak-normalised to -6 dBFS on load.
 - Changing a schedule changes the preview hash (like any config change), so a preview approval is invalidated.
   Projects without `scene.events` keep their hash and approvals.
-- Limit: the picture repeats exactly every loop, so 3 flashes per 180 s loop are 3 flashes at the same moments every
-  3 minutes. Only the sound varies.
+- The picture repeats exactly every loop, so 3 flashes per 180 s loop are 3 flashes at the same moments every
+  3 minutes. **Loop variations** break that: `scene.variations: 4` ("Loop variations" in the Linked events card)
+  builds 4 loops back to back in one master, each with its own event moments (freely placed, so one loop has two
+  flashes close together and another a long quiet stretch). Everything else (rain, fire footage, camera) is the same
+  in every loop, so the joins are seamless; the loop check measures every join. Thunder and crackles follow the
+  variation that is on screen, and the sync check covers all of them. The preview shows all variations and the
+  build takes that many times as long (4 variations of a 1 h build: 4 h). The final plays them in order and repeats,
+  so events only recur every 4 × 180 s = 12 min. Variation 1 is the schedule the project already had.
 
 **Stereo and positions.** The audio check names the layers that cause a stereo imbalance ("Caused by: 'thunder'
 leans 3.7 dB left") and also warns when the mix is balanced but one layer leans more than 2 dB. "Auto centre" in

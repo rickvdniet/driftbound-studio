@@ -283,14 +283,18 @@ def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path
     # bump timing does not depend on "follows" (the footage only shapes the flicker), and the overlay is not built here
     small = {**anim, "effects": [{**e, "attach_to": None, "params": {k: v for k, v in (e.get("params") or {}).items()
                                                                      if k != "follows"}} for e in linked]}
+    nvar = ev.variations(scene)  # loop cycle c shows variation c: checked for every variation
+    span = f"{nvar} loop variations" if nvar > 1 else "one loop"
     vis = {}  # schedule -> visible event start times (s), from the drawn curves
-    for e in build_effects(np.zeros((36, 64, 3), np.float32), small, 64, 36, T, fps, workspace) if linked else []:
-        if _is_flash(e):
-            vis.setdefault(e.cfg.get("params", {}).get("link", "lightning"), []).extend(f / fps for f, _ in e.flashes())
-        else:
-            onsets = e.bump_onsets()
-            for name in [n.strip() for n in e.cfg["params"]["link"].split(",") if n.strip()]:
-                vis.setdefault(name, []).extend(f / fps for f in onsets)
+    for v in range(nvar if linked else 0):
+        for e in build_effects(np.zeros((36, 64, 3), np.float32), ev.for_variant(small, v), 64, 36, T, fps, workspace):
+            if _is_flash(e):
+                vis.setdefault(e.cfg.get("params", {}).get("link", "lightning"), []).extend(
+                    v * loop_s + f / fps for f, _ in e.flashes())
+            else:
+                onsets = e.bump_onsets()
+                for name in [n.strip() for n in e.cfg["params"]["link"].split(",") if n.strip()]:
+                    vis.setdefault(name, []).extend(v * loop_s + f / fps for f in onsets)
     snd = {}  # schedule -> [(time_s, layer id)]
     for layer in (audio_cfg or {}).get("layers", []):
         prm = layer.get("params") or {}
@@ -299,11 +303,11 @@ def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path
             continue
         lay = Channel(layer, 48000, int(audio_cfg.get("seed", 1)), scene).layer
         n = 48000
-        while lay.t < loop_s * 48000:
+        while lay.t < loop_s * nvar * 48000:
             lay.times(n)
             lay.t += n
         for t, _, _, name in lay.fired:
-            if t < loop_s:
+            if t < loop_s * nvar:
                 snd.setdefault(name, []).append((t, layer["id"]))
     items = []
     for name in sorted(set(vis) | set(snd)):
@@ -328,7 +332,7 @@ def sync_items(anim: dict, audio_cfg: dict | None, render: dict, workspace: Path
         ok = not miss
         dtxt = f"; delays {min(delays):.2f}-{max(delays):.2f} s" if delays else ""
         items.append(_item("sync", f"Every {what} has its {cause}: '{name}'", "pass" if ok else "fail",
-                           f"{n_snd - len(miss)}/{n_snd} matched over one loop ({len(v)} {cause}{'es' if cause == 'flash' else 's'}){dtxt}",
+                           f"{n_snd - len(miss)}/{n_snd} matched over {span} ({len(v)} {cause}{'es' if cause == 'flash' else 's'}){dtxt}",
                            f"{cause} {d_lo:g}-{d_hi:g} s before the sound (± {tol:.2f} s)",
                            ("No " + cause + " for: " + ", ".join(miss[:6])) if miss else None, blocking=True))
         if kind == "lightning" and len(v) > n_snd:

@@ -122,7 +122,7 @@ def check_loop_seconds(r: dict):
 def preview_seconds(r: dict, payload: dict | None = None) -> float:
     """The preview covers one full loop by default, so the loop seam is part of what gets approved."""
     s = (payload or {}).get("seconds")
-    return float(s) if s else float(r["loop_seconds"])
+    return float(s) if s else float(r["loop_seconds"]) * int(r.get("_variations", 1))
 
 
 def _check_geometry(project: Project):
@@ -130,6 +130,11 @@ def _check_geometry(project: Project):
     if built and built != _geometry(project):
         raise StageError("Resolution, frame rate or loop length changed since the preview was built; "
                          "rebuild the visuals first")
+
+
+def loop_variations(project: Project) -> int:
+    from app.media.events import variations
+    return variations(project.data.get("scene"))
 
 
 def anim_cfg(project: Project) -> dict:
@@ -332,7 +337,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         img = _image_path(db, p)
         r, rs = p.data["render"], settings_store.get(db, "render")
         check_loop_seconds(r)
-        seconds = preview_seconds(r, payload)
+        nvar = loop_variations(p)  # the preview shows every loop variation, so all of them get approved
+        seconds = preview_seconds({**r, "_variations": nvar}, payload)
         profile = settings_store.get(db, "audio_profiles")[p.data["audio"].get("profile", "sleep")]
         sm.transition(db, p, "BUILDING_MASTERS", note=f"parts={sorted(parts)}")
         anim, audio_cfg = anim_cfg(p), audio_cfg_of(p)
@@ -351,16 +357,17 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         master = d / "animations" / "masters" / f"master_{stamp}.mp4"
         info = rnd.render_master(img, anim, master, w=w, h=h, fps=fps, loop_s=loop_s, workspace=wsp.ws(), encoder=encoder,
                                  crf=rs["crf"] - 2, preset=rs["preset"], progress=lambda f, m: ctx.progress(f * 0.7, m),
-                                 workers=rs.get("workers") or None)
+                                 workers=rs.get("workers") or None, variants=nvar)
         ctx.progress(0.72, "checking loop boundary")
-        loop = rnd.loop_check(master, img, anim, w // 2, h // 2, fps, loop_s, wsp.ws())
+        loop = rnd.loop_check(master, img, anim, w // 2, h // 2, fps, loop_s, wsp.ws(), variants=nvar)
         result.update(master=info, loop_check=loop)
         # Keep the master as soon as it exists: a later step (audio, mux, QA) failing must not lose ~1 h of rendering.
         with session() as db:
             p = db.get(Project, project_id)
             _replace_assets(db, project_id, ("visual_master",))
             wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
-                         duration_s=loop_s, width=w, height=h, codec="h264", meta={"animation": anim, "loop_check": loop})
+                         duration_s=loop_s * nvar, width=w, height=h, codec="h264",
+                         meta={"animation": anim, "loop_check": loop})
             _set(p, loop_check=loop, preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
     if "audio" in parts:
         ctx.progress(0.75, "rendering audio stems and preview mix")
@@ -403,7 +410,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                          duration_s=seconds, meta={"loudness": result["audio_loudness"], "gain_db": gain, "seed": audio_cfg.get("seed"),
                                                    "audio": audio_cfg})
             _set(p, audio_check=result["audio_check"])
-    missing = _missing_masters(project_id, anim, audio_cfg, gain, loop_s, seconds)
+    missing = _missing_masters(project_id, anim, audio_cfg, gain, loop_s * nvar, seconds)
     if missing:
         # Partial build: what was built is kept; the preview needs the other part too.
         with session() as db:
@@ -545,7 +552,7 @@ def job_render_final(ctx, project_id: str, payload: dict):
         if not master or not master.exists():
             raise StageError("Visual master missing; rebuild the preview")
         mbytes = master.stat().st_size
-        est = int(mbytes * duration / r["loop_seconds"] + duration * rs["audio_bitrate_kbps"] * 125)
+        est = int(mbytes * duration / (r["loop_seconds"] * loop_variations(p)) + duration * rs["audio_bitrate_kbps"] * 125)
         if wsp.disk_free_bytes() < est * 1.2 + 2 * 1024 ** 3:
             raise StageError(f"Not enough disk space: need ~{est / 1e9:.1f} GB + margin")
         sm.transition(db, p, "RENDERING", note=f"{duration / 3600:.2f} h, est. {est / 1e9:.2f} GB")

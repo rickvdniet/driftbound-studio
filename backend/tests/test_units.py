@@ -2396,3 +2396,58 @@ def test_overlay_frame_steps_at_wrap_and_turnarounds(ws):
         for k in (1, 2, 3):  # ... f2, f1, f0, f1, f2 ...: the motion mirrors exactly around each reversal
             assert np.abs(fr[(t - k) % 900] - fr[t + k]).max() < 1e-6, (t, k)
     assert d.min() / med > 0.8  # never a held frame anywhere in the loop
+
+
+def test_loop_variations_keep_picture_and_sound_together(ws):
+    from app.media import events as ev
+    from app.media.rendering.render import frame_iter, loop_check
+    from app.quality import qa_auto
+    spec = {"per_loop": 3, "seed": 2, "distance": "close"}
+    base = ev.schedule("lightning", spec, 30)
+    assert ev.schedule("lightning", spec, 30, 0) == base  # variation 1 is the schedule projects already have
+    other = ev.schedule("lightning", spec, 30, 1)
+    assert [e["t"] for e in other] != [e["t"] for e in base] and len(other) == 3
+    assert all(4 <= e["t"] and e["t"] + e["delay"] + 2 <= 30 - 4 + 1e-6 for e in other)  # still clear of the seam
+    scene = {"events": {"lightning": spec}, "variations": 3, "loop_seconds": 30}
+    per = ev.per_variant(scene, "lightning", 30)
+    occ = ev.occurrences(per[0], 30, 0, 150, variants=per)
+    assert len(occ) == 15
+    for t, c, e in occ:
+        assert e in per[c % 3] and abs(t - (c * 30 + e["t"] + e["delay"])) < 1e-9
+    assert ev.occurrences(base, 30, 0, 60) == ev.occurrences(base, 30, 0, 60, variants=[base])
+    # config: validated, and old scenes are untouched
+    ev.validate({"events": {"lightning": spec}}, 30)
+    for bad in ({"events": {"lightning": spec}, "variations": 0}, {"events": {"lightning": spec}, "variations": 2.5},
+                {"variations": 3}):
+        with pytest.raises(ValueError):
+            ev.validate(bad, 30)
+    assert ev.for_variant({"effects": []}, 2) == {"effects": []}
+    # picture: other moments per variation, and every join between variations is seamless
+    anim = _storm_qa_anim(ws)
+    anim["_scene"]["variations"] = 3
+    img = _qa_scene(ws)
+    f = int(np.ceil(ev.schedule("lightning", anim["_scene"]["events"]["lightning"], 30, 1)[0]["t"] * 10))
+    a, b = (np.stack(list(frame_iter(img, ev.for_variant(anim, v), 160, 90, 10, 30, ws, frames=[f, f + 1])))
+            for v in (0, 1))
+    assert np.abs(a.astype(int) - b).max() > 20
+    lc = loop_check(None, img, anim, 160, 90, 10, 30, ws, variants=3)
+    assert lc["seamless"] and lc["variations"] == 3, lc
+    # QA: every thunder of every variation has its flash
+    audio = {"seed": 1, "_scene": anim["_scene"], "layers": [
+        {"id": "thunder", "type": "thunder", "seed": 3, "params": {"link": "lightning"}},
+        {"id": "fire", "type": "fire", "seed": 4, "params": {"link": "fire"}}]}
+    items = qa_auto.sync_items(anim, audio, {"width": 640, "height": 360, "fps": 10, "loop_seconds": 30}, ws)
+    th = _find({"items": items}, "Every thunder has its flash: 'lightning'")[0]
+    assert th["status"] == "pass" and th["measured"].startswith("9/9") and "3 loop variations" in th["measured"], th
+    assert _find({"items": items}, "Every linked sound has its visible bump: 'fire'")[0]["status"] == "pass"
+
+
+def test_master_with_variations_is_n_loops_long(ws):
+    from app.media.rendering import ffmpeg as ff
+    from app.media.rendering.render import render_master
+    anim = _storm_qa_anim(ws)
+    anim["_scene"] = {**anim["_scene"], "variations": 2, "loop_seconds": 4, "events": {"fire": {"per_loop": 2, "seed": 1}}}
+    anim["effects"] = anim["effects"][1:]
+    out = ws / "var_master.mp4"
+    info = render_master(_qa_scene(ws), anim, out, w=160, h=90, fps=10, loop_s=4, workspace=ws, variants=2)
+    assert info["frames"] == 80 and abs(float(ff.probe(out)["format"]["duration"]) - 8.0) < 0.11

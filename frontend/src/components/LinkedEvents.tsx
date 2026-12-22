@@ -25,6 +25,14 @@ export function LinkedEvents({ p, reload }: { p: any; reload: () => void }) {
     if (!Object.keys(next).length) delete s.events;
     try { await api.put(`/projects/${p.id}/config`, { scene: s }); reload(); } catch (e: any) { setErr(String(e.message ?? e)); }
   };
+  const nvar = scene.variations ?? 1;
+  const loopS = p.data.render.loop_seconds;
+  const saveVar = async (n: number) => {
+    setErr(null);
+    const s = { ...scene, variations: n };
+    if (n <= 1) delete s.variations;
+    try { await api.put(`/projects/${p.id}/config`, { scene: s }); reload(); } catch (e: any) { setErr(String(e.message ?? e)); }
+  };
   const set = (name: string, patch: any) => save({ ...events, [name]: { ...events[name], ...patch } });
   const add = (name: string, spec: any) => { if (!events[name]) save({ ...events, [name]: spec }); };
   const used = (name: string) => {
@@ -40,8 +48,17 @@ export function LinkedEvents({ p, reload }: { p: any; reload: () => void }) {
       <Btn onClick={() => add("fire", { per_loop: 12, seed: 1 })} disabled={!!events.fire}>+ Fire crackles</Btn>
       <input className={`${inputCls} w-24`} value={newName} onChange={(e) => setNewName(e.target.value.replace(/[^a-z0-9_]/gi, "_").toLowerCase())} />
       <Btn onClick={() => add(newName, { per_loop: 2, seed: 1 })} disabled={!newName || !!events[newName]}>+ Other event</Btn></>}>
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+        <label title="Builds this many loops, each with its own event moments, and plays them one after another. Everything else stays the same, and the joins are seamless. The preview build takes this many times as long.">
+          Loop variations <input aria-label="Loop variations" className={`${inputCls} w-14`} type="number" min={1} max={12} step={1} defaultValue={nvar} key={nvar}
+            disabled={!Object.keys(events).length}
+            onBlur={(e) => { const n = Math.max(1, Math.min(12, Math.round(+e.target.value || 1))); if (n !== nvar) saveVar(n); }} /></label>
+        <span className="text-white/60">{nvar > 1
+          ? `Events repeat every ${Math.round(nvar * loopS / 6) / 10} min instead of every ${Math.round(loopS / 6) / 10} min. The preview shows all ${nvar} loops and takes ${nvar}× as long to build.`
+          : `1 = the same moments every ${Math.round(loopS / 6) / 10} min. More = other moments per loop (longer preview build).`}</span>
+      </div>
       <p className="mb-2 text-xs text-white/60">The picture repeats every loop ({p.data.render.loop_seconds} s), so these events happen at the same
-        moments in every loop. The linked sounds play at those moments in every loop too, but sound a little different each time.
+        moments in every loop{nvar > 1 ? " of the same variation" : ""}. The linked sounds play at those moments in every loop too, but sound a little different each time.
         To use one: give a lightning or glow effect <code>link</code> = its name, and pick it under "follows" for a thunder or fire layer
         or an occasional sound.</p>
       {!Object.keys(events).length && <p className="text-sm text-white/50">No linked events yet.</p>}

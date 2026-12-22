@@ -139,10 +139,11 @@ class EventLayer(Layer):
         if not names:
             return False
         from app.media import events as ev
-        self.links = {}
+        self.links, self.link_variants = {}, {}
         for name in dict.fromkeys(names):
             spec, evs, self.loop_s = ev.get(self.p.get("_scene"), name)
             self.links[name] = (spec, evs)
+            self.link_variants[name] = ev.per_variant(self.p.get("_scene"), name, self.loop_s)
         self.link_name = names[0]
         self.link_spec, self.link_events = self.links[names[0]]
         self.fired = []  # (time_s, cycle, k, schedule) of every linked event started: QA and tests read this
@@ -154,7 +155,7 @@ class EventLayer(Layer):
         t0, t1 = self.t / self.sr, (self.t + n) / self.sr
         out = []
         for name, (_, evs) in self.links.items():
-            for t, c, e in ev.occurrences(evs, self.loop_s, t0, t1):
+            for t, c, e in ev.occurrences(evs, self.loop_s, t0, t1, variants=self.link_variants[name]):
                 s = min(n - 1, max(0, int(round(t * self.sr)) - self.t))
                 out.append((s, (c, e, name)))
                 self.fired.append((round(t, 4), c, e["k"], name))

@@ -388,22 +388,45 @@ def encode_frames(frames, out: Path, *, w: int, h: int, fps: int, total: int, en
 
 def render_master(image_path: Path, anim: dict, out: Path, *, w: int, h: int, fps: int, loop_s: float,
                   workspace: Path, encoder="libx264", crf=18, preset="medium", progress: Progress | None = None,
-                  workers: int | None = 1) -> dict:
+                  workers: int | None = 1, variants: int = 1) -> dict:
     """Render one seamless loop (T frames) as an H.264 master with closed GOPs (safe for stream-copy looping).
-    workers=None: automatic (all cores but one, limited by free RAM)."""
+    workers=None: automatic (all cores but one, limited by free RAM).
+    variants > 1: the master holds that many loops back to back, each with its own event moments (scene.variations)."""
+    from app.media.events import for_variant
     T = int(round(loop_s * fps))
     workers = auto_workers(w, h, workers) if workers is None else max(1, workers)
-    secs = encode_frames(iter_frames_parallel(image_path, anim, w, h, fps, loop_s, workspace, workers), out,
-                         w=w, h=h, fps=fps, total=T, encoder=encoder, crf=crf, preset=preset, progress=progress,
-                         label=f"visual master ({workers} workers) frame")
-    return {"frames": T, "seconds": secs, "encoder": encoder, "workers": workers}
+    frames = (fr for v in range(variants)
+              for fr in iter_frames_parallel(image_path, for_variant(anim, v), w, h, fps, loop_s, workspace, workers))
+    secs = encode_frames(frames, out, w=w, h=h, fps=fps, total=T * variants, encoder=encoder, crf=crf, preset=preset,
+                         progress=progress, label=f"visual master ({workers} workers) frame")
+    return {"frames": T * variants, "seconds": secs, "encoder": encoder, "workers": workers, "variants": variants}
 
 
-def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path) -> dict:
+def loop_check(master: Path, image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path,
+               variants: int = 1) -> dict:
     """Compare the jump across the loop boundary (last->first frame) with ordinary frame-to-frame change.
-    Uses the exact generated frames (pre-encode) so the measurement reflects the animation itself."""
+    Uses the exact generated frames (pre-encode) so the measurement reflects the animation itself.
+    variants > 1: every join between two loop variations is checked; the worst one is reported."""
+    from app.media.events import for_variant
     T = int(round(loop_s * fps))
     idx = [T - 2, T - 1, 0, 1, T // 2, T // 2 + 1]
+    if variants > 1:
+        get = lambda v, frames: [f.astype(np.float32) for f in
+                                 frame_iter(image_path, for_variant(anim, v), w, h, fps, loop_s, workspace, frames=frames)]
+        ends = [get(v, [T - 2, T - 1, 0, 1]) for v in range(variants)]
+        d = lambda a, b: float(np.mean(np.abs(a - b)))
+        worst = None
+        for v in range(variants):
+            a, b = ends[v], ends[(v + 1) % variants]
+            normal = np.mean([d(a[0], a[1]), d(b[2], b[3])]) + 1e-6
+            bright = abs(float(a[1].mean()) - float(b[2].mean()))
+            tb = np.mean([abs(float(a[0].mean()) - float(a[1].mean())), abs(float(b[2].mean()) - float(b[3].mean()))])
+            r = {"boundary_diff": round(d(a[1], b[2]), 4), "typical_diff": round(float(normal), 4),
+                 "ratio": round(d(a[1], b[2]) / float(normal), 2), "brightness_jump": round(bright, 4),
+                 "brightness_ratio": round(bright / (float(tb) + 0.05), 2), "join": f"variation {v + 1} -> {(v + 1) % variants + 1}"}
+            if worst is None or r["ratio"] > worst["ratio"]:
+                worst = r
+        return {**worst, "variations": variants, "seamless": bool(worst["ratio"] < 2.5 and worst["brightness_ratio"] < 4.0)}
     fr = [f.astype(np.float32) for f in frame_iter(image_path, anim, w, h, fps, loop_s, workspace, frames=idx)]
     d = lambda a, b: float(np.mean(np.abs(a - b)))
     normal = np.mean([d(fr[0], fr[1]), d(fr[2], fr[3]), d(fr[4], fr[5])]) + 1e-6

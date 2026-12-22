@@ -320,7 +320,7 @@ def project(pid: str, db: Session = DB):
     rs = settings_store.get(db, "render")
     master = pipeline._latest_asset_path(db, pid, "visual_master") or wsp.project_dir(pid) / "_none"
     dur = p.data["render"]["duration_hours"] * 3600
-    est = (int(master.stat().st_size * dur / p.data["render"]["loop_seconds"] + dur * rs["audio_bitrate_kbps"] * 125)
+    est = (int(master.stat().st_size * dur / (p.data["render"]["loop_seconds"] * pipeline.loop_variations(p)) + dur * rs["audio_bitrate_kbps"] * 125)
            if master.exists() else None)
     return {**ser(p), "assets": [ser(a) for a in db.scalars(select(Asset).where(Asset.project_id == pid).order_by(Asset.id))],
             "approvals": [ser(a) for a in db.scalars(select(Approval).where(Approval.project_id == pid).order_by(Approval.id))],

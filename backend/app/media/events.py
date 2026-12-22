@@ -51,7 +51,22 @@ def delay_range(spec: dict) -> tuple[float, float]:
     return (0.0, 0.0)
 
 
-def schedule(name: str, spec: dict, loop_s: float) -> list[dict]:
+MAX_VARIATIONS = 12
+
+
+def variations(scene: dict | None) -> int:
+    """How many different loops the picture has (scene.variations, default 1): each has its own event moments."""
+    return max(1, min(MAX_VARIATIONS, int((scene or {}).get("variations") or 1)))
+
+
+def for_variant(cfg: dict, variant: int) -> dict:
+    """Animation config whose effects draw loop variation `variant` (0 = the config as it is)."""
+    if not variant or not cfg.get("_scene"):
+        return cfg
+    return {**cfg, "_scene": {**cfg["_scene"], "_variant": int(variant)}}
+
+
+def schedule(name: str, spec: dict, loop_s: float, variant: int = 0) -> list[dict]:
     """Events inside one loop: [{"k", "t", "strength", "delay", "pulses": [(dt, strength), ...]}], sorted by t.
 
     t: offset in the loop (s). delay: when the linked sound starts after t (thunder; 0 for other kinds).
@@ -61,7 +76,7 @@ def schedule(name: str, spec: dict, loop_s: float) -> list[dict]:
     n = int(spec.get("per_loop", 3 if kind == "lightning" else 12 if kind == "fire" else 2))
     if n < 0:
         raise ValueError(f"Event schedule '{name}': per_loop must be 0 or more")
-    rng = np.random.default_rng([int(spec.get("seed", 1)), 4099])
+    rng = np.random.default_rng([int(spec.get("seed", 1)), 4099] + ([int(variant)] if variant else []))
     d_lo, d_hi = delay_range(spec) if kind == "lightning" else (0.0, 0.0)
     margin = float(spec.get("margin_s", 4.0 if kind == "lightning" else 1.0))
     tail = float(spec.get("tail_s", 2.0 if kind == "lightning" else 0.6))  # visual fade that must fit in the loop
@@ -71,6 +86,15 @@ def schedule(name: str, spec: dict, loop_s: float) -> list[dict]:
                          f"{d_hi:g} s plus margins; use a shorter delay or a longer loop")
     # stratified over [lo, hi] with jitter: spread out, no regular rhythm, never two events on top of each other
     slots = lo + (np.arange(n) + rng.uniform(0.15, 0.85, n)) / max(n, 1) * (hi - lo)
+    if variant and n:
+        # Other loops must not look like the first one shifted a little: place the events freely over the loop
+        # (two close together, then a long quiet stretch), still never on top of each other.
+        gap = 0.3 * (hi - lo) / n
+        for _ in range(200):
+            free = np.sort(rng.uniform(lo, hi, n))
+            if n == 1 or np.diff(free).min() >= gap:
+                slots = free
+                break
     out = []
     for k, t in enumerate(slots):
         strength = float(rng.uniform(0.6, 1.0))
@@ -95,20 +119,29 @@ def get(scene: dict | None, name: str, loop_s: float | None = None) -> tuple[dic
     loop_s = float(loop_s or (scene or {}).get("loop_seconds") or 0)
     if loop_s <= 0:
         raise ValueError("Linked events need the loop length (render.loop_seconds)")
-    return spec, schedule(name, spec, loop_s), loop_s
+    return spec, schedule(name, spec, loop_s, int((scene or {}).get("_variant") or 0)), loop_s
 
 
-def occurrences(events: list[dict], loop_s: float, t0: float, t1: float, with_delay: bool = True):
+def per_variant(scene: dict | None, name: str, loop_s: float) -> list[list[dict]]:
+    """The schedule of every loop variation, in playing order: loop cycle c shows variation c % len(result)."""
+    spec = scene_events(scene)[name]
+    return [schedule(name, spec, loop_s, v) for v in range(variations(scene))]
+
+
+def occurrences(events: list[dict], loop_s: float, t0: float, t1: float, with_delay: bool = True, variants=None):
     """Every (time_s, cycle, event) with time in [t0, t1): each event repeats once per loop cycle, at
-    cycle * loop_s + t (+ its delay). Independent of how the caller chunks time."""
+    cycle * loop_s + t (+ its delay). Independent of how the caller chunks time.
+    variants (from per_variant): cycle c plays variants[c % len(variants)] instead of `events`."""
     out = []
-    for e in events:
-        off = e["t"] + (e["delay"] if with_delay else 0.0)
-        c0 = int(np.floor((t0 - off) / loop_s))
-        for c in range(max(0, c0), int(np.floor((t1 - off) / loop_s)) + 1):
-            t = c * loop_s + off
-            if t0 <= t < t1:
-                out.append((t, c, e))
+    for vi, evs in enumerate(variants if variants and len(variants) > 1 else [events]):
+        nv = len(variants) if variants and len(variants) > 1 else 1
+        for e in evs:
+            off = e["t"] + (e["delay"] if with_delay else 0.0)
+            c0 = int(np.floor((t0 - off) / loop_s))
+            for c in range(max(0, c0), int(np.floor((t1 - off) / loop_s)) + 1):
+                t = c * loop_s + off
+                if t0 <= t < t1 and c % nv == vi:
+                    out.append((t, c, e))
     return sorted(out, key=lambda x: x[0])
 
 
@@ -153,7 +186,12 @@ SPEC_KEYS = {"kind", "per_loop", "seed", "distance", "delay_s", "margin_s", "tai
 
 def validate(scene: dict | None, loop_s: float):
     """Raise ValueError with a plain message when scene.events can't produce a schedule for this loop."""
+    nv = (scene or {}).get("variations")
+    if nv is not None and (isinstance(nv, bool) or not isinstance(nv, int) or not 1 <= nv <= MAX_VARIATIONS):
+        raise ValueError(f"scene.variations must be a whole number from 1 to {MAX_VARIATIONS} (got {nv!r})")
     evs = (scene or {}).get("events")
+    if (nv or 1) > 1 and not evs:
+        raise ValueError("Loop variations only change linked events (lightning, crackles): add one first, or set variations to 1")
     if evs is None:
         return
     if not isinstance(evs, dict):
