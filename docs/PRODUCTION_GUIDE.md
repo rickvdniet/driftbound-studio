@@ -136,6 +136,10 @@ in dusty air, breathing slowly. `angle` is where the light travels (90 = straigh
 `length` how far (fraction of the width), `strength` 0.1-0.25, `color` (default cool moonlight; `#FFE2B0` for sun).
 Give dust `"lit_by": "<the window mask>"` so it sparkles inside the shafts.
 
+The check "Stays inside its mask" does not apply to light rays (they leave the window by design). For a preview
+checked before that rule: `cd backend && .venv/bin/python -m app.cli.requalify <project-id>` updates the stored
+result without rendering; settings, preview and approvals stay as they are.
+
 **Behind things.** Any effect takes `"behind": 0.6` (needs the depth map): it is drawn only behind what is nearer
 than that depth (0 = far, 1 = near), with a soft edge. Dust then drifts behind the armchair and mantel instead of
 over them, and fog stays behind the near trees. Find the value by trying 0.4-0.8 in the frame preview.

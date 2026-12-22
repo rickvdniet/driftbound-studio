@@ -2509,3 +2509,23 @@ def test_lit_dust_is_judged_where_the_light_falls(ws):
     # dust that is not lit by anything is judged as before, over all motes
     it = _find(_qa(ws, [dust(opacity=1.0, depth_blur=0.3, lit_by=None)], {}, "qa_dust3"), "Visible: dust")[0]
     assert it["status"] == "pass" and "in the light" not in it["measured"], it
+
+
+def test_light_rays_may_leave_their_mask(ws):
+    """Light rays fall from the window into the room: containment is n/a for them, as for a fire glow."""
+    from app.quality import qa_auto
+    masks = {"window": {"rect": [0.2, 0.1, 0.4, 0.4], "feather": 0}}
+    rays = {"type": "light_rays", "id": "window_rays", "mask": "window", "params": {"angle": 45, "length": 0.4, "strength": 0.3}}
+    it = _find(_qa(ws, [rays], masks, "qa_rays"), "Stays inside its mask: window_rays")[0]
+    assert (it["status"], it["blocking"], it["detail"]) == ("n/a", False, "Light falling into the room is intended"), it
+    # results stored before this rule: re-evaluated without rendering; other failures stay
+    old = lambda eff: qa_auto._item("containment", f"Stays inside its mask: {eff}", "fail", "58296 px (53.1%)", "<= 2% of its area",
+                                    None, blocking=True, effect=eff)
+    qa = {"items": [old("window_rays"), old("rain")], "visual_items": [old("window_rays"), old("rain")], "blocking": True}
+    changed = qa_auto.reevaluate(qa, {"effects": [rays, {"type": "particles", "id": "rain"}]})
+    assert len(changed) == 1 and "window_rays" in changed[0]
+    for key in ("items", "visual_items"):
+        assert qa[key][0]["status"] == "n/a" and not qa[key][0]["blocking"] and qa[key][1]["status"] == "fail"
+    assert qa["blocking"]  # the rain still blocks
+    qa = {"items": [old("window_rays")], "blocking": True}
+    assert qa_auto.reevaluate(qa, {"effects": [rays]}) and not qa["blocking"] and not qa_auto.reevaluate(qa, {"effects": [rays]})

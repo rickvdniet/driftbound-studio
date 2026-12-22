@@ -197,12 +197,38 @@ def _spills_light(e) -> bool:
     # fire/candle light is meant to spill around its mask; an ambient glow stays inside its mask
     if c.get("type") == "lightning":
         return float((c.get("params") or {}).get("spill", 0) or 0) > 0
-    return c.get("type") == "glow" and (c.get("params") or {}).get("kind", "fire") != "ambient"
+    return _falls_into_room(c) or (c.get("type") == "glow" and (c.get("params") or {}).get("kind", "fire") != "ambient")
+
+
+def _falls_into_room(cfg: dict) -> bool:
+    """Light rays leave their mask (the window) by design: the light falls into the room."""
+    return (cfg or {}).get("type") == "light_rays"
+
+
+RAYS_DETAIL = "Light falling into the room is intended"
+
+
+def reevaluate(qa: dict, anim: dict) -> list[str]:
+    """Apply rules that changed after a preview was checked to its stored results, without rendering anything:
+    the containment item of a light_rays effect becomes "n/a". Changes `qa` in place; returns the changed checks."""
+    rays = {e.get("id") or e.get("type") for e in anim.get("effects", []) if _falls_into_room(e)}
+    changed = []
+    for key in ("items", "visual_items"):
+        for i in qa.get(key) or []:
+            if i.get("check", "").startswith("Stays inside its mask: ") and i.get("effect") in rays and i.get("status") != "n/a":
+                was = f"{i['status']} ({i.get('measured')})"
+                i.update(status="n/a", measured=None, target=None, detail=RAYS_DETAIL, blocking=False)
+                if key == "items":
+                    changed.append(f"{i['check']}: {was} -> n/a")
+    qa["blocking"] = any(i.get("blocking") for i in qa.get("items") or [])
+    return changed
 
 
 def _spill_pad(e, W: int) -> int:
     """How far a light's spill reaches past its mask (px at QA resolution): ~3 sigma of its blur, at least 24."""
     prm = (getattr(e, "cfg", {}) or {}).get("params") or {}
+    if _falls_into_room(getattr(e, "cfg", {})):  # rays reach `length` (a fraction of the width) from the window
+        return max(24, int(1.1 * float(prm.get("length", 0.35)) * W))
     key, default = ("spill_radius", 0.2) if _is_flash(e) else ("radius", 0.06)
     return max(24, int(3 * float(prm.get(key, default)) * W))
 
@@ -445,7 +471,8 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
                                "Covers the full frame by design", effect=_name(e)))
         elif _spills_light(e):
             items.append(_item("containment", f"Stays inside its mask: {_name(e)}", "n/a", None, None,
-                               "Light spill around the mask is intended", effect=_name(e)))
+                               RAYS_DETAIL if _falls_into_room(e.cfg) else "Light spill around the mask is intended",
+                               effect=_name(e)))
         else:
             frac = leak_px / max(inside_px, 1)
             items.append(_item("containment", f"Stays inside its mask: {_name(e)}",
