@@ -74,6 +74,7 @@ LENGTH_PARAMS = {
     "window_droplets": {"radius": (1.5, 6.0), "slide_speed": (25.0, 70.0)},
     "shimmer": {"amplitude": 3.0, "speed": 8.0},
     "sway": {"amplitude": 2.5, "flutter": 0.5, "edge_soft": 3.0},
+    "living_detail": {"amplitude": 5.0, "edge_soft": 3.0},
 }
 
 
@@ -1910,6 +1911,180 @@ class LightRays(Effect):
         return out
 
 
+class LivingDetail(Effect):
+    """One small thing that moves only now and then: a curtain that stirs, a hanging lantern that swings a little,
+    a page corner that lifts, a clump of snow that falls from a branch. Between its moments the picture is left
+    exactly as it is; every moment starts and ends in the resting position and lies inside the loop.
+
+    When: `per_loop` own seeded moments, or the moments of a scene event schedule (`link`), or the strongest
+    wind gusts of the scene (`wind: "gust"`). With loop variations (scene.variations) it happens in the first
+    loop and in about `share` of the others, so it does not come back every loop.
+
+    The mask is the thing that moves (for snow_from_branch: the branch tip plus the space the snow falls through).
+    Not for flames: footage of a real flame already moves by itself.
+    params: kind, pivot [x, y] (where it hangs / is attached), axis [dx, dy] (direction of the free end),
+            amplitude (px @1920: tip displacement), swing_deg (lantern), duration_s, per_loop, share, link,
+            wind, color + amount (snow)"""
+    TYPE = "living_detail"
+    KINDS = ("curtain", "lantern", "page_corner", "snow_from_branch")
+    DURATION = {"curtain": 7.0, "lantern": 9.0, "page_corner": 3.0, "snow_from_branch": 4.0}
+
+    PARAMS = {
+        "kind": {"type": "string", "enum": list(KINDS), "default": "curtain"},
+        "pivot": {"type": "point", "default": [0.5, 0.0], "description": "Where it hangs or is attached [x, y], fractions "
+                                                                       "of the frame; snow: where the snow leaves the branch"},
+        "axis": {"type": "point", "default": [0, 1], "bounded": False,
+                 "description": "From the pivot towards the free end [dx, dy]: [0, 1] hangs down"},
+        "amplitude": {"type": "number", "default": 5.0, "min": 0, "unit": "length",
+                      "description": "Largest movement of the free end (curtain, page corner, branch)"},
+        "swing_deg": {"type": "number", "default": 0.6, "min": 0, "max": 5, "description": "lantern: largest swing in degrees"},
+        "duration_s": {"type": "number", "min": 0.5, "max": 60, "unit": "s", "description": "Length of one moment"},
+        "per_loop": {"type": "integer", "default": 1, "min": 0, "max": 20, "description": "Own moments per loop (without link)"},
+        "share": {"type": "number", "default": 0.5, "min": 0, "max": 1,
+                  "description": "With loop variations: the part of the other loops in which it happens (the first always)"},
+        "link": {"type": "string", "description": "Scene event schedule that gives the moments (e.g. for a sound with it)"},
+        "wind": {"type": "string", "enum": ["none", "gust"], "default": "none",
+                 "description": "\"gust\": at the strongest gusts of the scene wind"},
+        "edge_soft": {"type": "number", "default": 3.0, "min": 0, "unit": "length", "description": "Mask-edge falloff"},
+        "amount": {"type": "integer", "default": 60, "min": 1, "max": 400, "description": "snow_from_branch: number of flakes"},
+        "color": {"type": "color", "default": "#EEF3FF", "description": "snow_from_branch: colour of the snow"},
+        "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width"},
+    }
+    NOT_SUPPORTED = ["candle or fire footage (it already moves)", "objects that leave their mask", "a moment across the loop point"]
+    NEEDS_MASK = True
+    RARE = True  # QA: only visible during its moments (see peak_frames)
+
+    def setup(self):
+        from app.media import events as ev
+        from app.media.wind import gust_for
+        p, w, h = self.p, self.w, self.h
+        self.kind = p.get("kind", "curtain")
+        secs = self.T / self.fps
+        self.dur = min(float(p.get("duration_s") or self.DURATION[self.kind]), secs)
+        scene = p.get("_scene")
+        variant = int((scene or {}).get("_variant") or 0)
+        # the same draws at every resolution: moments first
+        n = int(p.get("per_loop", 1))
+        r = np.random.default_rng([self.seed, variant, 733])
+        span = max(0.0, secs - self.dur)
+        own = [float((k + r.uniform(0.15, 0.85)) / max(n, 1) * span) for k in range(n)]
+        if p.get("link"):
+            own = [e["t"] for e in ev.get(scene, p["link"], secs)[1]]
+        elif p.get("wind") == "gust" and gust_for(scene, secs) is not None:
+            g = gust_for(scene, secs)(np.arange(self.T) / self.fps)
+            own, taken = [], np.zeros(self.T, bool)
+            for _ in range(n):  # the n strongest gusts that do not overlap; the detail starts as the gust builds
+                f = int(np.argmax(np.where(taken, -1.0, g)))
+                if taken[f]:
+                    break
+                own.append(f / self.fps - 0.3 * self.dur)
+                lo, hi = int(f - self.dur * self.fps), int(f + self.dur * self.fps)
+                taken[max(0, lo):hi] = True
+                if lo < 0:
+                    taken[lo:] = True
+        self.starts = sorted(float(np.clip(t, 0.0, span)) for t in own)
+        if variant and np.random.default_rng([self.seed, variant, 911]).random() >= float(p.get("share", 0.5)):
+            self.starts = []  # not in this loop variation
+        self.swings = [np.random.default_rng([self.seed, variant, k, 17]).uniform(0, 1, 4) for k in range(len(self.starts))]
+        px, py = p.get("pivot", [0.5, 0.0])
+        self.pivot = np.array([float(px) * w, float(py) * h])
+        ax = np.asarray(p.get("axis", [0.0, 1.0]), float)
+        self.axis = ax / max(np.hypot(*ax), 1e-9)
+        self.perp = np.array([-self.axis[1], self.axis[0]])
+        self.amp = self.length("amplitude") * self.intensity
+        soft = max(0.5, self.length("edge_soft"))
+        m = self.mask.astype(np.float32)
+        inner = cv2.GaussianBlur((m > 0.5).astype(np.float32), (0, 0), soft)
+        m_soft = m * np.clip((inner - 0.5) * 2, 0, 1)
+        self.swing = np.deg2rad(float(p.get("swing_deg", 0.6))) * self.intensity
+        pad = self.swing * 0.5 * max(w, h) if self.kind == "lantern" else self.amp * 2
+        box = nonzero_box(m_soft > 1e-3, pad=int(np.ceil(pad + 4)))
+        self.roi = box if self.starts else None
+        if self.roi is None:
+            return
+        x0, y0, x1, y1 = box
+        self.gx, self.gy = np.meshgrid(np.arange(x0, x1, dtype=np.float32), np.arange(y0, y1, dtype=np.float32))
+        self.mr = m_soft[y0:y1, x0:x1]
+        along = (self.gx - self.pivot[0]) * self.axis[0] + (self.gy - self.pivot[1]) * self.axis[1]
+        self.rel = np.clip(along / max(float(along[self.mr > 0.05].max(initial=1.0)), 1.0), 0, 1).astype(np.float32)
+        if self.kind == "snow_from_branch":
+            q = np.random.default_rng([self.seed, 4421])  # flakes: fractions of the frame width / of the moment
+            k = int(p.get("amount", 60))
+            self.fl = {"x": q.normal(0, 0.012, k), "y": q.uniform(-0.004, 0.006, k), "t0": q.uniform(0, 0.25, k) ** 1.5,
+                       "v": q.uniform(0.025, 0.06, k), "dx": q.normal(0, 0.006, k), "r": q.uniform(1.2, 3.5, k),
+                       "a": q.uniform(0.45, 1.0, k)}
+            self.color = hex2bgr(p.get("color", "#EEF3FF"))
+
+    def moment(self, f):
+        """(index, u) of the moment that covers frame f, u = 0..1 through it; None between moments."""
+        t = (f % self.T) / self.fps
+        for k, t0 in enumerate(self.starts):
+            if t0 < t < t0 + self.dur:
+                return k, (t - t0) / self.dur
+        return None
+
+    def peak_frames(self) -> list[int]:
+        """Frames where each moment is strongest (QA looks there; elsewhere this effect draws nothing)."""
+        at = {"page_corner": 0.3, "snow_from_branch": 0.35}.get(self.kind, 0.4)
+        return [int((t0 + at * self.dur) * self.fps) % self.T for t0 in self.starts] if self.roi else []
+
+    def displacement(self, k, u):
+        """(dx, dy) over the ROI in px. Every term carries win(u), which is 0 with zero slope at u = 0 and 1."""
+        win = np.sin(np.pi * u) ** 2
+        a, b, c, d = self.swings[k]
+        if self.kind == "curtain":  # a slow billow that runs down to the hem
+            n = max(1.0, round(self.dur / (2.6 + 1.2 * a)))
+            s = np.sin(TAU * (n * u - 0.3 * self.rel) + TAU * b)
+            m = self.amp * win * (0.6 + 0.4 * c) * s * self.rel ** 1.3 * self.mr
+            return m * self.perp[0], m * self.perp[1]
+        if self.kind == "lantern":  # a pendulum: the whole thing turns a little around where it hangs
+            n = max(1.0, round(self.dur / (2.2 + 0.8 * a)))
+            th = self.swing * win * (0.6 + 0.4 * c) * np.sin(TAU * n * u + TAU * b)
+            rx, ry = self.gx - self.pivot[0], self.gy - self.pivot[1]
+            return ((np.cos(th) - 1) * rx - np.sin(th) * ry) * self.mr, (np.sin(th) * rx + (np.cos(th) - 1) * ry) * self.mr
+        if self.kind == "page_corner":  # lifts quickly, settles slowly, with a small tremble on the way down
+            lift = np.sin(np.pi * u ** 0.55) ** 2 * (1 + 0.12 * win * np.sin(TAU * (5 + 3 * a) * u))
+            m = self.amp * (0.7 + 0.3 * c) * lift * self.rel ** 2 * self.mr
+            return m * self.perp[0], m * self.perp[1]
+        # snow_from_branch: relieved of the weight, the branch springs back and comes to rest
+        m = -self.amp * win * np.exp(-4 * u) * np.sin(TAU * 3 * u) * 2.2 * (1 - self.rel) ** 2 * self.mr
+        return m * self.axis[0], m * self.axis[1]
+
+    def snow(self, reg, u, x0, y0):
+        fw, fl = self.frame_w, self.fl
+        tau = (u - fl["t0"]) * self.dur  # seconds since each flake let go
+        life = (1 - fl["t0"]) * self.dur
+        on = (tau > 0) & (tau < life)
+        if not on.any():
+            return reg
+        canvas = np.zeros(reg.shape[:2], np.uint8)
+        fall = fl["v"] * fw * (tau + 0.5 * tau ** 2)  # speeding up, like a clump breaking apart
+        xs = self.pivot[0] + fl["x"] * fw + fl["dx"] * fw * tau - x0 + fall * self.axis[0]
+        ys = self.pivot[1] + fl["y"] * fw - y0 + fall * self.axis[1]
+        # appears over a quarter second, thins out over the second half of its fall: nothing at either end
+        alpha = fl["a"] * np.clip(tau / 0.25, 0, 1) ** 2 * np.sin(np.pi / 2 * np.clip((life - tau) / (0.5 * life), 0, 1)) ** 2
+        for i in np.flatnonzero(on):
+            cv2.circle(canvas, (int(round(xs[i] * 16)), int(round(ys[i] * 16))), max(8, int(fl["r"][i] * self.ref * 16)),
+                       int(255 * alpha[i]), -1, cv2.LINE_AA, 4)
+        canvas = cv2.GaussianBlur(canvas, (0, 0), max(0.4, 0.7 * self.ref))  # soft clumps, not hard dots
+        canvas = (canvas.astype(np.float32) / 255 * (self.mask[y0:y0 + reg.shape[0], x0:x0 + reg.shape[1]] > 0.02))[..., None] * self.intensity
+        return reg + (self.color - reg) * np.clip(canvas, 0, 1)
+
+    def __call__(self, frame, f):
+        now = self.moment(f) if self.roi is not None else None
+        if now is None:
+            return frame  # at rest: the picture exactly as it is
+        k, u = now
+        x0, y0, x1, y1 = self.roi
+        dx, dy = self.displacement(k, u)
+        crop = np.ascontiguousarray(frame[y0:y1, x0:x1])
+        out = frame.copy()
+        reg = cv2.remap(crop, (self.gx - x0 - dx).astype(np.float32), (self.gy - y0 - dy).astype(np.float32),
+                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        out[y0:y1, x0:x1] = self.snow(reg, u, x0, y0) if self.kind == "snow_from_branch" else reg
+        return out
+
+
 class Lightning(Effect):
     """Lightning flashes in a window: the masked area brightens with a fast rise and a slower fade, sometimes as a
     double or triple flicker, at the moments of a scene event schedule ("lightning"). Thunder layers linked to
@@ -2103,5 +2278,5 @@ EFFECTS = {
     "particles": Particles, "stars": Stars, "fog": Fog, "glow": Glow, "caustics": Caustics,
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
     "pan_layer": PanLayer, "glass_reflection": GlassReflection, "lightning": Lightning,
-    "window_drops": WindowDrops, "light_rays": LightRays,
+    "window_drops": WindowDrops, "light_rays": LightRays, "living_detail": LivingDetail,
 }

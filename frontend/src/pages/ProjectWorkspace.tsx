@@ -19,7 +19,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops"];
+const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops", "living_detail"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater", "glass_taps"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -280,6 +280,15 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
               </div>
               {e.type === "particles" && (e.params?.streak ?? 0) > 0 && e.params?.kind !== "rain" ? <div className="text-xs text-white/50">
                 streak {e.params.streak}: each particle gets a fading tail of {e.params.streak} × its speed per frame</div> : null}
+              {e.type === "living_detail" && <div className="flex flex-wrap items-center gap-2 text-xs text-white/60">
+                <label>kind <select aria-label="Living detail kind" className={inputCls} value={e.params?.kind ?? "curtain"} onChange={(ev) => setFx(i, { params: { ...e.params, kind: ev.target.value } })}>
+                  <option value="curtain">curtain</option><option value="lantern">hanging lantern</option><option value="page_corner">page corner</option><option value="snow_from_branch">snow from a branch</option></select></label>
+                <label title="With loop variations: in which part of the other loops it happens. The first loop always has it, so you see it in the preview.">in loops
+                  <input aria-label="Living detail share" type="range" min={0} max={1} step={0.1} defaultValue={e.params?.share ?? 0.5}
+                    onMouseUp={(ev) => setFx(i, { params: { ...e.params, share: +(ev.target as HTMLInputElement).value } })} /> {Math.round((e.params?.share ?? 0.5) * 100)}%</label>
+                <label title="Happens at the strongest gusts of the scene wind (needs scene wind)"><input type="checkbox" checked={e.params?.wind === "gust"}
+                  onChange={(ev) => setFx(i, { params: { ...e.params, wind: ev.target.checked ? "gust" : "none" } })} /> with wind gusts</label>
+                <span>Moves only now and then and rests in between. Draw a mask around the thing itself; set "pivot" (where it hangs) in parameters. Use "5 s close-up" at its moment to see it.</span></div>}
               {e.type === "glass_reflection" && <div className="text-xs text-white/50">
                 static mirror image of the room on the glass, drawn on top of everything (pan layers, snow); blur radius {e.params?.radius ?? 0.025} of the width, opacity {e.params?.opacity ?? 0.1}</div>}
               {e.type === "glow" && e.params?.kind !== "ambient" && !e.attach_to && (() => {

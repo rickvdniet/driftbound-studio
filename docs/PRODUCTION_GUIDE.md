@@ -141,6 +141,17 @@ loop. `per_minute` (40), `softness` 0-1 (0.6; higher is duller and quieter), `ch
 `position` (-1 left to 1 right, where the window is), `pan_width` (0.35). `"gust_source": "scene"` gives more
 taps during the scene's wind gusts. Start around gain -18 dB and listen; it should be barely there.
 
+**A rare living detail (effect `living_detail`).** One small thing that moves only now and then and is exactly
+still in between: `kind` "curtain", "lantern" (hanging, swings a little), "page_corner" or "snow_from_branch".
+Draw a mask around the thing itself (for snow: the branch tip plus the space below it where the snow falls), set
+`pivot` [x, y] to where it hangs or is attached and `axis` to the direction of its free end ([0, 1] hangs down).
+`amplitude` (px at 1920 wide, default 5) or `swing_deg` (lantern, default 0.6), `duration_s`, `per_loop` (default 1).
+Every moment starts and ends in the resting position and never crosses the loop point. When: its own seeded
+moment, `"wind": "gust"` (at the strongest gust of the scene wind) or `"link": "<schedule>"` (a scene event
+schedule, also the way to give it a sound). With loop variations it is in the first loop and in about `share`
+(default 0.5) of the others, so it does not come back every loop; this needs scene wind or an event schedule,
+because only then the loops differ. Not for candles or fires: real flame footage already moves by itself.
+
 **Before/after and close-ups.** Under the frame preview in section 3, "compare with" shows the same frame without
 one effect (or without all) behind a divider you can drag. "5 s close-up" on an effect renders five seconds of that
 effect's area at full output resolution, with every effect on and no sound, starting at the frame preview's time:

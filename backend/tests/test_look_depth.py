@@ -328,3 +328,44 @@ def test_glass_taps_are_irregular_seeded_and_not_tied_to_the_loop():
     scene = {"wind": {"direction": [1, 0], "strength": 0.6, "gustiness": 0.8, "seed": 2}}
     gusty = make(120, per_minute=60, _gust=gust_for(scene, 60.0))
     assert gusty[1].n_events != layer.n_events and np.isfinite(gusty[0]).all()
+
+
+def test_living_detail_rests_between_moments_and_skips_some_loop_variations(tmp_path):
+    from app.media import events as ev
+    rng = np.random.default_rng(2)
+    base = cv2.GaussianBlur(rng.uniform(0.1, 0.6, (H, W, 3)).astype(np.float32), (0, 0), 2)
+    fps, loop = 12, 30.0
+    n = int(fps * loop)
+    mask = {"rect": [0.3, 0.1, 0.6, 0.9], "feather": 0}
+    def build(kind, scene=None, **prm):
+        anim = {"effects": [{"type": "living_detail", "id": "d", "mask": mask, "seed": 4,
+                             "params": {"kind": kind, "pivot": [0.45, 0.1], "amplitude": 12, **prm}}]}
+        assert validate_animation(anim) == []
+        if scene:
+            anim["_scene"] = {**scene, "loop_seconds": loop}
+        return anim, rnd.build_effects(base, anim, W, H, n, fps, tmp_path)
+    still = rnd.compose_frame(base, [], 0, n, {})
+    for kind in ("curtain", "lantern", "page_corner", "snow_from_branch"):
+        anim, eff = build(kind, swing_deg=3)
+        e = eff[0]
+        f0, f1 = int(e.starts[0] * fps), int(np.ceil((e.starts[0] + e.dur) * fps))
+        moving = [f for f in range(n) if not np.array_equal(rnd.compose_frame(base, eff, f, n, anim), still)]
+        assert moving and f0 <= moving[0] and moving[-1] <= f1 and 0 not in moving and n - 1 not in moving, kind
+        d = np.abs(rnd.compose_frame(base, eff, e.peak_frames()[0], n, anim).astype(int) - still.astype(int)).max(axis=2)
+        assert d.max() > 4 and d[:, :int(0.3 * W) - 2].max() == 0 and d[:, int(0.6 * W) + 2:].max() == 0, kind  # inside its mask
+        edge = lambda f: np.abs(rnd.compose_frame(base, eff, f, n, anim).astype(int) - still.astype(int)).max()
+        assert edge(moving[0]) <= 3 and edge(moving[-1]) <= 3, kind  # leaves and reaches the resting position gently
+    assert validate_animation({"effects": [{"type": "living_detail", "id": "d", "mask": mask, "params": {"kind": "candle"}}]})
+    # loop variations: always in the first loop, with share 0 in no other, with share 1 in all
+    scene = {"variations": 4, "events": {"stir": {"kind": "event", "per_loop": 1, "seed": 3}}}
+    count = lambda share: [len(rnd.build_effects(base, ev.for_variant(build("curtain", scene, link="stir", share=share)[0], v),
+                                                 W, H, n, fps, tmp_path)[0].starts) for v in range(4)]
+    assert count(0) == [1, 0, 0, 0] and count(1) == [1, 1, 1, 1] and count(0.5)[0] == 1
+    a0 = build("curtain", scene, link="stir")[1][0]
+    assert abs(a0.starts[0] - min(ev.get({**scene, "loop_seconds": loop}, "stir", loop)[1][0]["t"], loop - a0.dur)) < 1e-6
+    # wind: at the strongest gust of the scene
+    from app.media.wind import gust_for
+    wind = {"wind": {"direction": [1, 0], "strength": 0.6, "gustiness": 0.8, "seed": 2}}
+    g = build("curtain", wind, wind="gust")[1][0]
+    peak = float(np.argmax(gust_for(wind, loop)(np.arange(n) / fps))) / fps
+    assert g.starts[0] <= peak <= g.starts[0] + g.dur or g.starts[0] in (0.0, loop - g.dur)

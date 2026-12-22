@@ -428,6 +428,8 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         is_particles = (getattr(e, "cfg", {}) or {}).get("type") in ("particles", "window_drops")
         m_in = cv2.dilate((e.mask > 0.02).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         at = [pk for _, pk in e.flashes()][:4] if _is_flash(e) else samples  # a flash is only visible while it flashes
+        if getattr(e, "RARE", False):  # a rare detail is only there during its moments
+            at = e.peak_frames()[:4] or samples
         for f in at:
             without = comp(f, others).astype(np.float32)
             delta = np.abs((full[f] if f in full else comp(f).astype(np.float32)) - without).max(axis=2)

@@ -2598,3 +2598,15 @@ def test_effect_clip_is_a_full_resolution_crop_and_changes_nothing(client):
     clip = [a for a in after["assets"] if a["kind"] == "effect_clip"]
     assert len(clip) == 1 and clip[0]["meta"]["effect"] == eff and clip[0]["width"] <= before["data"]["render"]["width"]
     assert after["state"] == before["state"] and after["data"] == before["data"]
+
+
+def test_qa_looks_at_a_rare_detail_during_its_moment(ws):
+    """A living detail draws nothing most of the time: QA judges it at its moments, and it stays in its mask."""
+    masks = {"branch": {"rect": [0.3, 0.1, 0.6, 0.9], "feather": 0}}
+    snow = {"type": "living_detail", "id": "snowfall", "mask": "branch", "seed": 3,
+            "params": {"kind": "snow_from_branch", "pivot": [0.45, 0.2], "duration_s": 2, "amount": 200}}
+    res = _qa(ws, [snow], masks, "qa_detail")
+    mine = [i for i in res["items"] if i.get("effect") == "snowfall" or "snowfall" in i["check"]]
+    assert mine and not [i for i in mine if i["status"] == "fail"], mine
+    assert _find(res, "Stays inside its mask: snowfall")[0]["status"] == "pass"
+    assert not [i for i in res["items"] if i["status"] == "fail" and i["check"].startswith(("Seamless loop", "Static"))], res["items"]
