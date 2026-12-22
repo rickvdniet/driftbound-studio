@@ -253,12 +253,26 @@ class Channel:
             self.filters.append(Filter(sos("lowpass", spec["lowpass_hz"], sr)))
         self.var_db = spec.get("variation_db", 1.5)
         self.var = SmoothRandom(np.random.default_rng(seed + 7), 1 / spec.get("variation_period_s", 45), sr)
+        # Slow ebb over the hours (the rain eases off and comes back). Full strength at the start, so the preview
+        # shows the loudest state and the measured loudness is never exceeded later.
+        self.arc_db = max(0.0, float(spec.get("arc_db", 0.0) or 0.0))
+        self.arc_w = 2 * np.pi / (max(1.0, float(spec.get("arc_period_min", 40) or 40)) * 60 * sr)
+        self.arc_ph = float(np.random.default_rng(seed + 11).uniform(0, 2 * np.pi))
+        self.sr, self.pos = sr, 0
+
+    def arc(self, pos: np.ndarray) -> np.ndarray:
+        """Ebb depth, 0 (full strength) to 1 (quietest), at sample positions: back at 0 every period; how deep
+        each ebb goes varies from one to the next."""
+        return 0.5 * (1 - np.cos(self.arc_w * pos)) * (0.75 + 0.25 * np.sin(self.arc_w * pos / 2.618 + self.arc_ph))
 
     def render(self, n):
         y = self.layer.render(n)
         for f in self.filters:
             y = f(y)
         g = self.gain * 10 ** (self.var_db * self.var(n) / 20)
+        if self.arc_db:
+            g = g * 10 ** (-self.arc_db * self.arc(self.pos + np.arange(n, dtype=np.float64)) / 20)
+        self.pos += n
         return y * self.pan[None, :] * g[:, None]
 
 

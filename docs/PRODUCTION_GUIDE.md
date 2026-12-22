@@ -188,6 +188,12 @@ band-pass + gusts), `ocean` (independent L/R wave envelopes + foam), `drone` (sl
 individually synthesized drops), `fire` (roar + crackles; synthetic approximation), `rhythm` (rail-joint clack pairs
 with jitter), `thunder` (rare, slow-attack, low-passed: safe for sleep), `underwater` (pressure bed + bubbles).
 
+**Slow ebb over the hours.** Per layer `arc_db` and `arc_period_min` ("Slow ebb" in the layer table): the layer
+slowly drops by up to `arc_db` (at least half of it) and comes back once per period, a different depth each time. Rain with 8 dB over 40 min
+eases off and returns, so hour 5 does not sound like hour 1. It starts at full strength, so the preview is the loudest
+moment and the final never gets louder than what was measured and approved. Use different periods per layer (rain 40,
+wind 25) so they don't move together. Leave thunder and linked crackles at 0: their flashes stay on screen.
+
 Per layer: gain, pan, high-pass, low-pass, slow seeded volume variation (`variation_db`, `variation_period_s`), seed, mute/solo.
 Master: profile low-pass, loudness target (sleep ≈ −20 LUFS, focus ≈ −18 LUFS; these are product defaults, not YouTube
 rules), soft limiter at the true-peak ceiling, fade in and out.

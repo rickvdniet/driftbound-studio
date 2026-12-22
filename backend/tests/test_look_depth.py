@@ -126,3 +126,19 @@ def test_glow_shape_lights_surfaces_facing_the_flame(tmp_path):
     with pytest.raises(ValueError, match="needs a depth map"):
         rnd.build_effects(base, {"effects": [{"type": "glow", "mask": {"rect": [0.1, 0.4, 0.2, 0.6]}, "params": {"shape": 0.5}}]},
                           w, h, 30, 10, tmp_path)
+
+
+def test_slow_ebb_starts_at_full_strength_and_never_gets_louder():
+    from app.media.mixing.mixer import Channel
+    spec = {"id": "n", "type": "noise", "gain_db": -12, "variation_db": 0, "seed": 3, "params": {"color": "pink"}}
+    sr = 2000
+    plain, ebb = Channel(spec, sr, 1), Channel({**spec, "arc_db": 12, "arc_period_min": 2}, sr, 1)
+    a = np.concatenate([plain.render(sr) for _ in range(120)])
+    b = np.concatenate([ebb.render(sr) for _ in range(120)])
+    rms = lambda x: np.sqrt((x.reshape(120, -1) ** 2).mean(axis=1))
+    ra, rb = rms(a), rms(b)
+    assert np.allclose(b[:sr // 2], a[:sr // 2], rtol=2e-3, atol=1e-9)  # the start (the preview) is unchanged
+    assert np.all(rb <= ra * 1.0001) and rb[60] < 0.72 * ra[60] and rb[119] > 0.95 * ra[119]
+    # chunking does not matter: same samples in 1 s and 0.25 s pieces
+    c = Channel({**spec, "arc_db": 12, "arc_period_min": 2}, sr, 1)
+    assert np.allclose(np.concatenate([c.render(sr // 4) for _ in range(8)]), b[:2 * sr], atol=1e-9)

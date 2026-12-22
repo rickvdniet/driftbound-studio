@@ -471,7 +471,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
           reload(); }}>Auto centre</Btn>
       <label className="text-xs">mix seed <input className={`${inputCls} w-16`} type="number" defaultValue={audio.seed} onBlur={(e) => put(audio.layers, { seed: +e.target.value })} /></label></>}>
       <div className="overflow-x-auto"><table>
-        <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
+        <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th title="The layer slowly gets quieter by up to this much and comes back, once per period. It is at full strength at the start, so the preview is the loudest moment. Example: rain 8 dB over 40 min.">Slow ebb dB / min</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
         <tbody>{audio.layers.map((l: any, i: number) => {
           const stem = stems.find((s) => s.meta?.layer_id === l.id);
           return (
@@ -483,6 +483,8 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
               <td><input aria-label={`${l.id} gain`} type="range" min={-48} max={0} step={1} defaultValue={l.gain_db} onMouseUp={(e) => setL(i, { gain_db: +(e.target as HTMLInputElement).value })} /> {l.gain_db}</td>
               <td><input aria-label={`${l.id} pan`} type="range" min={-1} max={1} step={0.1} defaultValue={l.pan ?? 0} onMouseUp={(e) => setL(i, { pan: +(e.target as HTMLInputElement).value })} /></td>
               <td><input className={`${inputCls} w-14`} type="number" step={0.5} defaultValue={l.variation_db ?? 1.5} onBlur={(e) => setL(i, { variation_db: +e.target.value })} /></td>
+              <td className="whitespace-nowrap"><input aria-label={`${l.id} ebb depth`} className={`${inputCls} w-14`} type="number" min={0} max={24} step={1} defaultValue={l.arc_db ?? 0} onBlur={(e) => { const v = Math.max(0, Math.min(24, +e.target.value || 0)); if (v !== (l.arc_db ?? 0)) setL(i, { arc_db: v }); }} />
+                <input aria-label={`${l.id} ebb period`} className={`${inputCls} w-14`} type="number" min={5} max={240} step={5} defaultValue={l.arc_period_min ?? 40} onBlur={(e) => { const v = Math.max(5, Math.min(240, +e.target.value || 40)); if (v !== (l.arc_period_min ?? 40)) setL(i, { arc_period_min: v }); }} /></td>
               <td className="whitespace-nowrap"><input className={`${inputCls} w-16`} type="number" placeholder="hp" defaultValue={l.highpass_hz ?? ""} onBlur={(e) => setL(i, { highpass_hz: e.target.value ? +e.target.value : null })} />
                 <input className={`${inputCls} w-16`} type="number" placeholder="lp" defaultValue={l.lowpass_hz ?? ""} onBlur={(e) => setL(i, { lowpass_hz: e.target.value ? +e.target.value : null })} /></td>
               <td><input className={`${inputCls} w-16`} type="number" defaultValue={l.seed} onBlur={(e) => setL(i, { seed: +e.target.value })} /></td>
