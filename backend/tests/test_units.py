@@ -2583,3 +2583,18 @@ def test_diagnostic_export_has_settings_frames_and_no_private_paths(client):
     assert str(wsp.ws().resolve()) not in text and json.loads(z.read("settings.json"))["animation"] == before["data"]["animation"]
     after = client.get(f"/api/projects/{pid}").json()
     assert after["state"] == before["state"] and after["data"] == before["data"]  # read-only
+
+
+def test_effect_clip_is_a_full_resolution_crop_and_changes_nothing(client):
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = next(p["id"] for p in client.get("/api/projects").json() if p["name"] == "Desert Observatory")
+    before = client.get(f"/api/projects/{pid}").json()
+    eff = before["data"]["animation"]["effects"][0]["id"]
+    assert client.post(f"/api/projects/{pid}/effect-clip", json={"effect": "nope"}).status_code == 404
+    assert client.post(f"/api/projects/{pid}/effect-clip", json={"effect": eff, "start": 1}).status_code == 200
+    assert run_one(claim_next()) == "done"
+    after = client.get(f"/api/projects/{pid}").json()
+    clip = [a for a in after["assets"] if a["kind"] == "effect_clip"]
+    assert len(clip) == 1 and clip[0]["meta"]["effect"] == eff and clip[0]["width"] <= before["data"]["render"]["width"]
+    assert after["state"] == before["state"] and after["data"] == before["data"]

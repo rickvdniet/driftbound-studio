@@ -302,8 +302,9 @@ def auto_workers(w: int, h: int, requested: int | None = None) -> int:
 
 
 def iter_frames_parallel(image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: float, workspace: Path,
-                         workers: int, batch: int = 6, n_frames: int | None = None):
+                         workers: int, batch: int = 6, n_frames: int | None = None, start: int = 0):
     """Yield the T loop frames in order, computed by `workers` processes. Identical to frame_iter's output.
+    n_frames/start: only that many frames, from frame `start` (for short previews).
 
     At most 2 batches per worker are in flight, so memory stays bounded even when the encoder is slower than
     the workers. A crashed worker raises BrokenProcessPool instead of hanging."""
@@ -314,9 +315,9 @@ def iter_frames_parallel(image_path: Path, anim: dict, w: int, h: int, fps: int,
     T = int(round(loop_s * fps))
     N = T if n_frames is None else n_frames
     if workers <= 1:
-        yield from frame_iter(image_path, anim, w, h, fps, loop_s, workspace, frames=range(N))
+        yield from frame_iter(image_path, anim, w, h, fps, loop_s, workspace, frames=range(start, start + N))
         return
-    ranges = iter([(i, min(N, i + batch)) for i in range(0, N, batch)])
+    ranges = iter([(start + i, start + min(N, i + batch)) for i in range(0, N, batch)])
     ex = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_worker_init,
                              initargs=(str(image_path), anim, w, h, fps, loop_s, str(workspace)))
     pending = deque()

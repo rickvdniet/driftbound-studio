@@ -130,6 +130,11 @@ automatic ones from before your changes (one per 5 minutes at most, the last 40)
 settings change, so a preview of other settings needs a rebuild. "Duplicate" (top right) makes a copy to experiment
 on. The version under the logo has "Check for updates" and "Download update"; restart the studio afterwards.
 
+**Before/after and close-ups.** Under the frame preview in section 3, "compare with" shows the same frame without
+one effect (or without all) behind a divider you can drag. "5 s close-up" on an effect renders five seconds of that
+effect's area at full output resolution, with every effect on and no sound, starting at the frame preview's time:
+the real size and speed of rain, dust or flames in about a minute. Neither changes anything.
+
 **One-click sound fixes.** When the audio check advises to cut a layer's rumble or to change the level of thunder
 or another occasional sound, a small button next to the advice applies exactly that value to that layer (the old
 settings stay under "Undo"). Then use "Rebuild audio only". The level advice is a rule of thumb: listen.

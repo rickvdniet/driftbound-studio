@@ -907,6 +907,47 @@ def job_quick_preview(ctx, project_id: str, payload: dict):
     return {"asset_id": a.id, "seconds": seconds}
 
 
+def job_effect_clip(ctx, project_id: str, payload: dict):
+    """A few seconds of one effect's area at full output resolution, every effect on, no sound: to judge size,
+    speed and visibility of that effect as they will be in the final. Changes no state or approvals."""
+    from app.media.animation.masks import build_mask
+    seconds = min(10.0, max(1.0, float(payload.get("seconds", 5))))
+    with session() as db:
+        p = db.get(Project, project_id)
+        img, r, anim = _image_path(db, p), p.data["render"], anim_cfg(p)
+    eff = next((e for e in anim.get("effects", []) if e.get("id") == payload.get("effect")), None)
+    if eff is None:
+        raise StageError(f"No effect {payload.get('effect')!r} in this project")
+    W, H, fps, loop_s = int(r["width"]), int(r["height"]), int(r["fps"]), float(r["loop_seconds"])
+    x0, y0, x1, y1 = W // 4, H // 4, 3 * W // 4, 3 * H // 4  # no mask: the middle of the frame
+    spec = (anim.get("masks") or {}).get(eff.get("mask")) if isinstance(eff.get("mask"), str) else None
+    if spec and not eff.get("attach_to"):
+        ys, xs = np.nonzero(build_mask(spec, W, H, wsp.ws()) > 0.05)
+        if len(xs):
+            pad = int(0.06 * W)
+            x0, x1, y0, y1 = max(0, xs.min() - pad), min(W, xs.max() + pad), max(0, ys.min() - pad), min(H, ys.max() + pad)
+    x0, y0 = int(x0) // 2 * 2, int(y0) // 2 * 2
+    cw, ch = max(64, (int(x1) - x0) // 2 * 2), max(64, (int(y1) - y0) // 2 * 2)
+    T = int(round(loop_s * fps))
+    n = min(T, int(seconds * fps))
+    f0 = max(0, min(int(float(payload.get("start", 0)) * fps), T - n))
+    with session() as db:
+        workers = rnd.auto_workers(W, H, settings_store.get(db, "render").get("workers") or None)
+    d = wsp.project_dir(project_id)
+    out = d / "previews" / f"effect_{wsp.safe_filename(eff['id'])}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+    frames = (np.ascontiguousarray(fr[y0:y0 + ch, x0:x0 + cw]) for fr in
+              rnd.iter_frames_parallel(img, anim, W, H, fps, loop_s, wsp.ws(), workers, n_frames=n, start=f0))
+    rnd.encode_frames(frames, out, w=cw, h=ch, fps=fps, total=n, encoder="libx264", crf=18, preset="veryfast",
+                      progress=lambda f, m: ctx.progress(f, m))
+    with session() as db:
+        for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "effect_clip")):
+            _try_delete_file(old.path)
+            db.delete(old)
+        a = wsp.register(db, out, kind="effect_clip", project_id=project_id, provider="driftbound", duration_s=seconds,
+                         width=cw, height=ch, meta={"effect": eff["id"], "start_s": f0 / fps, "crop": [x0, y0, cw, ch], "of": [W, H]})
+    return {"asset_id": a.id, "effect": eff["id"]}
+
+
 def job_qa_check(ctx, project_id: str, payload: dict):
     """The visual checks and the picture-sound sync on the current settings, on frames computed in memory: no
     master is built. Finds a loop jump, an invisible or leaking effect or a missing mask before the long build.
@@ -1052,5 +1093,5 @@ def job_inpaint_image(ctx, project_id: str, payload: dict):
 
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
          "inpaint_image": job_inpaint_image, "make_depth": job_make_depth,
-         "quick_preview": job_quick_preview, "qa_check": job_qa_check, "upscale_image": job_upscale_image,
+         "quick_preview": job_quick_preview, "qa_check": job_qa_check, "effect_clip": job_effect_clip, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}

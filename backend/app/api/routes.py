@@ -810,6 +810,17 @@ def make_depth(pid: str, aid: int, db: Session = DB):
     return _job(db, "make_depth", pid, {"asset_id": aid})
 
 
+@api.post("/projects/{pid}/effect-clip")
+def effect_clip(pid: str, body: dict, db: Session = DB):
+    """5 s close-up of one effect's area at full output resolution (all effects on, no sound). Changes nothing."""
+    p = project_or_404(db, pid)
+    if not p.data.get("approved_image_asset_id"):
+        raise HTTPException(400, "Approve an image first")
+    if not any(e.get("id") == body.get("effect") for e in p.data["animation"].get("effects", [])):
+        raise HTTPException(404, f"No effect {body.get('effect')!r} in this project")
+    return _job(db, "effect_clip", pid, {"effect": body["effect"], "start": float(body.get("start") or 0), "seconds": 5})
+
+
 @api.post("/projects/{pid}/qa-check")
 def qa_check(pid: str, db: Session = DB):
     """Run the visual checks on the current settings without building anything. Changes no state or approvals."""

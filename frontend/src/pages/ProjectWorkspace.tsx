@@ -274,6 +274,8 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                   <label className="text-xs" title="Attached effects are drawn on the pan strip and move with it; their mask is in strip coordinates (0-1 across the strip)">attach to
                     <select aria-label="Attach to pan layer" className={inputCls} value={e.attach_to ?? ""} onChange={(ev) => setFx(i, { attach_to: ev.target.value || undefined })}>
                       <option value="">(frame)</option>{anim.effects.filter((x: any) => x.type === "pan_layer").map((x: any) => <option key={x.id}>{x.id}</option>)}</select></label>}
+                {e.id && <Btn title="5 seconds of this effect's area at full output resolution, with every effect on and no sound, from the time of the frame preview. Shows the real size and speed. About a minute; changes nothing."
+                  onClick={() => api.post(`/projects/${p.id}/effect-clip`, { effect: e.id, start: t }).then(reload).catch((x: any) => alert(String(x.message ?? x)))}>5 s close-up</Btn>}
                 <Btn kind="danger" onClick={() => put(anim.effects.filter((_: any, j: number) => j !== i))}>Remove</Btn>
               </div>
               {e.type === "particles" && (e.params?.streak ?? 0) > 0 && e.params?.kind !== "rain" ? <div className="text-xs text-white/50">
@@ -303,13 +305,55 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
           <div className="text-xs text-white/50">Loop length {p.data.render.loop_seconds} s. Changing effects after preview approval invalidates the approval.</div>
         </div>
         <div>
-          <img alt="Animated frame preview" className="w-full rounded" src={`/api/projects/${p.id}/frame-preview?t=${t}&v=${bust}`} />
+          <FrameCompare p={p} t={t} bust={bust} />
           <div className="mt-2 flex items-center gap-2 text-xs">frame at
             <input aria-label="Preview time" type="range" min={0} max={p.data.render.loop_seconds} step={0.5} value={t} onChange={(e) => setT(+e.target.value)} />{t}s
             <Btn onClick={() => setBust(Date.now())}>Refresh frame</Btn></div>
+          {(() => { const c = p.assets.filter((a: any) => a.kind === "effect_clip").at(-1); return c ? <div className="mt-3">
+            <div className="mb-1 text-xs text-atmo">Close-up of "{c.meta?.effect}" · {c.width}×{c.height} px of the {c.meta?.of?.[0]}×{c.meta?.of?.[1]} frame, from {c.meta?.start_s}s · {new Date(c.created_at).toLocaleTimeString()}</div>
+            <video key={c.id} controls loop muted autoPlay className="max-w-full rounded" src={file(c.path, c.id)} /></div> : null; })()}
         </div>
       </div>
     </Card>
+  );
+}
+
+/** The frame preview, with an optional before/after slider: the same frame without one effect (or without all). */
+function FrameCompare({ p, t, bust }: { p: any; t: number; bust: number }) {
+  const ids: string[] = (p.data.animation.effects ?? []).filter((e: any) => e.id && e.enabled !== false).map((e: any) => e.id);
+  const [what, setWhat] = useState("");
+  const [url, setUrl] = useState("");
+  const [pos, setPos] = useState(50);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    setErr("");
+    if (!what) { setUrl(""); return; }
+    let live = true;
+    const off = what === "*" ? ids : [what];
+    fetch(`/api/projects/${p.id}/frame-preview`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ t, format: "jpg", overrides: { effects: Object.fromEntries(off.map((id) => [id, { enabled: false }])) } }) })
+      .then((r) => r.ok ? r.blob() : r.json().then((j) => Promise.reject(new Error(j.detail ?? "could not render the comparison"))))
+      .then((b) => { if (live) setUrl(URL.createObjectURL(b)); }).catch((e) => { if (live) { setUrl(""); setErr(String(e.message ?? e)); } });
+    return () => { live = false; };
+  }, [what, t, bust, p.id]);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  return (
+    <div>
+      <div className="relative select-none">
+        <img alt="Animated frame preview" className="w-full rounded" src={`/api/projects/${p.id}/frame-preview?t=${t}&v=${bust}`} />
+        {url && <>
+          <img alt="The same frame without the chosen effect" className="absolute inset-0 h-full w-full rounded" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} src={url} />
+          <div className="pointer-events-none absolute inset-y-0 w-px bg-gold" style={{ left: `${pos}%` }} />
+          <span className="pointer-events-none absolute left-1 top-1 rounded bg-black/60 px-1 text-[11px]">without</span>
+          <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px]">with</span></>}
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">compare with
+        <select aria-label="Compare without" className={inputCls} value={what} onChange={(e) => setWhat(e.target.value)}>
+          <option value="">(off)</option><option value="*">no effects at all</option>{ids.map((i) => <option key={i} value={i}>without {i}</option>)}</select>
+        {url && <input aria-label="Before and after divider" type="range" min={0} max={100} value={pos} onChange={(e) => setPos(+e.target.value)} className="grow" />}
+        {err && <span className="text-rose-300">{err}</span>}
+      </div>
+    </div>
   );
 }
 
