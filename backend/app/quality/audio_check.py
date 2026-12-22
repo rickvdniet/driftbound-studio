@@ -184,8 +184,9 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
     """stems: (layer config, stem path, scale applied to the stem file for listening)."""
     items = []
 
-    def add(level, label, detail):
-        items.append({"level": level, "check": label, "detail": detail})
+    def add(level, label, detail, fix=None):
+        """fix: {"layer", "set": {key: value}, "label"}: a one-click change of that sound layer the app can offer."""
+        items.append({"level": level, "check": label, "detail": detail, **({"fix": fix} if fix else {})})
 
     L = ff.loudness(mix)
     sr, y = wavfile.read(mix)
@@ -302,10 +303,12 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
             tip = (f"Loudest 3 s at {_fmt(loud[i]['at'])}: {gap:+.1f} dB against the bed '{bed}'. For audible but calm, about "
                    f"{EVENT_TARGET_DB:.0f} dB under the bed: change its gain by {move:+d} dB (to {cfg.get('gain_db', 0) + move:.0f} dB). "
                    "A rule of thumb, not a measurement of what you hear: listen at that moment")
+            to = float(round(cfg.get("gain_db", 0) + move))
+            fix = {"layer": i, "set": {"gain_db": to}, "label": f"Set gain to {to:.0f} dB"}
             if gap > EVENT_LOUD_DB:
-                add("warn", f"{what} is loud for a calm video ({gap:+.1f} dB against the bed)", tip)
+                add("warn", f"{what} is loud for a calm video ({gap:+.1f} dB against the bed)", tip, fix)
             elif gap < EVENT_QUIET_DB:
-                add("warn", f"{what} is probably too quiet to hear ({gap:+.1f} dB against the bed)", tip)
+                add("warn", f"{what} is probably too quiet to hear ({gap:+.1f} dB against the bed)", tip, fix)
             else:
                 add("ok", f"{what} sits {abs(gap):.1f} dB {'under' if gap <= 0 else 'over'} the bed at its loudest", None)
     ceiling = 10 ** (profile.get("true_peak_db", -2.0) / 20)
@@ -313,7 +316,8 @@ def check(mix: Path, stems: list[tuple[dict, Path, float]], profile: dict, recor
         if v["low"] > 0.5 and v["peak"] > 0.25 * ceiling:
             add("warn", f"Layer '{i}': {100 * v['low']:.0f}% of its energy is rumble below 30 Hz",
                 f"Nobody hears it, but it peaks at {_db(v['peak'])} dBFS and pushes the whole mix into the limiter. "
-                f"Set 'hp' on this layer to 40 (Hz) in the sound table")
+                f"Set 'hp' on this layer to 40 (Hz) in the sound table",
+                {"layer": i, "set": {"highpass_hz": 40}, "label": "Cut below 40 Hz"})
     if limiter is not None:
         total = max(1, len(y) // sr)
         secs = {int(s): float(d) for s, d in limiter.items() if int(s) < total}

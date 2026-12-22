@@ -705,7 +705,7 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
             <div className="text-xs text-white/50">jump {loop.boundary_diff} vs typical {loop.typical_diff} (ratio {loop.ratio})</div></div>}
           {mix?.meta?.loudness && <div>Preview loudness: {mix.meta.loudness.integrated_lufs} LUFS · peak {mix.meta.loudness.true_peak_db} dBTP<div className="text-xs text-white/50">master gain {mix.meta.gain_db} dB (seeded, reproduced exactly in the final render)</div></div>}
           {mix && <audio controls src={file(mix.path, mix.id)} className="w-full" />}
-          {p.data.audio_check && <AudioCheck c={p.data.audio_check} />}
+          {p.data.audio_check && <AudioCheck c={p.data.audio_check} p={p} reload={reload} />}
         </div>
       </div> : <p className="text-sm text-white/50">Build a preview to hear and see the scene. The full render is locked until a preview is approved.</p>}
       {p.data.qa_check && (p.qa_check_current
@@ -745,7 +745,14 @@ function QaTable({ qa }: { qa: any }) {
   );
 }
 
-function AudioCheck({ c }: { c: any }) {
+function AudioCheck({ c, p, reload }: { c: any; p: any; reload: () => void }) {
+  const [done, setDone] = useState("");
+  const layers: any[] = p.data.audio?.layers ?? [];
+  // an advice still applies when the layer exists and does not have that value yet
+  const open = (f: any) => { const l = layers.find((x) => x.id === f?.layer); return l && Object.entries(f.set).some(([k, v]) => l[k] !== v); };
+  const apply = (f: any) => confirmThen(`${f.label} on the sound layer "${f.layer}"? The settings as they are now are kept under "Undo". Rebuild the audio afterwards; an approved preview will need a new approval.`,
+    () => api.put(`/projects/${p.id}/config`, { audio: { ...p.data.audio, layers: layers.map((l) => l.id === f.layer ? { ...l, ...f.set } : l) } })
+      .then(() => { setDone(`Done: ${f.label.toLowerCase()} on "${f.layer}". Use "Rebuild audio only" to hear and measure it.`); reload(); }).catch((e: any) => setDone(String(e.message ?? e))));
   const tone = c.verdict === "ready" ? "ok" : c.verdict === "check" ? "warn" : "bad";
   const icon: Record<string, string> = { ok: "✓", warn: "!", error: "✗" };
   const color: Record<string, string> = { ok: "text-emerald-300", warn: "text-amber-200", error: "text-rose-300" };
@@ -753,7 +760,9 @@ function AudioCheck({ c }: { c: any }) {
     <div className="rounded-md border border-white/10 p-2 text-xs" aria-label="Audio check">
       <div className="mb-1 flex items-center gap-2 text-sm font-medium">Audio check <Badge tone={tone}>{c.verdict_text}</Badge></div>
       <ul>{c.items.map((i: any, k: number) => (
-        <li key={k} className={color[i.level]}>{icon[i.level]} {i.check}{i.detail && <span className="text-white/50">: {i.detail}</span>}</li>))}</ul>
+        <li key={k} className={color[i.level]}>{icon[i.level]} {i.check}{i.detail && <span className="text-white/50">: {i.detail}</span>}
+          {i.fix && open(i.fix) && <button className="ml-2 rounded border border-gold/50 px-1.5 text-gold hover:bg-gold/10" onClick={() => apply(i.fix)}>{i.fix.label}</button>}</li>))}</ul>
+      {done && <div className="mt-1 text-amber-200">{done}</div>}
       {c.layers?.length > 0 && <table className="mt-2"><thead><tr><th>Layer</th><th>LUFS in mix</th><th>vs main</th><th title="Loudest 3 seconds (K-weighted) and when">Loudest 3 s</th><th title="Loudest 3 s against the always-present sound">vs bed</th><th title="Energy below 30 Hz: not heard, but uses headroom">&lt; 30 Hz</th></tr></thead><tbody>
         {c.layers.map((l: any) => <tr key={l.id}><td>{l.id} {l.main && <Badge tone="info">main</Badge>}</td><td>{l.lufs_in_mix ?? "silent"}</td>
           <td>{l.vs_main_db != null ? `${l.vs_main_db > 0 ? "+" : ""}${l.vs_main_db} dB` : "–"}</td>

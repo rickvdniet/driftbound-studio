@@ -266,11 +266,14 @@ def test_audio_check_names_rumble_limiter_and_event_levels(tmp_path):
     text = " | ".join(f"{i['level']}: {i['check']} {i['detail'] or ''}" for i in r["items"])
     assert "warn: Layer 'thunder'" in text and "rumble below 30 Hz" in text and "'hp'" in text
     assert "warn: The limiter worked in" in text and "'thunder' (" in text
+    assert {"layer": "thunder", "set": {"highpass_hz": 40}, "label": "Cut below 40 Hz"} in [i.get("fix") for i in r["items"]]
     assert r["metrics"]["limiter"]["seconds"] > 0 and r["metrics"]["bed"]["id"] == "rain"
     th = next(l for l in r["layers"] if l["id"] == "thunder")
     assert th["below_30hz_pct"] > 90 and th["st_max_lufs"] is not None and th["st_vs_bed_db"] is not None
     r = run(new * 0.02, "quiet")
     assert any(i["level"] == "warn" and "too quiet to hear" in i["check"] and "change its gain by +" in i["detail"] for i in r["items"])
+    fix = next(i["fix"] for i in r["items"] if "too quiet to hear" in i["check"])  # the one-click version of the advice
+    assert fix["layer"] == "thunder" and fix["set"]["gain_db"] > thunder.get("gain_db", 0) and "dB" in fix["label"]
     assert any(i["check"] == "The limiter never had to work" for i in r["items"])
     r = run(new * 60, "loud")
     assert any(i["level"] == "warn" and "loud for a calm video" in i["check"] for i in r["items"])

@@ -130,6 +130,10 @@ automatic ones from before your changes (one per 5 minutes at most, the last 40)
 settings change, so a preview of other settings needs a rebuild. "Duplicate" (top right) makes a copy to experiment
 on. The version under the logo has "Check for updates" and "Download update"; restart the studio afterwards.
 
+**One-click sound fixes.** When the audio check advises to cut a layer's rumble or to change the level of thunder
+or another occasional sound, a small button next to the advice applies exactly that value to that layer (the old
+settings stay under "Undo"). Then use "Rebuild audio only". The level advice is a rule of thumb: listen.
+
 **Diagnostic export.** "Diagnostic export" (top right of a project) downloads one zip of under 1 MB: settings, the
 stored check results, the image and three composed frames at 1280 px, masks and depth map at 640 px, and 30 s of
 the preview sound around its loudest moment. Footage, imported sounds, videos and keys are not in it and folder
