@@ -11,6 +11,7 @@ from app.config.settings import get_settings
 from app.media.animation.effects import EFFECTS
 from app.media.animation.masks import build_mask
 from app.media.mixing.mixer import limited, stream
+from app.media.rendering.look import apply_look, is_active
 from app.media.rendering import ffmpeg as ff
 
 Progress = Callable[[float, str], None]
@@ -136,8 +137,7 @@ GRAIN_NORM = 2 * np.sqrt(np.pi) * GRAIN_SIGMA  # std of blurred unit white noise
 
 
 def _grain_and_quantize(fr: np.ndarray, f: int, amount: float, seed: int) -> np.ndarray:
-    """Anti-banding: soft luminance grain (stronger in dark areas, where banding shows) plus triangular dither
-    at the 8-bit step. Seeded per frame index, so renders are reproducible and parallel == serial."""
+    """Anti-banding: soft luminance grain (stronger in dark areas, where banding shows). Seeded per frame index, so renders are reproducible and parallel == serial."""
     h, w = fr.shape[:2]
     rng = np.random.default_rng((seed * 1_000_003 + f) & 0xFFFFFFFF)
     g = rng.standard_normal((h, w), dtype=np.float32)
@@ -173,14 +173,61 @@ def camera_matrix(cam: dict | None, f: int, T: int, w: int, h: int):
     return np.float32([[s, 0, (1 - s) * fx * w + ox], [0, s, (1 - s) * fy * h]])
 
 
-def compose_frame(base, effects, f: int, T: int, anim: dict) -> np.ndarray:
+PARALLAX_SMOOTH = 0.008  # depth blur (fraction of the width): object edges stretch softly instead of tearing
+
+
+def load_depth(anim: dict, w: int, h: int, workspace: Path) -> np.ndarray | None:
+    """Depth map for camera.parallax (white = near), cropped exactly like the artwork; None when not used."""
+    cam = anim.get("camera") or {}
+    if not float(cam.get("parallax", 0) or 0) or not float(cam.get("zoom", 0) or 0):
+        return None
+    if not cam.get("depth"):
+        raise ValueError("camera.parallax needs a depth map: make one for the approved image (section 3), or set camera.depth")
+    path = Path(workspace) / cam["depth"]
+    raw = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_ANYDEPTH) if path.exists() else None
+    if raw is None:
+        raise ValueError(f"cannot read the depth map {cam['depth']}")
+    d = raw.astype(np.float32) / (65535 if raw.dtype == np.uint16 else 255)
+    ih, iw = d.shape
+    fx, fy = anim.get("focus", (0.5, 0.5))
+    pad = anim.get("fit", "cover") == "pad"
+    s = min(w / iw, h / ih) if pad else max(w / iw, h / ih)
+    rnd_ = (lambda v: int(round(v))) if pad else (lambda v: int(np.ceil(v)))  # same rounding as fit_image
+    nw, nh = rnd_(iw * s), rnd_(ih * s)
+    d = cv2.resize(d, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    if pad:
+        y, x = (h - nh) // 2, (w - nw) // 2
+        d = cv2.copyMakeBorder(d, y, h - nh - y, x, w - nw - x, cv2.BORDER_REPLICATE)
+    else:
+        x, y = int((nw - w) * fx), int((nh - h) * fy)
+        d = d[y:y + h, x:x + w]
+    return np.clip(cv2.GaussianBlur(d, (0, 0), PARALLAX_SMOOTH * w), 0, 1)
+
+
+def parallax_maps(M, depth: np.ndarray, parallax: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel source positions: the nearest parts make the full camera move M, the farthest (1 - parallax) of it.
+    Every pixel moves at most as far as M, so no edge can show either."""
+    h, w = depth.shape
+    k = 1 - parallax * (1 - depth)
+    x = np.arange(w, dtype=np.float32)[None, :]
+    y = np.arange(h, dtype=np.float32)[:, None]
+    s = float(M[0, 0])
+    return x + k * ((x - M[0, 2]) / s - x), y + k * ((y - M[1, 2]) / s - y)
+
+
+def compose_frame(base, effects, f: int, T: int, anim: dict, depth: np.ndarray | None = None) -> np.ndarray:
     """One output frame. Single code path for serial previews, parallel workers and loop checks."""
     fr = base.copy()
     for e in effects:
         fr = e(fr, f % T)
     M = camera_matrix(anim.get("camera"), f, T, fr.shape[1], fr.shape[0])
-    if M is not None:
+    if M is not None and depth is not None:
+        mx, my = parallax_maps(M, depth, float(anim["camera"]["parallax"]))
+        fr = cv2.remap(fr, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    elif M is not None:
         fr = cv2.warpAffine(fr, M, (fr.shape[1], fr.shape[0]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    if is_active(anim.get("look")):
+        fr = apply_look(fr, anim["look"])
     grain = float(anim.get("grain", 0.0))
     if grain > 0:
         return _grain_and_quantize(fr, f % T, grain, int(anim.get("grain_seed", 1)))
@@ -191,8 +238,9 @@ def frame_iter(image_path: Path, anim: dict, w: int, h: int, fps: int, loop_s: f
     base = fit_image(image_path, w, h, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
     T = int(round(loop_s * fps))
     effects = build_effects(base, anim, w, h, T, fps, workspace)
+    depth = load_depth(anim, w, h, workspace)
     for f in (frames if frames is not None else range(T)):
-        yield compose_frame(base, effects, f, T, anim)
+        yield compose_frame(base, effects, f, T, anim, depth)
 
 
 # ---------------------------------------------------------------- parallel rendering (one process per CPU core)
@@ -207,7 +255,8 @@ def _worker_init(image_path, anim, w, h, fps, loop_s, workspace):
     try:
         base = fit_image(Path(image_path), w, h, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
         T = int(round(loop_s * fps))
-        _W.update(base=base, effects=build_effects(base, anim, w, h, T, fps, Path(workspace)), T=T, anim=anim)
+        _W.update(base=base, effects=build_effects(base, anim, w, h, T, fps, Path(workspace)), T=T, anim=anim,
+                  depth=load_depth(anim, w, h, Path(workspace)))
     except Exception as e:  # noqa: BLE001
         _W["init_error"] = e
 
@@ -215,7 +264,7 @@ def _worker_init(image_path, anim, w, h, fps, loop_s, workspace):
 def _worker_frames(rng: tuple[int, int]) -> np.ndarray:
     if "init_error" in _W:
         raise _W["init_error"]
-    return np.stack([compose_frame(_W["base"], _W["effects"], f, _W["T"], _W["anim"]) for f in range(*rng)])
+    return np.stack([compose_frame(_W["base"], _W["effects"], f, _W["T"], _W["anim"], _W["depth"]) for f in range(*rng)])
 
 
 def auto_workers(w: int, h: int, requested: int | None = None) -> int:
@@ -310,7 +359,8 @@ def encode_frames(frames, out: Path, *, w: int, h: int, fps: int, total: int, en
                   preset="medium", progress: Progress | None = None, label="frame") -> float:
     """Pipe uint8 BGR frames straight into the encoder (no frame list in memory). Returns seconds taken."""
     cmd = [get_settings().ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-           "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", *ff.video_encoder_args(encoder, crf, preset, fps, h),
+           "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", *ff.color_args(encoder),
+           *ff.video_encoder_args(encoder, crf, preset, fps, h),
            "-movflags", "+faststart", "-an", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     t0 = time.time()

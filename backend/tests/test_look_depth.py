@@ -1,0 +1,106 @@
+"""Finishing look, parallax camera and correct HD colours."""
+import subprocess
+
+import cv2
+import numpy as np
+import pytest
+
+from app.config.settings import get_settings
+from app.media.animation.catalog import apply_overrides, validate_animation
+from app.media.rendering import render as rnd
+from app.media.rendering.look import apply_look, is_active
+
+W, H, T = 320, 180, 60
+
+
+def _scene():
+    rng = np.random.default_rng(1)
+    fr = cv2.GaussianBlur(rng.random((H, W, 3), np.float32), (0, 0), 6) * 0.3
+    fr[80:100, 150:170] = (0.5, 0.8, 1.0)  # a lamp
+    return fr
+
+
+def test_empty_look_changes_nothing():
+    base = _scene()
+    plain = rnd.compose_frame(base, [], 7, T, {"grain": 0.002})
+    for look in (None, {}, {"bloom": 0, "vignette": 0, "bloom_threshold": 0.7}):
+        assert not is_active(look)
+        assert np.array_equal(plain, rnd.compose_frame(base, [], 7, T, {"grain": 0.002, "look": look}))
+
+
+def test_look_controls_do_what_they_say():
+    base = _scene()
+    near_lamp, corner, lamp = (slice(102, 108), slice(150, 170)), (slice(0, 8), slice(0, 8)), (slice(85, 95), slice(155, 165))
+    b = apply_look(base, {"bloom": 0.8})
+    assert b[near_lamp].mean() > base[near_lamp].mean() + 0.02 and b.max() <= 1
+    assert abs(b[corner].mean() - base[corner].mean()) < 0.01  # dark parts far from a light stay dark
+    v = apply_look(base, {"vignette": 1})
+    assert v[corner].mean() < 0.5 * base[corner].mean() and np.allclose(v[lamp], base[lamp], atol=1e-3)
+    wm = apply_look(base, {"warmth": 1})
+    assert wm[..., 2].mean() > base[..., 2].mean() and wm[..., 0].mean() < base[..., 0].mean()
+    grey = apply_look(base, {"saturation": -1})
+    assert grey.std(axis=2).mean() < 0.6 * base.std(axis=2).mean()
+
+
+def test_look_and_parallax_are_validated():
+    bad = lambda a: [i["param"] for i in validate_animation({"effects": [], **a})]
+    assert bad({"look": {"bloom": 0.4, "warmth": -0.2}, "camera": {"zoom": 0.02, "parallax": 1, "depth": "projects/x/d.png"}}) == []
+    assert bad({"look": {"bloom": 2}}) == ["bloom"] and bad({"look": {"blooom": 1}}) == ["blooom"]
+    assert bad({"look": 3}) == [None] and bad({"camera": {"zoom": 0.01, "depth": "../../secret.png"}}) == ["depth"]
+    assert bad({"camera": {"zoom": 0.01, "depth": "C:\\x.png"}}) == ["depth"]
+    out = apply_overrides({"effects": []}, {"look": {"bloom": 0.3}, "camera": {"zoom": 0.01}})
+    assert out["look"] == {"bloom": 0.3} and out["camera"] == {"zoom": 0.01}
+
+
+def test_parallax_moves_near_more_than_far_and_loops():
+    cam = {"zoom": 0.02, "drift": 1, "focus": [0.4, 0.5], "parallax": 1.0}
+    depth = np.zeros((H, W), np.float32)
+    depth[:, W // 2:] = 1
+    for f in range(1, T, 7):
+        M = rnd.camera_matrix(cam, f, T, W, H)
+        mx, my = rnd.parallax_maps(M, depth, 1.0)
+        x, y = np.meshgrid(np.arange(W), np.arange(H))
+        assert np.allclose(mx[:, :W // 2], x[:, :W // 2], atol=1e-3)  # far: still
+        assert np.allclose(mx[:, W // 2:], (x[:, W // 2:] - M[0, 2]) / M[0, 0], atol=1e-3)  # near: full move
+        assert mx.min() >= -0.5 and mx.max() <= W + 0.5 and my.min() >= -0.5 and my.max() <= H + 0.5
+    base, anim = _scene(), {"camera": cam}
+    still = rnd.compose_frame(base, [], 0, T, {})
+    assert np.array_equal(rnd.compose_frame(base, [], 0, T, anim, depth), still)
+    assert np.array_equal(rnd.compose_frame(base, [], T, T, anim, depth), still)
+    assert not np.array_equal(rnd.compose_frame(base, [], T // 3, T, anim, depth), still)
+
+
+def test_parallax_without_a_depth_map_is_a_clear_error(tmp_path):
+    anim = {"camera": {"zoom": 0.01, "parallax": 0.5}}
+    with pytest.raises(ValueError, match="needs a depth map"):
+        rnd.load_depth(anim, W, H, tmp_path)
+    anim["camera"]["depth"] = "d.png"
+    with pytest.raises(ValueError, match="cannot read the depth map"):
+        rnd.load_depth(anim, W, H, tmp_path)
+    cv2.imwrite(str(tmp_path / "d.png"), np.full((100, 200), 65535, np.uint16))
+    for fit in ("cover", "pad"):
+        d = rnd.load_depth({**anim, "fit": fit}, W, H, tmp_path)
+        assert d.shape == (H, W) and np.allclose(d, 1)
+    assert rnd.load_depth({"camera": {"zoom": 0.01}}, W, H, tmp_path) is None
+
+
+def test_encoded_colours_are_right_on_hd_players(tmp_path):
+    out = tmp_path / "c.mp4"
+    for rgb in ((255, 122, 26), (40, 80, 40), (40, 58, 84)):
+        rnd.encode_frames([np.full((H, W, 3), rgb[::-1], np.uint8)] * 3, out, w=W, h=H, fps=30, total=3, crf=12)
+        raw = subprocess.run([get_settings().ffmpeg, "-v", "error", "-i", str(out), "-vf",
+                              "scale=in_color_matrix=bt709:in_range=tv", "-frames:v", "1", "-f", "rawvideo",
+                              "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        shown = np.frombuffer(raw, np.uint8).reshape(H, W, 3)[H // 2, W // 2].astype(int)
+        assert np.abs(shown - rgb).max() <= 3, (rgb, shown)
+    tags = subprocess.run([get_settings().ffprobe, "-v", "error", "-show_entries",
+                           "stream=color_space,color_transfer,color_primaries,color_range", "-of", "default=nw=1:nk=1",
+                           str(out)], capture_output=True, text=True, check=True).stdout.split()
+    assert sorted(tags) == ["bt709", "bt709", "bt709", "tv"]
+
+
+def test_depth_map_needs_the_model(tmp_path, monkeypatch):
+    from app.media import depth
+    monkeypatch.setattr(depth, "find_model", lambda: None)
+    with pytest.raises(ValueError, match="Depth maps"):
+        depth.make_depth_map(tmp_path / "a.png", tmp_path / "b.png")

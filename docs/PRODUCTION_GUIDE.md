@@ -117,6 +117,20 @@ particles bright only where they pass through that light, `lit_min` (0.15) elsew
 optional tiny drift (`drift` 0-1 of the zoom margin). It returns exactly to the start frame at the loop point; qa_auto
 checks that (blocking).
 
+**Camera with depth** (parallax). Click "Make depth map" in section 3 (setup: SETUP.md, "Depth maps"), then raise
+"depth". Config: `"camera": {"zoom": 0.02, "drift": 0.6, "parallax": 0.6, "depth": "projects/<id>/images/depth/x.png"}`.
+Near things make the full move, the far background almost none, so a painting reads as a real space. White = near, and
+a hand-made PNG works too. Object edges stretch softly by a few pixels; above ~0.7, check straight lines near big depth
+steps. Make a new map after approving another image.
+
+**Look** (finishing pass, off by default): `animation.look = {"bloom": 0.5, "vignette": 0.4, "warmth": 0.25,
+"contrast": 0.15}` (also `saturation`, and `bloom_threshold` 0.4: lower = more things glow). It works on the whole
+frame, effects included, so fire and candle light spill softly and pulse with the flame. `contrast` also deepens the
+dark parts: keep it low in night scenes. Costs ~0.2 s per 1440p frame per worker with everything on.
+
+**Colours.** Masters are encoded and tagged as BT.709 (HD). Masters built before this change used the old SD matrix
+without tags, so players showed greens ~10% too dark. They stay as they are until you rebuild their preview.
+
 **Fast preview.** "Fast preview (half res, one loop)" in section 5 builds one whole loop at half resolution with every
 effect and the sound, without touching state or approvals. Good enough to judge the look; not approvable.
 

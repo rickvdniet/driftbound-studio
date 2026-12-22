@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     youtube_token_file: Path = REPO_ROOT / "secrets" / "youtube_token.json"
     worker_poll_seconds: float = 1.0
     realesrgan: str = ""  # path to realesrgan-ncnn-vulkan(.exe); empty = look in tools/ and on PATH
+    depth_model: str = ""  # path to depth_anything_v2_vits.onnx; empty = look in tools/
 
     @property
     def db_url(self) -> str:

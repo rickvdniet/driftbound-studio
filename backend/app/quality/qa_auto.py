@@ -351,7 +351,7 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     W, H = render["width"] // 4 * 2, render["height"] // 4 * 2  # half resolution
     fps, loop_s = render["fps"], render["loop_seconds"]
     T = int(round(loop_s * fps))
-    anim_q = {**anim, "grain": 0.0, "camera": None}  # effects are checked in a still frame; the camera on its own below
+    anim_q = {**anim, "grain": 0.0, "camera": None, "look": None}  # effects are checked in a still, ungraded frame; the camera on its own below
     base = fit_image(image_path, W, H, anim.get("fit", "cover"), tuple(anim.get("focus", (0.5, 0.5))))
     effects = build_effects(base, anim_q, W, H, T, fps, workspace)
     items, crops = [], []

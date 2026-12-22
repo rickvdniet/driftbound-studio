@@ -86,6 +86,15 @@ def bitrate_cap(height: int) -> int:
     return next((v for k, v in sorted(BITRATE_CAP_KBPS.items()) if height <= k), max(BITRATE_CAP_KBPS.values()))
 
 
+# HD players and YouTube read HD video as BT.709. Without this, ffmpeg converts RGB with the old SD matrix (BT.601)
+# and tags nothing, so greens show ~10% too dark and warm lights shift in hue.
+def color_args(encoder: str) -> list[str]:
+    fmt = "nv12" if encoder == "h264_qsv" else "yuv420p"
+    return ["-vf", f"scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format={fmt},"
+                   "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+
+
 def video_encoder_args(encoder: str, crf: int, preset: str, fps: int, height: int = 1080) -> list[str]:
     g = str(fps * 2)
     cap = bitrate_cap(height)

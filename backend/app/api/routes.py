@@ -629,6 +629,16 @@ def upscale_image(pid: str, aid: int, body: dict, db: Session = DB):
     return _job(db, "upscale_image", pid, {"asset_id": aid, "target_width": int(body.get("target_width", 3840))})
 
 
+@api.post("/projects/{pid}/images/{aid}/depth")
+def make_depth(pid: str, aid: int, db: Session = DB):
+    """Make a depth map of this image (for camera.parallax). Nothing in the project's settings changes."""
+    from app.media.depth import missing
+    project_or_404(db, pid)
+    if missing():
+        raise HTTPException(400, missing())
+    return _job(db, "make_depth", pid, {"asset_id": aid})
+
+
 @api.post("/projects/{pid}/quick-preview")
 def quick_preview(pid: str, body: dict | None = None, db: Session = DB):
     """Quick check (10 s) or, with {"full_loop": true}, a fast preview of one whole loop; both at half resolution,

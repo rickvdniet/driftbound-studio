@@ -99,6 +99,15 @@ otherwise falls back to Lanczos + light sharpening (labeled "lanczos" on the ima
 3. Restart the app. The app finds it automatically (or set `DRIFTBOUND_REALESRGAN` to the .exe path in `.env`).
 4. Upscaling a 1672 px image takes roughly 30–90 s on integrated graphics.
 
+### Depth maps (optional, for the camera with depth)
+Uses Depth Anything V2 **Small** (Apache-2.0) on the CPU, a few seconds per image. Free, local.
+
+1. Stop the app and install the runtime (Windows, in the `driftbound-studio` folder):
+   `backend\.venv\Scripts\pip install "onnxruntime>=1.18"` (macOS/Linux: `backend/.venv/bin/pip install …`).
+2. Download `depth_anything_v2_vits.onnx` (~95 MB) from github.com/fabio-sim/Depth-Anything-ONNX → Releases → v2.0.0
+   into `driftbound-studio\tools\`. Not `vitb`/`vitl`: those models may not be used commercially.
+3. Start the app and click "Make depth map" in section 3. (Another location: `DRIFTBOUND_DEPTH_MODEL` in `.env`.)
+
 ## 7. Relocating the workspace
 Set `DRIFTBOUND_WORKSPACE=/big/disk/driftbound` in `.env`, stop the app, move the folder, then start again. Paths in
 the database are workspace-relative.

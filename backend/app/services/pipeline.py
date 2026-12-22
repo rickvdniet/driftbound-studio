@@ -919,6 +919,26 @@ def job_upscale_image(ctx, project_id: str, payload: dict):
     return {"asset_id": a.id, **info}
 
 
+def job_make_depth(ctx, project_id: str, payload: dict):
+    """Depth map of an image for camera.parallax. Only adds a file: config, state and approvals stay as they are."""
+    from app.media import depth
+    with session() as db:
+        src = db.get(Asset, int(payload["asset_id"]))
+        if not src or src.project_id != project_id or src.kind != "image":
+            raise StageError("Image not found in this project")
+        src_path, src_id = wsp.resolve(src.path), src.id
+    if depth.missing():
+        raise StageError(depth.missing())
+    ctx.progress(0.2, "estimating depth")
+    out = wsp.project_dir(project_id) / "images" / "depth" / f"depth_{src_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    info = depth.make_depth_map(src_path, out)
+    with session() as db:
+        a = wsp.register(db, out, kind="depth_map", project_id=project_id, provider="depth-anything", model=info["model"],
+                         meta={"image_asset_id": src_id})
+    return {"asset_id": a.id, **info}
+
+
 def composite_inpaint(original: np.ndarray, result: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """Keep the original everywhere outside the (feathered) mask: only the masked area changes. uint8 BGR."""
     import cv2
@@ -994,6 +1014,6 @@ def job_inpaint_image(ctx, project_id: str, payload: dict):
 
 
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
-         "inpaint_image": job_inpaint_image,
+         "inpaint_image": job_inpaint_image, "make_depth": job_make_depth,
          "quick_preview": job_quick_preview, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}

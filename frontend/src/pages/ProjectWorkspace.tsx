@@ -235,6 +235,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                 wind {e.params.wind > 0 ? "→ to the right" : "← to the left"}{p.data?.scene?.wind && e.params?.wind_source !== "own"
                   ? `; follows the scene wind (${(p.data.scene.wind.direction?.[0] ?? 1) >= 0 ? "→ right" : "← left"})` : ""}</div> : null}
             </div>))}
+          <LookCamera p={p} reload={reload} refresh={() => setBust(Date.now())} />
           <FootageImport p={p} reload={reload} />
           <PanStripImport p={p} reload={reload} />
           <div className="text-xs text-white/50">Loop length {p.data.render.loop_seconds} s. Changing effects after preview approval invalidates the approval.</div>
@@ -247,6 +248,55 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
         </div>
       </div>
     </Card>
+  );
+}
+
+const LOOK_PRESETS: Record<string, any> = {
+  "Cosy evening": { bloom: 0.5, vignette: 0.4, warmth: 0.25, contrast: 0.15 },
+  "Cold night": { bloom: 0.3, vignette: 0.45, warmth: -0.35, saturation: -0.15, contrast: 0.15 },
+  "Soft day": { bloom: 0.2, vignette: 0.15, warmth: 0.1, saturation: 0.1 },
+};
+
+/** Finishing pass (animation.look) and camera move with optional depth (animation.camera). */
+function LookCamera({ p, reload, refresh }: { p: any; reload: () => void; refresh: () => void }) {
+  const anim = p.data.animation;
+  const look = anim.look ?? {}, cam = anim.camera ?? {};
+  const [msg, setMsg] = useState("");
+  const save = async (patch: any) => {
+    try { await api.put(`/projects/${p.id}/config`, { animation: { ...anim, ...patch } }); setMsg(""); reload(); refresh(); }
+    catch (x: any) { setMsg(String(x.message ?? x)); }
+  };
+  const imgId = p.data.approved_image_asset_id;
+  const depths = p.assets.filter((a: any) => a.kind === "depth_map");
+  const depth = depths.filter((a: any) => a.meta?.image_asset_id === imgId).sort((a: any, b: any) => b.id - a.id)[0];
+  const used = depths.find((a: any) => a.path === cam.depth);
+  const slider = (label: string, v: number, min: number, max: number, step: number, set: (v: number) => void, title = "") => (
+    <label key={label} title={title}>{label} <input aria-label={label} type="range" min={min} max={max} step={step} defaultValue={v} key={v}
+      onPointerUp={(e) => { const n = +(e.target as HTMLInputElement).value; if (n !== v) set(n); }}
+      onKeyUp={(e) => { const n = +(e.target as HTMLInputElement).value; if (n !== v) set(n); }} /> {v}</label>);
+  const setLook = (k: string) => (v: number) => save({ look: { ...look, [k]: v } });
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-white/10 p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2"><b className="text-sm">Look</b>
+        {Object.entries(LOOK_PRESETS).map(([n, v]) => <Btn key={n} onClick={() => save({ look: v })}>{n}</Btn>)}
+        {anim.look && <Btn onClick={() => save({ look: null })}>Off</Btn>}</div>
+      <div className="flex flex-wrap gap-3">
+        {slider("glow", look.bloom ?? 0, 0, 1, 0.05, setLook("bloom"), "Soft light around bright parts (fire, candles, lamps, windows)")}
+        {slider("vignette", look.vignette ?? 0, 0, 1, 0.05, setLook("vignette"), "Darker corners")}
+        {slider("warmth", look.warmth ?? 0, -1, 1, 0.05, setLook("warmth"))}
+        {slider("saturation", look.saturation ?? 0, -1, 1, 0.05, setLook("saturation"))}
+        {slider("contrast", look.contrast ?? 0, 0, 1, 0.05, setLook("contrast"), "Deepens the dark parts too: use little in night scenes")}</div>
+      <div className="flex flex-wrap items-center gap-3"><b className="text-sm">Camera</b>
+        {slider("zoom", cam.zoom ?? 0, 0, 0.02, 0.001, (v) => save({ camera: { ...cam, zoom: v } }), "Slow push-in and back, once per loop (max 2%)")}
+        {slider("drift", cam.drift ?? 0, 0, 1, 0.05, (v) => save({ camera: { ...cam, drift: v } }), "Sideways movement inside the zoom margin")}
+        {(depth || cam.depth) && slider("depth", cam.parallax ?? 0, 0, 1, 0.05,
+          (v) => save({ camera: { ...cam, zoom: cam.zoom || 0.015, parallax: v, depth: depth?.path ?? cam.depth } }),
+          "Near things move more than far things. Above ~0.7, check straight edges in a fast preview")}
+        {!depth && imgId && <Btn title="Estimates near and far in the approved image, on your own computer. Changes no settings."
+          onClick={() => api.post(`/projects/${p.id}/images/${imgId}/depth`).then(() => { setMsg(""); reload(); }).catch((x: any) => setMsg(String(x.message ?? x)))}>Make depth map</Btn>}
+        {used && used.meta?.image_asset_id !== imgId && <span className="text-amber-200">This depth map belongs to another image. {depth ? "Move the depth slider to switch to the new one." : "Make a new one."}</span>}</div>
+      {msg && <div className="text-amber-200">{msg}</div>}
+    </div>
   );
 }
 

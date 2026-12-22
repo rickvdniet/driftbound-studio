@@ -9,6 +9,7 @@ import math
 import re
 
 from app.media.animation.effects import EFFECTS, LENGTH_PARAMS, REFERENCE_WIDTH, Effect
+from app.media.rendering.look import LOOK_KEYS
 
 COMMON_PARAMS = {
     "intensity": {"type": "number", "default": 1.0, "min": 0, "max": 5, "description": "Overall strength multiplier"},
@@ -27,9 +28,14 @@ ANIMATION_KEYS = {
     "camera": {"type": "object", "default": None,
                "description": "Very slow camera move (off when omitted): {zoom: 0.012 (max 0.02 = 2%), focus: [x, y] "
                               "point it pushes towards, drift: 0..1 sideways drift inside the zoom margin, cycles: 1}. "
-                              "Returns exactly to the start frame at the loop point"},
+                              "Returns exactly to the start frame at the loop point. With parallax (0..1) and depth "
+                              "(workspace path of a depth PNG, white = near) near things move more than far things"},
+    "look": {"type": "object", "default": None,
+             "description": "Finishing pass over the whole frame (off when omitted): {bloom: 0..1 glow around lights, "
+                            "bloom_threshold: 0.4, vignette: 0..1, warmth: -1..1, saturation: -1..1, contrast: 0..1}"},
 }
-CAMERA_KEYS = {"zoom": (0, 0.02), "focus": None, "drift": (0, 1), "cycles": (1, 8)}
+CAMERA_KEYS = {"zoom": (0, 0.02), "focus": None, "drift": (0, 1), "cycles": (1, 8), "parallax": (0, 1),
+               "depth": None}
 RENDER_KEYS = {
     "width": {"type": "integer", "description": "Output width (16:9 with height)"},
     "height": {"type": "integer", "enum": [1080, 1440, 2160]},
@@ -129,8 +135,21 @@ def validate_animation(anim: dict) -> list[dict]:
                 elif k == "focus":
                     if _check_value(k, v, {"type": "point", "min": 0, "max": 1}):
                         issues.append({"effect": "camera", "param": k, "message": "focus must be [x, y] fractions of the frame"})
+                elif k == "depth":
+                    if v is not None and (not isinstance(v, str) or v.startswith(("/", "\\")) or ":" in v
+                                          or ".." in v.replace("\\", "/").split("/")):
+                        issues.append({"effect": "camera", "param": k, "message": "depth must be a workspace path to a PNG"})
                 elif not _is_num(v) or not rng_[0] <= v <= rng_[1]:
                     issues.append({"effect": "camera", "param": k, "message": f"{k} must be a number from {rng_[0]} to {rng_[1]} (got {v!r})"})
+    look = (anim or {}).get("look")
+    if look is not None and not isinstance(look, dict):
+        issues.append({"effect": "look", "param": None, "message": "look must be an object like {\"bloom\": 0.4}"})
+    for k, v in (look.items() if isinstance(look, dict) else ()):
+        if k not in LOOK_KEYS:
+            issues.append({"effect": "look", "param": k, "message": f"unknown look setting {k!r} (allowed: {sorted(LOOK_KEYS)})"})
+        elif not _is_num(v) or not LOOK_KEYS[k][0] <= v <= LOOK_KEYS[k][1]:
+            issues.append({"effect": "look", "param": k,
+                           "message": f"{k} must be a number from {LOOK_KEYS[k][0]} to {LOOK_KEYS[k][1]} (got {v!r})"})
     effects = (anim or {}).get("effects") or []
     if not isinstance(effects, list):
         return [{"effect": None, "param": None, "message": "animation.effects must be a list"}]
@@ -182,13 +201,13 @@ def apply_overrides(anim: dict, overrides: dict | None) -> dict:
 
     overrides = {"effects": {<effect id>: {<param>: value, "enabled"/"mask"/"seed": ...}},
                  "add_effects": [<full effect>, ...], "masks": {<name>: <mask spec>},
-                 "grain": 0, "fit": ..., "focus": [...]}
+                 "grain": 0, "fit": ..., "focus": [...], "look": {...}, "camera": {...}}
     """
     out = copy.deepcopy(anim)
     ov = overrides or {}
-    unknown = set(ov) - {"effects", "add_effects", "masks", "grain", "grain_seed", "fit", "focus"}
+    unknown = set(ov) - {"effects", "add_effects", "masks", "grain", "grain_seed", "fit", "focus", "look", "camera"}
     if unknown:
-        raise ValueError(f"unknown override keys {sorted(unknown)}; allowed: effects, add_effects, masks, grain, grain_seed, fit, focus")
+        raise ValueError(f"unknown override keys {sorted(unknown)}; allowed: effects, add_effects, masks, grain, grain_seed, fit, focus, look, camera")
     by_id = {e.get("id"): e for e in out.get("effects", [])}
     for eid, patch in (ov.get("effects") or {}).items():
         e = by_id.get(eid)
@@ -206,7 +225,7 @@ def apply_overrides(anim: dict, overrides: dict | None) -> dict:
     out["effects"] = out.get("effects", []) + copy.deepcopy(list(ov.get("add_effects") or []))
     if ov.get("masks"):
         out["masks"] = {**(out.get("masks") or {}), **ov["masks"]}
-    for k in ("grain", "grain_seed", "fit", "focus"):
+    for k in ("grain", "grain_seed", "fit", "focus", "look", "camera"):
         if k in ov:
             out[k] = ov[k]
     return out
