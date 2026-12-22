@@ -120,6 +120,15 @@ checks that (blocking).
 **Fast preview.** "Fast preview (half res, one loop)" in section 5 builds one whole loop at half resolution with every
 effect and the sound, without touching state or approvals. Good enough to judge the look; not approvable.
 
+**Checking a footage loop frame by frame.** `cd backend && .venv/bin/python -m app.cli.overlay_seams <project-id>`
+measures every footage overlay over one whole loop in memory (about 15 s): the step at the loop point, at each
+pingpong turnaround and at the clip seams inside the loop, against the clip's own median step and spread. A
+skipped frame shows as about 2x, a held frame as 0x. Measure here rather than on the preview mp4: the encoder puts
+a keyframe every 2 s (also at frame 0 and at the middle of a 180 s loop), and the compression differs a little
+around keyframes, so identical frames can measure different in the mp4. The QA seam check compares the loop point
+with the median of 24 frame steps spread over the loop; for real footage it also passes when the loop point lies
+within the area's own step range (flames step unevenly; a loop point above 4x the median always fails).
+
 **Trying things on a copy.** `cd backend && .venv/bin/python -m app.cli.copy_project <project-id> [<new-id>]` makes a
 copy with the same config, masks, image approval and imported assets, without preview, final or publish approvals.
 Add `--dry-run` to see what would be copied.

@@ -2331,3 +2331,68 @@ def test_sync_check_with_a_glow_that_follows_footage(ws):
     audio = {"seed": 1, "_scene": anim["_scene"], "layers": [{"id": "fire", "type": "fire", "seed": 4, "params": {"link": "fire"}}]}
     items = qa_auto.sync_items(anim, audio, render, ws)
     assert _find({"items": items}, "Every linked sound has its visible bump: 'fire'")[0]["status"] == "pass"
+
+
+def _slide_clip(ws, name, fps, n, period=None):
+    """Lossless clip: a smooth texture sliding exactly 1 px per source frame (every true frame step is equal).
+    With `period`, the texture repeats every `period` px, so frame k + period equals frame k."""
+    import subprocess
+    import cv2
+    w, h, width = 96, 32, period or (n + 96)
+    noise = np.random.default_rng(3).random((h, width))
+    kx = np.exp(-0.5 * (np.fft.fftfreq(width) * width / (width / (2 * np.pi * 2.5))) ** 2)  # circular blur: wraps seamlessly
+    tex = cv2.GaussianBlur(np.real(np.fft.ifft(np.fft.fft(noise, axis=1) * kx, axis=1)).astype(np.float32), (0, 0), 0.1, 2.5)
+    tex = ((tex - tex.min()) / (tex.max() - tex.min()) * 230 + 10).astype(np.uint8)
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}", "-r", str(fps),
+                          "-i", "-", "-c:v", "ffv1", str(ws / name)], stdin=subprocess.PIPE)
+    for k in range(n):
+        p.stdin.write(np.take(tex, np.arange(k, k + w) % width, axis=1).tobytes())
+    p.stdin.close()
+    p.wait()
+    return str(ws / name)
+
+
+def _loop_steps(o):
+    fr = [o._loop_frame(f % o.P) for f in range(o.T)]
+    return fr, np.array([np.abs(fr[(f + 1) % o.T] - fr[f]).mean() for f in range(o.T)])
+
+
+def test_overlay_frame_steps_at_wrap_and_turnarounds(ws):
+    """Rendered over a full loop, the step at the master loop point (T-1 -> 0) and at every pingpong turnaround is a
+    normal step: no skipped and no repeated frame, in crossfade, pingpong (speed != 1, blend) and native mode."""
+    from app.media.animation.effects import VideoOverlay, crossfade_period
+    mask, base = np.ones((32, 96), np.float32), np.zeros((32, 96, 3), np.float32)
+    ov = lambda T, prm: VideoOverlay(96, 32, T, 30, {"black_point": 0, **prm}, mask, 1, base)
+
+    # crossfade: the clip repeats every P frames, so tail and head blend identical pictures and every step is equal;
+    # a blend that is off by one frame (or a period that does not fit the loop) makes some steps uneven
+    P = crossfade_period(200, 15, 360)
+    o = ov(360, {"_abs_path": _slide_clip(ws, "cf.mkv", 30, 200, period=P), "crossfade_s": 0.5})
+    assert (o.P, o.X) == (P, 15) and 360 % P == 0
+    fr, d = _loop_steps(o)
+    raw = lambda i: np.asarray(o.frames[i], np.float32) / 255
+    assert all(np.abs(fr[f] - raw(f % P)).max() < 2 / 255 for f in range(360))  # exactly clip frame f mod P, also mid-fade
+    assert 0.85 <= d[-1] / np.median(d) <= 1.15 and 0.85 <= d.min() / np.median(d)
+
+    # native loop (crossfade_s 0): a clip of exactly one loop that continues into its own start
+    o = ov(300, {"_abs_path": _slide_clip(ws, "native.mkv", 30, 300, period=300), "crossfade_s": 0})
+    fr, d = _loop_steps(o)
+    assert o.P == 300 and all(np.array_equal(fr[f], np.asarray(o.frames[f], np.float32) / 255) for f in (0, 1, 298, 299))
+    assert 0.85 <= d[-1] / np.median(d) <= 1.15
+
+    # crossfade from 29.97 fps with frame blending: the wrap is an ordinary step
+    o = ov(900, {"_abs_path": _slide_clip(ws, "cf2997.mkv", "30000/1001", 690), "crossfade_s": 1.0, "fps_mode": "blend"})
+    _, d = _loop_steps(o)
+    assert 0.85 <= d[-1] / np.median(d) <= 1.2, d[-1] / np.median(d)
+
+    # pingpong from 25 fps, trimmed, at speed 0.9 with frame blending: two round trips in the loop
+    o = ov(900, {"_abs_path": _slide_clip(ws, "pp25.mkv", 25, 300), "loop_mode": "pingpong", "trim": [1, 9],
+                 "speed": 0.9, "fps_mode": "blend"})
+    fr, d = _loop_steps(o)
+    med = np.median(d)
+    assert o.reps == 2
+    for t in (0, 225, 450, 675):  # wraps to the clip start (0, 450) and turnarounds at its end (225, 675)
+        assert 0.85 <= d[t - 1] / med <= 1.15 and 0.85 <= d[t] / med <= 1.15, (t, d[t - 1] / med, d[t] / med)
+        for k in (1, 2, 3):  # ... f2, f1, f0, f1, f2 ...: the motion mirrors exactly around each reversal
+            assert np.abs(fr[(t - k) % 900] - fr[t + k]).max() < 1e-6, (t, k)
+    assert d.min() / med > 0.8  # never a held frame anywhere in the loop

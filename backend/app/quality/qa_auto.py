@@ -14,6 +14,8 @@ from app.media.rendering.render import build_effects, compose_frame, fit_image
 
 SAMPLE_S = (0, 5, 15, 30, 45, 58)  # for a 60 s loop; longer/shorter loops scale these (see sample_frames)
 LOOP_RATIO_MAX = 2.0          # region jump at the loop point vs normal frame-to-frame change
+SEAM_PAIRS = 24               # normal frame steps sampled over the loop for the seam check (median)
+SEAM_NATURAL_MAX = 4.0        # above this the loop point always fails, whatever the effect's own step range
 VISIBLE_MIN = 0.25            # mean |diff| (0..255) in the effect's region, effect on vs off
 PLUME_SOURCE_MIN = 0.10       # plume opacity just above its source, every sampled frame
 PLUME_TOP_MAX = 0.02          # plume opacity at the top of its box (faded out)
@@ -362,8 +364,11 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
     if not effects:
         items.append(_item("visual", "Animated effects present", "warn", 0, ">= 1", "The scene is a still image"))
 
-    # 2. loop seam per effect region (frame T-1 -> 0 vs normal consecutive pairs)
-    pairs = [(T // 4, T // 4 + 1), (T // 2, T // 2 + 1), (3 * T // 4, 3 * T // 4 + 1)]
+    # 2. loop seam per effect region (frame T-1 -> 0 vs normal consecutive pairs). The normal step is the median
+    # of SEAM_PAIRS pairs spread over the loop (offset so they avoid the wrap points of pingpong and crossfade
+    # cycles): real footage (flames) varies a lot from step to step, and a mean of a few pairs misjudges it.
+    n_pairs = min(SEAM_PAIRS, max(1, (T - 2) // 2))
+    pairs = sorted({(a, a + 1) for a in (int((k + 0.37) * T / n_pairs) for k in range(n_pairs)) if 0 < a < T - 1})
     need = {T - 1, 0} | {a for p in pairs for a in p}
     fr = {f: comp(f).astype(np.float32) for f in need}
     for e in effects:
@@ -371,11 +376,17 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         if r is None:
             continue
         d = lambda a, b: float(np.abs(_crop(fr[a], r) - _crop(fr[b], r)).mean())
-        normal = float(np.mean([d(a, b) for a, b in pairs])) + 1e-3
-        ratio = d(T - 1, 0) / normal
-        items.append(_item("loop", f"Seamless loop: {_name(e)}", "pass" if ratio <= LOOP_RATIO_MAX else "fail",
-                           round(ratio, 2), f"<= {LOOP_RATIO_MAX} (jump vs normal frame step)",
-                           None, blocking=True, effect=_name(e)))
+        steps = np.array([d(a, b) for a, b in pairs])
+        normal = float(np.median(steps)) + 1e-3
+        wrap = d(T - 1, 0)
+        ratio = wrap / normal
+        natural = float(np.percentile(steps, 90)) / normal  # how far this area's own steps go (flames: often 2x)
+        ok = ratio <= LOOP_RATIO_MAX or (ratio <= SEAM_NATURAL_MAX and ratio <= natural * 1.1)
+        items.append(_item("loop", f"Seamless loop: {_name(e)}", "pass" if ok else "fail",
+                           round(ratio, 2), f"<= {LOOP_RATIO_MAX} x the median frame step, or within this area's own "
+                                            f"step range (90th percentile {natural:.2f}x)",
+                           None if ok else "The loop point is a bigger jump than the effect makes anywhere else",
+                           blocking=True, effect=_name(e)))
 
     # 3 + 5. visibility and containment, per effect (effect on vs off)
     for i, e in enumerate(effects):

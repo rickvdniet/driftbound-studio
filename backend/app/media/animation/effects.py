@@ -1041,9 +1041,13 @@ class VideoOverlay(Effect):
         L = len(frames)
         self.frames, self.X = frames, X
         if self.pingpong:
-            if L < 3:
+            if L < 4:
                 raise ValueError(f"clip too short for pingpong ({L} frames)")
-            self.reps, self.P = pingpong_reps(L, self.T), self.T
+            # The decoder's last frame is cut short (it lies less than one frame step after the one before, e.g. a
+            # frame-rate conversion or trim ending between source frames). Turning on it would hold the motion for a
+            # moment, so the trip turns one frame earlier: ... f(n-2), f(n-1), f(n-2) ... with even steps.
+            self.Lp = L - 1
+            self.reps, self.P = pingpong_reps(self.Lp, self.T), self.T
         else:
             if L < 2 * X + 2:
                 raise ValueError(f"clip too short ({L} frames); need at least {2 * X + 2}")
@@ -1136,7 +1140,7 @@ class VideoOverlay(Effect):
 
     def source_pos(self, f: int) -> float:
         """Pingpong: position in the clip (frames, fractional) at loop frame f; periodic in T."""
-        return pingpong_pos(f, self.T, self.reps, len(self.frames))
+        return pingpong_pos(f, self.T, self.reps, self.Lp)
 
     def _loop_frame(self, i: int, step: int = 1) -> np.ndarray:
         """Frame i of the seamless loop, computed on demand with the same arithmetic as a precomputed loop.
