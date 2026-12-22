@@ -1056,6 +1056,16 @@ def frame_preview_post(pid: str, body: FramePreviewIn, db: Session = DB):
                              "X-Image-Size": f"{fr.shape[1]}x{fr.shape[0]}", "X-Frame": str(int(body.t * r["fps"]))})
 
 
+@api.get("/projects/{pid}/diagnostic")
+def diagnostic(pid: str, db: Session = DB):
+    """A zip to show a scene's problems to someone else: settings, check results, small frames, 30 s of sound.
+    No footage, imported sounds, video or credentials. Only reads the project."""
+    from app.services import diagnostic as dg
+    p = project_or_404(db, pid)
+    out = dg.build(db, p, version())
+    return FileResponse(out, filename=out.name, media_type="application/zip", headers={"Cache-Control": "no-store"})
+
+
 @api.get("/projects/{pid}/review-prompt")
 def review_prompt(pid: str, mode: str = "review", db: Session = DB):
     """The AI review prompt (docs/prompts/video_review.md) with this project's facts filled in."""

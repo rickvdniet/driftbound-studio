@@ -2565,3 +2565,21 @@ def test_snapshots_undo_duplicate_and_version(client):
     assert client.post(f"/api/projects/{pid}/duplicate").json()["id"] != d.json()["id"]
     v = client.get("/api/version").json()
     assert v.get("commit") and "behind" not in v  # no network unless asked
+
+
+def test_diagnostic_export_has_settings_frames_and_no_private_paths(client):
+    import io
+    import zipfile
+    from app.services import workspace as wsp
+    pid = next(p["id"] for p in client.get("/api/projects").json() if p["name"] == "Desert Observatory")
+    before = client.get(f"/api/projects/{pid}").json()
+    r = client.get(f"/api/projects/{pid}/diagnostic")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = z.namelist()
+    assert {"settings.json", "checks.json", "info.json", "image.jpg"} <= set(names) and sum(n.startswith("frame_") for n in names) == 3
+    assert not [n for n in names if n.endswith((".mp4", ".wav", ".mov"))]
+    text = "".join(z.read(n).decode() for n in names if n.endswith(".json"))
+    assert str(wsp.ws().resolve()) not in text and json.loads(z.read("settings.json"))["animation"] == before["data"]["animation"]
+    after = client.get(f"/api/projects/{pid}").json()
+    assert after["state"] == before["state"] and after["data"] == before["data"]  # read-only

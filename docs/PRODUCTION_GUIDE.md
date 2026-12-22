@@ -130,6 +130,11 @@ automatic ones from before your changes (one per 5 minutes at most, the last 40)
 settings change, so a preview of other settings needs a rebuild. "Duplicate" (top right) makes a copy to experiment
 on. The version under the logo has "Check for updates" and "Download update"; restart the studio afterwards.
 
+**Diagnostic export.** "Diagnostic export" (top right of a project) downloads one zip of under 1 MB: settings, the
+stored check results, the image and three composed frames at 1280 px, masks and depth map at 640 px, and 30 s of
+the preview sound around its loudest moment. Footage, imported sounds, videos and keys are not in it and folder
+names are removed. Upload it in a chat when you want a problem looked at on the real scene.
+
 **Scene recipes.** When a scene works, save it ("Scene recipes" card, above section 3) and start the next video of
 that kind from it. A recipe holds the effects with their settings, the look, the camera move, the linked events with
 loop variations and the generated sound layers. It does not hold what belongs to one image or one project's files:

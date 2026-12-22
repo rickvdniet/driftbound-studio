@@ -43,6 +43,8 @@ export function ProjectWorkspace({ id }: { id: string }) {
           <Btn title="A copy to experiment on: same settings, image, masks, footage and sounds. Previews and preview approvals are not copied. This project is not changed."
             onClick={() => confirmThen("Make a copy of this project to experiment on? This project is not changed.",
               () => api.post(`/projects/${id}/duplicate`).then((r: any) => { location.hash = `projects/${r.id}`; }).catch((e: any) => alert(String(e.message ?? e))))}>Duplicate</Btn>
+          <Btn title="Downloads one zip to show this scene's problems to someone else (for example upload it in a Claude chat): settings, check results, the image and three frames at reduced size, masks, depth map and 30 s of the preview sound. No footage, imported sounds, video or keys. Changes nothing."
+            onClick={() => { window.location.href = `/api/projects/${id}/diagnostic`; }}>Diagnostic export</Btn>
           <Btn onClick={() => confirmThen("Archive this project? Files are kept.", () => api.post(`/projects/${id}/state`, { state: "ARCHIVED" }).then(reload))}>Archive</Btn>
         </div>
       </div>
