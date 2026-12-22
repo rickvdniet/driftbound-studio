@@ -40,6 +40,9 @@ export function ProjectWorkspace({ id }: { id: string }) {
           {!["PAUSED", "ARCHIVED"].includes(p.state)
             ? <Btn onClick={() => api.post(`/projects/${id}/state`, { state: "PAUSED" }).then(reload)}>Pause</Btn>
             : <Btn onClick={() => api.post(`/projects/${id}/state`, { state: "IMAGE_APPROVED" }).then(reload)}>Resume</Btn>}
+          <Btn title="A copy to experiment on: same settings, image, masks, footage and sounds. Previews and preview approvals are not copied. This project is not changed."
+            onClick={() => confirmThen("Make a copy of this project to experiment on? This project is not changed.",
+              () => api.post(`/projects/${id}/duplicate`).then((r: any) => { location.hash = `projects/${r.id}`; }).catch((e: any) => alert(String(e.message ?? e))))}>Duplicate</Btn>
           <Btn onClick={() => confirmThen("Archive this project? Files are kept.", () => api.post(`/projects/${id}/state`, { state: "ARCHIVED" }).then(reload))}>Archive</Btn>
         </div>
       </div>
@@ -56,6 +59,7 @@ export function ProjectWorkspace({ id }: { id: string }) {
       <Images p={p} images={assets("image")} reload={reload} />
       {d.approved_image_asset_id && <>
         <Masks p={p} reload={reload} />
+        <History p={p} reload={reload} />
         <Recipes p={p} reload={reload} />
         <Animation p={p} reload={reload} />
         <LinkedEvents p={p} reload={reload} />
@@ -315,6 +319,35 @@ const LOOK_PRESETS: Record<string, any> = {
 
 /** Finishing pass (animation.look) and camera move with optional depth (animation.camera). */
 /** Scene recipes: reuse a finished scene's effects, look, camera, linked events and generated sound. */
+/** Settings history: named snapshots and automatic ones (before changes), with restore. */
+function History({ p, reload }: { p: any; reload: () => void }) {
+  const [list, setList] = useState<any[]>([]);
+  const [name, setName] = useState("");
+  const [all, setAll] = useState(false);
+  const [msg, setMsg] = useState("");
+  const load = () => api.get(`/projects/${p.id}/snapshots`).then(setList).catch(() => {});
+  useEffect(() => { load(); }, [p.id, JSON.stringify(p.data.animation).length, JSON.stringify(p.data.audio).length]);
+  const fail = (x: any) => setMsg(String(x.message ?? x));
+  const shown = all ? list : list.slice(0, 5);
+  return (
+    <Card title="Undo: earlier settings of this project">
+      <div className="flex flex-wrap items-end gap-2 text-xs">
+        <Field label="Keep the settings as they are now"><input aria-label="Snapshot name" className={inputCls} value={name} placeholder="e.g. before trying light rays" onChange={(e) => setName(e.target.value)} /></Field>
+        <Btn onClick={() => api.post(`/projects/${p.id}/snapshots`, { name: name || "snapshot" }).then((r: any) => { setMsg(r?.unchanged ? "Already saved: nothing changed since the last snapshot." : "Saved."); setName(""); load(); }).catch(fail)}>Save snapshot</Btn>
+        <span className="text-white/50">The studio also keeps the settings from before your changes (at most one per 5 minutes). Effects, look, camera, sound, linked events and loop are kept; files are not.</span>
+      </div>
+      {shown.length > 0 && <table className="mt-2 text-xs"><tbody>{shown.map((s) => (
+        <tr key={s.file}><td className="pr-3 text-white/60">{new Date(s.created_at).toLocaleString()}</td>
+          <td className="pr-3">{s.name}{s.auto && <span className="text-white/40"> (automatic)</span>}</td>
+          <td className="pr-3 text-white/50">{s.effects} effects · {s.layers} sound layers</td>
+          <td><Btn onClick={() => confirmThen(`Put back the settings of "${s.name}" (${new Date(s.created_at).toLocaleString()})? The settings of this moment are kept as a snapshot first. An approved preview of other settings will need a rebuild.`,
+            () => api.post(`/projects/${p.id}/snapshots/restore`, { file: s.file }).then(() => { setMsg("Restored."); reload(); load(); }).catch(fail))}>Restore</Btn></td></tr>))}</tbody></table>}
+      {list.length > 5 && <button className="mt-1 text-xs text-gold hover:underline" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${list.length}`}</button>}
+      {msg && <p className="mt-1 text-xs text-amber-200">{msg}</p>}
+    </Card>
+  );
+}
+
 function Recipes({ p, reload }: { p: any; reload: () => void }) {
   const [list, setList] = useState<any[]>([]);
   const [pick, setPick] = useState("");

@@ -123,6 +123,13 @@ Near things make the full move, the far background almost none, so a painting re
 a hand-made PNG works too. Object edges stretch softly by a few pixels; above ~0.7, check straight lines near big depth
 steps. Make a new map after approving another image.
 
+**Check now, undo, duplicate, update (no command line).** "Check now (no build)" in section 5 runs the automatic
+picture checks on the current settings in a minute or two, so a loop jump or an invisible effect shows before the
+long build; the sound levels are still only checked in a build. "Undo: earlier settings" keeps named snapshots and
+automatic ones from before your changes (one per 5 minutes at most, the last 40) and restores them; a restore is a
+settings change, so a preview of other settings needs a rebuild. "Duplicate" (top right) makes a copy to experiment
+on. The version under the logo has "Check for updates" and "Download update"; restart the studio afterwards.
+
 **Scene recipes.** When a scene works, save it ("Scene recipes" card, above section 3) and start the next video of
 that kind from it. A recipe holds the effects with their settings, the look, the camera move, the linked events with
 loop variations and the generated sound layers. It does not hold what belongs to one image or one project's files:

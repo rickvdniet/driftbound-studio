@@ -357,11 +357,125 @@ def project_config(pid: str, body: ConfigIn, db: Session = DB):
             raise HTTPException(422, f"Invalid animation config ({len(introduced)} problem"
                                      f"{'s' if len(introduced) > 1 else ''}): {_issue_text(introduced)}. "
                                      "See GET /api/effects for the supported parameters.")
+    from app.services import snapshots
+    snapshots.save(pid, p.data, "before a change", auto=True)  # undo: the settings as they were, at most one per 5 min
     try:
         pipeline.update_config(db, p, body.animation, body.audio, body.render, body.scene)
     except pipeline.StageError as e:
         err(e)
     return {**ser(p), "config_warnings": kept}
+
+
+def _editable_or_409(p, what: str):
+    from app.services import state_machine as sm
+    if p.state in sm.ORDER and sm.ORDER.index(p.state) >= sm.ORDER.index("RENDERING") or p.state == "ARCHIVED":
+        raise HTTPException(409, f"This project is rendering, finished or archived: {what}")
+
+
+@api.get("/projects/{pid}/snapshots")
+def snapshot_list(pid: str, db: Session = DB):
+    from app.services import snapshots
+    project_or_404(db, pid)
+    return snapshots.listing(pid)
+
+
+@api.post("/projects/{pid}/snapshots")
+def snapshot_save(pid: str, body: dict | None = None, db: Session = DB):
+    """Keep the current settings under a name. The project is only read."""
+    from app.services import snapshots
+    p = project_or_404(db, pid)
+    return snapshots.save(pid, p.data, str((body or {}).get("name") or "snapshot"))
+
+
+@api.post("/projects/{pid}/snapshots/restore")
+def snapshot_restore(pid: str, body: dict, db: Session = DB):
+    """Put the settings of a snapshot back (effects, look, camera, sound, linked events, loop and size). The
+    settings of this moment are kept as a snapshot first. A config change like any other: an approved preview
+    of other settings is invalidated. Refused from the final render onwards."""
+    from app.media.animation.catalog import validate_animation
+    from app.services import snapshots
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "its settings are not replaced")
+    try:
+        s = snapshots.load(pid, str(body.get("file") or ""))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    issues = validate_animation(s.get("animation") or {})
+    if issues:
+        raise HTTPException(422, f"This snapshot does not fit this version of the studio: {_issue_text(issues)}")
+    snapshots.save(pid, p.data, "before restoring a snapshot", auto=False)
+    try:
+        pipeline.update_config(db, p, s.get("animation"), s.get("audio"), s.get("render"), s.get("scene") or {})
+    except pipeline.StageError as e:
+        err(e)
+    return ser(p)
+
+
+@api.post("/projects/{pid}/duplicate")
+def project_duplicate(pid: str, db: Session = DB):
+    """A copy of this project to experiment on: settings, image, masks, footage and sounds. Previews, finals and
+    preview/final/publish approvals are not copied. The original is only read."""
+    import contextlib
+    import io
+    from app.cli import copy_project
+    p = project_or_404(db, pid)
+    base, n = wsp.slugify(f"{p.id[:54]}-copy"), 1
+    new_id = base
+    while db.get(Project, new_id) or (wsp.ws() / "projects" / new_id).exists():
+        n += 1
+        new_id = f"{base}-{n}"
+    db.rollback()  # nothing pending here; the copy uses its own session
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = copy_project.main([pid, new_id])
+    if code != 0:
+        raise HTTPException(500, out.getvalue().strip() or "The copy failed")
+    return {"id": new_id, "log": out.getvalue().strip()}
+
+
+def _git(*args: str, timeout: int = 60) -> str:
+    import subprocess
+    from app.config.settings import REPO_ROOT
+    r = subprocess.run(["git", *args], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-400:] or f"git {args[0]} failed")
+    return r.stdout.strip()
+
+
+@api.get("/version")
+def version(check: bool = False):
+    """Which version of the studio runs. check=true also asks the remote whether a newer one exists (git fetch)."""
+    try:
+        commit, date, subject = _git("log", "-1", "--format=%h%x09%cI%x09%s").split("\t", 2)
+        out = {"commit": commit, "date": date, "subject": subject, "branch": _git("rev-parse", "--abbrev-ref", "HEAD")}
+    except Exception as e:  # noqa: BLE001  (no git, or not a checkout)
+        return {"commit": None, "error": str(e)[:200]}
+    if check:
+        try:
+            _git("fetch", "--quiet", "origin", out["branch"])  # by name: works without a configured upstream
+            out["behind"] = int(_git("rev-list", "--count", "HEAD..FETCH_HEAD"))
+            out["newest"] = _git("log", "-1", "--format=%h %s", "FETCH_HEAD") if out["behind"] else None
+        except Exception as e:  # noqa: BLE001
+            out["check_error"] = str(e)[:200]
+    return out
+
+
+@api.post("/version/update")
+def version_update(db: Session = DB):
+    """Download the newest version (git pull --ff-only). It runs after the studio is restarted. Refused while a job
+    runs or waits, and when files of the studio were changed by hand."""
+    busy = db.scalars(select(Job).where(Job.status.in_(["queued", "running"]))).first()
+    if busy:
+        raise HTTPException(409, f"A job is {busy.status} ({busy.type}). Update when nothing is being built")
+    try:
+        before = _git("rev-parse", "--short", "HEAD")
+        _git("pull", "--ff-only", "--quiet", "origin", _git("rev-parse", "--abbrev-ref", "HEAD"), timeout=180)
+        after = _git("rev-parse", "--short", "HEAD")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(409, f"Could not update: {str(e)[:300]}")
+    return {"from": before, "to": after, "updated": before != after,
+            "next": "Stop the studio (Ctrl+C in its window) and start it again with .\\scripts\\start.ps1" if before != after
+                    else "Already the newest version"}
 
 
 @api.get("/recipes")
@@ -406,6 +520,8 @@ def recipe_apply(pid: str, body: dict, db: Session = DB):
         rec = recipes.load(str(body.get("name") or ""))
     except ValueError as e:
         raise HTTPException(404, str(e))
+    from app.services import snapshots
+    snapshots.save(pid, p.data, f"before recipe {rec.get('name', '')}".strip())
     anim, audio, scene = recipes.merged(p.data, rec)
     issues = validate_animation(anim)
     if issues:

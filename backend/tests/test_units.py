@@ -2538,3 +2538,30 @@ def test_light_rays_may_leave_their_mask(ws):
     assert qa["blocking"]  # the rain still blocks
     qa = {"items": [old("window_rays")], "blocking": True}
     assert qa_auto.reevaluate(qa, {"effects": [rays]}) and not qa["blocking"] and not qa_auto.reevaluate(qa, {"effects": [rays]})
+
+
+def test_snapshots_undo_duplicate_and_version(client):
+    pid = next(p["id"] for p in client.get("/api/projects").json() if p["name"] == "Desert Observatory")
+    proj = client.get(f"/api/projects/{pid}").json()
+    anim, state = proj["data"]["animation"], proj["state"]
+    assert client.post(f"/api/projects/{pid}/snapshots", json={"name": "good one"}).status_code == 200
+    changed = {**anim, "grain": 0.004}
+    assert client.put(f"/api/projects/{pid}/config", json={"animation": changed}).status_code == 200
+    snaps = client.get(f"/api/projects/{pid}/snapshots").json()
+    good = next(s for s in snaps if s["name"] == "good one")
+    assert not good["auto"] and good["effects"] == len(anim.get("effects", []))
+    r = client.post(f"/api/projects/{pid}/snapshots/restore", json={"file": good["file"]})
+    assert r.status_code == 200 and r.json()["data"]["animation"] == anim
+    after = client.get(f"/api/projects/{pid}/snapshots").json()
+    assert any(s["name"] == "before restoring a snapshot" for s in after)  # the restore itself can be undone
+    assert client.post(f"/api/projects/{pid}/snapshots/restore", json={"file": "../../nope.json"}).status_code == 404
+    # duplicate: a new project with the same settings; the original keeps its state
+    d = client.post(f"/api/projects/{pid}/duplicate")
+    assert d.status_code == 200, d.text
+    copy = client.get(f"/api/projects/{d.json()['id']}").json()
+    assert copy["data"]["animation"].get("effects") == anim.get("effects") and copy["id"] != pid
+    assert not [a for a in copy["approvals"] if a["stage"] in ("preview", "final", "publish")]
+    assert client.get(f"/api/projects/{pid}").json()["state"] == state
+    assert client.post(f"/api/projects/{pid}/duplicate").json()["id"] != d.json()["id"]
+    v = client.get("/api/version").json()
+    assert v.get("commit") and "behind" not in v  # no network unless asked

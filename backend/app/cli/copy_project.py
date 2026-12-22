@@ -21,7 +21,7 @@ from app.models import Asset, Project, StateTransition
 from app.services import state_machine as sm
 from app.services import workspace as wsp
 
-SKIP_DIRS = {"previews", "exports", "quality", "thumbnails", "manifests", "logs", "metadata"}
+SKIP_DIRS = {"previews", "exports", "quality", "thumbnails", "manifests", "logs", "metadata", "snapshots"}
 SKIP_SUBDIRS = {("animations", "masters"), ("audio", "mixes"), ("audio", "layers")}
 COPY_KINDS = {"image", "video_clip", "audio_licensed", "audio_recording", "mask", "pan_strip"}
 
@@ -97,7 +97,7 @@ def main(argv: list[str]) -> int:
             ids[x.id] = n.id
         data = _rewrite(copy.deepcopy(src.data), old_rel, new_rel, old_abs, new_abs, ids)
         for k in ("preview_hash", "preview_built_at", "preview_render", "loop_check", "qa_auto", "audio_check",
-                  "final_qa", "creative_qa", "upload", "publication"):
+                  "final_qa", "creative_qa", "upload", "publication", "qa_check"):
             data.pop(k, None)
         p.data = data
         img = data.get("approved_image_asset_id")

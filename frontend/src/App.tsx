@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useJobStream } from "./hooks/useData";
+import { api } from "./services/api";
 import { Overview } from "./pages/Overview";
 import { Research } from "./pages/Research";
 import { Concepts } from "./pages/Concepts";
@@ -49,6 +50,7 @@ export default function App() {
         <div className="mb-4 px-2">
           <div className="text-lg font-semibold text-gold">Driftbound</div>
           <div className="text-xs text-atmo">Studio · local · €0 API</div>
+          <Version />
         </div>
         <ul className="flex flex-wrap gap-1 md:flex-col">
           {NAV.map(([k, label]) => (
@@ -71,6 +73,25 @@ export default function App() {
         )}
       </nav>
       <main className="min-w-0 flex-1 p-4 md:p-6">{view}</main>
+    </div>
+  );
+}
+
+
+/** Which version runs, and a way to get the newest one without the command line. */
+function Version() {
+  const [v, setV] = useState<any>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { api.get("/version").then(setV).catch(() => {}); }, []);
+  if (!v?.commit) return null;
+  const check = () => { setMsg("checking…"); api.get("/version?check=true").then((r: any) => { setV(r); setMsg(r.check_error ? `Could not check: ${r.check_error}` : r.behind ? "" : "This is the newest version."); }).catch((e: any) => setMsg(String(e.message ?? e))); };
+  const update = () => { setMsg("downloading…"); api.post("/version/update").then((r: any) => setMsg(r.updated ? `Downloaded ${r.to}. ${r.next}` : r.next)).catch((e: any) => setMsg(String(e.message ?? e))); };
+  return (
+    <div className="mt-1 text-[11px] text-white/40" aria-label="Studio version">
+      version {v.commit} · {new Date(v.date).toLocaleDateString()}{" "}
+      {v.behind ? <button className="text-gold hover:underline" title={`Newest: ${v.newest}`} onClick={update}>Download update ({v.behind} newer)</button>
+        : <button className="text-gold/80 hover:underline" onClick={check}>Check for updates</button>}
+      {msg && <div className="text-amber-200">{msg}</div>}
     </div>
   );
 }
