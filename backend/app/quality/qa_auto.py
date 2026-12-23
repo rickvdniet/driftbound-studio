@@ -430,6 +430,8 @@ def run(image_path: Path, anim: dict, render: dict, workspace: Path, out_dir: Pa
         at = [pk for _, pk in e.flashes()][:4] if _is_flash(e) else samples  # a flash is only visible while it flashes
         if getattr(e, "RARE", False):  # a rare detail is only there during its moments
             at = e.peak_frames()[:4] or samples
+        if _type(e) == "surface_reflection":  # mirrors the other lights: also look while a flash is at its peak
+            at = list(samples) + [pk for o in effects if _is_flash(o) for _, pk in o.flashes()][:2]
         for f in at:
             without = comp(f, others).astype(np.float32)
             delta = np.abs((full[f] if f in full else comp(f).astype(np.float32)) - without).max(axis=2)

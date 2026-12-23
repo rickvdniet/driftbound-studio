@@ -119,7 +119,9 @@ def build_effects(base, anim: dict, w, h, T, fps, workspace: Path):
     # lightning after the other effects, so nothing drawn later lifts a flash past its brightness ceiling
     flashes = [o for o in others if o.cfg["type"] == "lightning"]
     on_top = [o for o in others if o.cfg["type"] == "glass_reflection"]
-    return ordered + [o for o in others if o.cfg["type"] not in ("glass_reflection", "lightning")] + flashes + on_top
+    mirrors = [o for o in others if o.cfg["type"] == "surface_reflection"]  # after the lightning: a flash is mirrored too
+    return ordered + [o for o in others if o.cfg["type"] not in ("glass_reflection", "lightning", "surface_reflection")] + \
+        flashes + mirrors + on_top
 
 def link_effects(effects: list):
     """Effects that read other effects: lightning glints on the window drops/glass, a glow follows the brightness
@@ -492,12 +494,13 @@ def estimate_size_bytes(duration_s: float, video_kbps: float, audio_kbps: float)
 
 
 def render_final(master: Path, audio_cfg: dict, duration_s: float, out: Path, *, sr=48000, profile=None,
-                 ceiling_db=-2.0, audio_kbps=192, progress: Progress | None = None) -> dict:
+                 ceiling_db=-2.0, audio_kbps=192, progress: Progress | None = None, playlist: Path | None = None) -> dict:
     """Long-duration assembly: the approved visual master is looped by stream copy (no re-encode),
-    audio is synthesized chunk-by-chunk and piped straight into the AAC encoder (constant memory)."""
+    audio is synthesized chunk-by-chunk and piped straight into the AAC encoder (constant memory).
+    playlist (daylight change): an ffconcat file of the masters to play in order, in place of looping one."""
     tmp = out.with_suffix(".partial.mp4")
-    cmd = [get_settings().ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-           "-stream_loop", "-1", "-i", str(master),
+    video = ["-f", "concat", "-safe", "0", "-i", str(playlist)] if playlist else ["-stream_loop", "-1", "-i", str(master)]
+    cmd = [get_settings().ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *video,
            "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-",
            "-map", "0:v", "-map", "1:a", "-t", f"{duration_s:.3f}", "-c:v", "copy",
            "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ar", str(sr), "-movflags", "+faststart", str(tmp)]

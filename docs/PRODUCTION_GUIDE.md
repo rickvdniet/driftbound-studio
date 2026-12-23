@@ -181,6 +181,24 @@ it; every other loop gets its own lighter level, down to `low`. Tick "follows th
 happens in the last 12 seconds of a loop (`change_s`), so every join stays smooth. The picture repeats after all
 variations; for a change over the whole night use "Later in the night" and the daylight change below.
 
+**Reflections on a shiny surface (`surface_reflection`).** Draw a mask over a polished floor, a table top or a
+wet street and add this effect on it. It mirrors the light that the other effects add above the surface (the
+fire's flicker, the flames, a flash in the window) downwards about the far edge of the mask, soft and drawn out
+towards you. The painted picture is not changed while nothing moves. `strength` 0.2-0.4 for wood, 0.6-1 for wet
+stone; `blur` for a rougher surface; `image` above 0 also mirrors the painting itself (a polished look). The mask's
+upper edge must be where the surface ends (where floor meets wall), or set `mirror_y`.
+
+**Daylight over the whole video (section 3).** "Night to dawn" or "dusk to night" changes the picture once, slowly,
+near the end of the video (`scene.daylight`: `to`, `strength`, `outside_mask`, `from`, `until`). Choose the mask
+through which you see the sky: that part changes most, the room around it a little. The loop is not rendered
+again. In the full render the Studio makes one copy of the loop in its end state, fades the loop into it over the
+chosen time and joins the parts without re-encoding the rest. The start of the video equals the preview and the
+change never starts in the first 15 minutes. It is part of the preview approval: after switching it on, rebuild the
+preview (sound only is enough) and look at the sample "start, halfway, end" above the preview. Cost: the minutes
+of the change are encoded again, so a 58-minute dawn adds roughly the time of encoding one hour of video. It is a
+grade of the finished picture, not new lighting: shadows stay where they are and lamps and fire keep their
+brightness. Combine it with "Later in the night" for the sound.
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark

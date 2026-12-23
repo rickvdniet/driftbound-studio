@@ -57,7 +57,7 @@ def extract(data: dict) -> dict:
         effects.append(e)
     cam = {k: v for k, v in (anim.get("camera") or {}).items() if k != "depth"}
     return {"version": 1, "effects": effects, "look": copy.deepcopy(anim.get("look")), "camera": cam or None,
-            "grain": anim.get("grain"), "scene": copy.deepcopy(data.get("scene")),
+            "grain": anim.get("grain"), "scene": copy.deepcopy({k: v for k, v in data["scene"].items() if k != "daylight"} if data.get("scene") else data.get("scene")),  # daylight is a choice per video
             "audio": {**{k: copy.deepcopy(v) for k, v in audio.items() if k != "layers"},
                       "layers": [copy.deepcopy(l) for l in audio.get("layers", []) if l.get("type") not in FILE_LAYERS]},
             "masks_needed": mask_names(effects),

@@ -223,8 +223,10 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
                   render: dict | None = None, scene: dict | None = None):
     if scene is not None:
         from app.media.events import validate
+        from app.media.rendering import daylight
         try:
             validate(scene, float({**project.data["render"], **(render or {})}["loop_seconds"]))
+            daylight.validate(scene, (animation or project.data["animation"]).get("masks") or {})
         except ValueError as e:
             raise StageError(str(e))
         _set(project, scene=scene)
@@ -248,6 +250,13 @@ def update_config(db: Session, project: Project, animation: dict | None = None, 
 def _latest_asset_path(db: Session, project_id: str, kind: str) -> Path | None:
     a = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind).order_by(Asset.id.desc())).first()
     return wsp.resolve(a.path) if a else None
+
+
+def _try_delete_path(path: Path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _try_delete_file(rel_path: str):
@@ -370,7 +379,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
             _replace_assets(db, project_id, ("visual_master",))
             wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
                          duration_s=loop_s * nvar, width=w, height=h, codec="h264",
-                         meta={"animation": anim, "loop_check": loop})
+                         meta={"animation": anim, "loop_check": loop, "encoder": encoder})
             _set(p, loop_check=loop, preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
     if "audio" in parts:
         ctx.progress(0.75, "rendering audio stems and preview mix")
@@ -440,8 +449,19 @@ def job_build_preview(ctx, project_id: str, payload: dict):
     result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts, audio_cfg)
     with session() as db:
         p = db.get(Project, project_id)
-        _replace_assets(db, project_id, ("preview",))
+        _replace_assets(db, project_id, ("preview", "daylight_sample"))
         wsp.register(db, preview, kind="preview", project_id=project_id, provider="driftbound", duration_s=seconds)
+        from app.media.rendering import daylight
+        day = daylight.spec(p.data.get("scene"))
+        if day:  # what the approval of this preview also covers: the picture at the start, halfway and at the end
+            total = r["duration_hours"] * 3600
+            pl = daylight.plan(total, loop_s * nvar, day)
+            frame = next(daylight.read_frames(master, w, h), None)
+            if pl and frame is not None:
+                sample = daylight.sample_image(frame, daylight.Grade(day, p.data["animation"].get("masks"), w, h, wsp.ws()),
+                                               d / "previews" / f"daylight_{stamp}.jpg")
+                wsp.register(db, sample, kind="daylight_sample", project_id=project_id, provider="driftbound",
+                             meta={**day, **pl, "video_s": total})
         qa = dict(result["qa_auto"], preview_hash=sm.preview_hash(p))
         _set(p, qa_auto=qa)
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
@@ -558,6 +578,17 @@ def job_render_final(ctx, project_id: str, payload: dict):
             raise StageError("Visual master missing; rebuild the preview")
         mbytes = master.stat().st_size
         est = int(mbytes * duration / (r["loop_seconds"] * loop_variations(p)) + duration * rs["audio_bitrate_kbps"] * 125)
+        from app.media.rendering import daylight
+        master_s = r["loop_seconds"] * loop_variations(p)
+        day = daylight.spec(p.data.get("scene"))
+        day_plan = daylight.plan(duration, master_s, day) if day else None
+        if day_plan:  # the end state and the transition are made first, as files next to the master
+            est += int(mbytes * (day_plan["transition"] + 1) * 1.3)
+            day_grade = daylight.Grade(day, p.data["animation"].get("masks"), r["width"], r["height"], wsp.ws())
+            ma = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "visual_master")
+                            .order_by(Asset.id.desc())).first()
+            # the same encoder as the master, so the parts can be joined without re-encoding
+            encoder = ((ma.meta or {}).get("encoder") if ma else None) or rnd.pick_encoder(rs["video_encoder"])
         if wsp.disk_free_bytes() < est * 1.2 + 2 * 1024 ** 3:
             raise StageError(f"Not enough disk space: need ~{est / 1e9:.1f} GB + margin")
         sm.transition(db, p, "RENDERING", note=f"{duration / 3600:.2f} h, est. {est / 1e9:.2f} GB")
@@ -565,8 +596,34 @@ def job_render_final(ctx, project_id: str, payload: dict):
     d = wsp.project_dir(project_id)
     out = d / "exports" / f"{project_id}_{int(duration)}s.mp4"
     t0 = time.time()
-    rnd.render_final(master, audio_cfg, duration, out, profile=profile, ceiling_db=profile["true_peak_db"] - LIMITER_HEADROOM_DB,
-                     audio_kbps=rs["audio_bitrate_kbps"], progress=lambda f, m: ctx.progress(f * 0.8, m))
+    playlist, parts, share = None, [], 0.0
+    if day_plan:
+        share = 0.3  # of the progress bar
+        frames = int(round(master_s * r["fps"]))
+        enc = dict(encoder=encoder, crf=rs["crf"] - 2, preset=rs["preset"])
+        graded, trans = (master.with_name(f"{master.stem}_daylight_{x}.mp4") for x in ("end", "change"))
+        parts = [graded, trans, master.with_name(f"{master.stem}_daylight.ffconcat")]
+        daylight.render_graded(master, graded, day_grade, w=r["width"], h=r["height"], fps=r["fps"], frames=frames, **enc,
+                               progress=lambda f, m: ctx.progress(f * 0.08, m))
+        ctx.progress(0.08, f"daylight: the change itself ({day_plan['transition'] * master_s / 60:.0f} min of video to encode)")
+        daylight.render_transition(master, graded, trans, day_plan["transition"], frames, fps=r["fps"], h=r["height"], **enc)
+        playlist = daylight.concat_list(parts[2], master, trans, graded, day_plan, master_s)
+    try:
+        rnd.render_final(master, audio_cfg, duration, out, profile=profile, ceiling_db=profile["true_peak_db"] - LIMITER_HEADROOM_DB,
+                         audio_kbps=rs["audio_bitrate_kbps"], playlist=playlist,
+                         progress=lambda f, m: ctx.progress(share + f * (0.8 - share), m))
+    finally:
+        for f in parts:  # they are inside the final now
+            _try_delete_path(f)
+    if day_plan:  # the joins between the parts must play like any other moment
+        for t in (day_plan["starts_s"], day_plan["ends_s"]):
+            if t < duration - 1:
+                try:
+                    ff.run(["-v", "error", "-xerror", "-ss", f"{max(0.0, t - 2):.3f}", "-i", str(out), "-t", "4", "-an", "-f", "null", "-"])
+                except ff.FFmpegError as e:
+                    _try_delete_path(out)
+                    raise StageError(f"The daylight change could not be joined to the loop at {t / 60:.0f} min "
+                                     f"({str(e)[-200:]}). Rebuild the preview and render again, or switch the daylight change off.")
     render_s = time.time() - t0
     with session() as db:
         p = db.get(Project, project_id)
@@ -574,7 +631,8 @@ def job_render_final(ctx, project_id: str, payload: dict):
             old.role = "superseded"
         fa = wsp.register(db, out, kind="final_video", project_id=project_id, role="selected", provider="driftbound",
                           duration_s=duration, width=r["width"], height=r["height"], codec="h264",
-                          meta={"preview_hash": h, "audio_gain_db": gain, "render_seconds": round(render_s, 1)})
+                          meta={"preview_hash": h, "audio_gain_db": gain, "render_seconds": round(render_s, 1),
+                                **({"daylight": {**day, **day_plan}} if day_plan else {})})
         budget.record_local_render(db, project_id, render_s, "final render")
         sm.transition(db, p, "QUALITY_CHECK")
         fid = fa.id

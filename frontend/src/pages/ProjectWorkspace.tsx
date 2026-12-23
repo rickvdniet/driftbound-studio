@@ -19,7 +19,7 @@ function Heartbeat({ job }: { job: any }) {
 }
 
 const DURATIONS: [string, number][] = [["30 s (test)", 30], ["1 min", 60], ["10 min", 600], ["1 h", 3600], ["2 h", 7200], ["3 h", 10800], ["4 h", 14400], ["8 h", 28800]];
-const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops", "living_detail"];
+const EFFECT_TYPES = ["light_rays", "particles", "stars", "fog", "glow", "caustics", "shimmer", "sway", "window_droplets", "smoke", "steam", "window_lights", "glass_reflection", "lightning", "window_drops", "living_detail", "surface_reflection"];
 const LAYER_TYPES = ["noise", "hum", "ventilation", "wind", "ocean", "drone", "rain", "fire", "rhythm", "thunder", "underwater", "glass_taps"];
 
 export function ProjectWorkspace({ id }: { id: string }) {
@@ -316,6 +316,7 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                 onPointerUp={async (ev) => { const v = +(ev.target as HTMLInputElement).value; const { weather: _, ...rest } = p.data.scene;
                   if (v === (p.data.scene.weather?.low ?? 1)) return;
                   try { await api.put(`/projects/${p.id}/config`, { scene: v >= 1 ? rest : { ...rest, weather: { ...(p.data.scene.weather ?? { seed: 1 }), low: v } } }); reload(); } catch (e: any) { alert(String(e.message ?? e)); } }} /> {p.data.scene.weather?.low ?? "off"}</label></div>}
+          <Daylight p={p} reload={reload} />
           <LookCamera p={p} reload={reload} refresh={() => setBust(Date.now())} />
           <FootageImport p={p} reload={reload} />
           <PanStripImport p={p} reload={reload} />
@@ -704,6 +705,33 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
   );
 }
 
+/** Daylight change over the whole video (night to dawn, dusk to night): laid over the finished loop in the final. */
+function Daylight({ p, reload }: { p: any; reload: () => void }) {
+  const scene = p.data?.scene ?? {};
+  const day = scene.daylight;
+  const masks = Object.keys(p.data?.animation?.masks ?? {});
+  const hours = p.data?.render?.duration_hours ?? 0;
+  const save = async (next: any) => {
+    const { daylight: _, ...rest } = scene;
+    try { await api.put(`/projects/${p.id}/config`, { scene: next ? { ...rest, daylight: next } : rest }); reload(); } catch (e: any) { alert(String(e.message ?? e)); }
+  };
+  const from = day?.from ?? 0.86, until = day?.until ?? 0.98;
+  const clock = (f: number) => { const m = Math.round(f * hours * 60); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`; };
+  return (
+    <div className="mt-2 rounded border border-white/10 p-2 text-xs">
+      <label title="The picture slowly changes once over the whole video, for example from night to the first light of dawn. The loop is not rendered again: the change is laid over it in the full render. The start of the video stays exactly as in the preview.">
+        Daylight over the whole video <select aria-label="Daylight change" className={inputCls} value={day?.to ?? ""} onChange={(e) => save(e.target.value ? { strength: 0.6, ...(day ?? {}), to: e.target.value, ...(day?.outside_mask || !masks.includes("window") ? {} : { outside_mask: "window" }) } : null)}>
+          <option value="">off</option><option value="dawn">night to dawn (gets lighter)</option><option value="nightfall">dusk to night (gets darker)</option></select></label>
+      {day && <>
+        <label className="ml-2">strength <input aria-label="Daylight strength" type="range" min={0.1} max={1} step={0.05} key={`ds${day.strength}`} defaultValue={day.strength ?? 0.6}
+          onPointerUp={(e) => { const v = +(e.target as HTMLInputElement).value; if (v !== (day.strength ?? 0.6)) save({ ...day, strength: v }); }} /> {day.strength ?? 0.6}</label>
+        <label className="ml-2" title="Where you see the sky: this part changes most. Without it only the room changes a little.">sky seen through <select aria-label="Daylight outside mask" className={inputCls} value={day.outside_mask ?? ""} onChange={(e) => { const { outside_mask: _, ...rest } = day; save(e.target.value ? { ...rest, outside_mask: e.target.value } : rest); }}>
+          <option value="">(no mask)</option>{masks.map((m) => <option key={m}>{m}</option>)}</select></label>
+        <div className="mt-1 text-white/50">Changes between {clock(from)} and {clock(until)} of the {hours} h video, never in the first 15 minutes. It becomes part of the preview approval: rebuild the preview (sound only is enough) to see a sample. The full render takes longer: about {Math.round((until - from) * hours * 60)} min of video is encoded again.</div></>}
+    </div>
+  );
+}
+
 /** Recordings already imported in other projects: reuse one here with its licence record. */
 function SoundLibrary({ p, reload }: { p: any; reload: () => void }) {
   const [list, setList] = useState<any[]>([]);
@@ -760,6 +788,7 @@ function ReviewPromptButton({ pid }: { pid: string }) {
 
 function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const prev = p.assets.filter((a: any) => a.kind === "preview").at(-1);
+  const daySample = p.data?.scene?.daylight ? p.assets.filter((a: any) => a.kind === "daylight_sample").at(-1) : null;
   const quick = p.assets.filter((a: any) => a.kind === "quick_preview").at(-1);
   const qa = p.data.qa_auto;
   const qaCurrent = qa && qa.preview_hash === p.data.preview_hash;
@@ -787,6 +816,10 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
         onClick={() => api.post(`/projects/${p.id}/preview/approve`).then(reload)}>Approve preview</Btn>}</>}>
       {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">{(quick.duration_s ?? 10) > 10 ? `Fast preview (${quick.duration_s} s` : "Quick check (10 s"}, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
         <video key={quick.id} controls loop className="w-full max-w-xl rounded" src={file(quick.path, quick.id)} /></div>}
+      {daySample && <div className="mb-3 rounded border border-white/10 p-2 text-xs">
+        <div className="mb-1">Daylight change ({p.data.scene.daylight.to === "dawn" ? "night to dawn" : "dusk to night"}): the picture at the start, halfway the change and at the end. Approving the preview approves this too.
+          {daySample.meta?.starts_s != null && <span className="text-white/50"> In the {(daySample.meta.video_s / 3600).toFixed(1)} h video it changes from {Math.round(daySample.meta.starts_s / 60)} min to {Math.round(daySample.meta.ends_s / 60)} min.</span>}</div>
+        <img alt="Daylight change: start, halfway, end" className="w-full rounded" src={file(daySample.path, daySample.id)} /></div>}
       {prev ? <div className="grid gap-3 lg:grid-cols-3">
         <video key={prev.id} controls loop className="w-full rounded lg:col-span-2" src={file(prev.path, prev.id)} />
         <div className="flex flex-col gap-2 text-sm">

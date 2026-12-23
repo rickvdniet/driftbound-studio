@@ -1870,6 +1870,81 @@ class GlassReflection(Effect):
         return out
 
 
+class SurfaceReflection(Effect):
+    """Moving light mirrored on a shiny surface (polished floor, table top, wet street). The mask is the surface.
+    Whatever the other effects add to the picture above it (the fire's flicker, flames, a lightning flash in the
+    window) is mirrored downwards about the surface's far edge, blurred, stretched and added inside the mask.
+    The painted picture itself is not mirrored unless `image` > 0, so the surface only gets the light that moves.
+    Drawn after the lightning, so a flash is mirrored too."""
+    TYPE = "surface_reflection"
+
+    PARAMS = {
+        "strength": {"type": "number", "default": 0.5, "min": 0, "max": 2, "description": "How shiny the surface is (wood 0.2-0.4, wet stone 0.6-1)"},
+        "blur": {"type": "number", "default": 0.006, "min": 0, "max": 0.1, "unit": "frac",
+                 "description": "Softness of the mirror image, fraction of the frame width (rough surface: more)"},
+        "stretch": {"type": "number", "default": 3.0, "min": 1, "max": 12, "description": "Reflections are drawn out towards the viewer by this factor"},
+        "fade": {"type": "number", "default": 0.5, "min": 0, "max": 1, "description": "How much weaker the reflection gets towards the viewer"},
+        "image": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                  "description": "Also mirror the painted picture itself (a polished look); 0 = only the moving light"},
+        "mirror_y": {"type": "number", "min": 0, "max": 1,
+                     "description": "Height of the mirror line as a fraction of the frame height; default: the far (upper) edge of the mask"},
+    }
+    NOT_SUPPORTED = ["ripples", "mirroring sideways (walls, windows: use glass_reflection)", "reflections of things beside the surface"]
+    NEEDS_MASK = True
+
+    def setup(self):
+        p, w, h, m = self.p, self.w, self.h, self.mask
+        self.roi = None
+        cols = np.nonzero((m > 0.3).any(axis=0))[0]
+        ys, xs = np.nonzero(m > 0.01)
+        if not len(cols) or not len(xs):
+            return
+        top = np.argmax(m > 0.3, axis=0).astype(np.float32)  # the far edge of the surface, per column
+        top = np.interp(np.arange(w), cols, top[cols]).astype(np.float32)
+        top = cv2.GaussianBlur(top[None, :], (0, 0), max(1.0, 0.01 * self.frame_w), borderType=cv2.BORDER_REPLICATE)[0]
+        if p.get("mirror_y") is not None:
+            top[:] = float(p["mirror_y"]) * h
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+        sigma = max(0.5, float(p.get("blur", 0.006)) * self.frame_w)
+        s = float(np.clip(sigma / 3.0, 1.0, 4.0))  # it is blurred anyway: work at reduced size
+        gw, gh = max(2, int(round((x1 - x0) / s))), max(2, int(round((y1 - y0) / s)))
+        gx = x0 + (np.arange(gw) + 0.5) * (x1 - x0) / gw - 0.5
+        gy = y0 + (np.arange(gh) + 0.5) * (y1 - y0) / gh - 0.5
+        line = np.interp(gx, np.arange(w), top)
+        srcy = 2 * line[None, :] - gy[:, None]  # the row above the mirror line that shows at each surface pixel
+        sy0, sy1 = int(max(0, np.floor(srcy.min()))), int(min(h, np.ceil(float(top[x0:x1].max())) + 1))
+        if sy1 - sy0 < 2:
+            return
+        self.src_rows, self.small = (sy0, sy1), (gw, max(2, int(round((sy1 - sy0) / s))))
+        self.mapx = np.ascontiguousarray(np.broadcast_to(np.arange(gw, dtype=np.float32)[None, :], (gh, gw)))
+        mapy = (srcy - sy0 + 0.5) * self.small[1] / (sy1 - sy0) - 0.5
+        self.mapy = np.where(srcy < 0, -10.0, mapy).astype(np.float32)
+        d = (gy[:, None] - line[None, :]) / max(1.0, y1 - float(top[x0:x1].min()))
+        self.fade = (np.clip(1 - float(p.get("fade", 0.5)) * np.clip(d, 0, 1), 0, 1) * (d >= 0)).astype(np.float32)[..., None]
+        self.sig = (sigma / s, sigma * float(p.get("stretch", 3.0)) / s)
+        self.weight = (m[y0:y1, x0:x1] * float(p.get("strength", 0.5)) * self.intensity).astype(np.float32)[..., None]
+        img = float(p.get("image", 0.0) or 0)
+        self.still = cv2.resize(self.base[sy0:sy1, x0:x1], self.small, interpolation=cv2.INTER_AREA) * img if img > 0 else None
+        self.roi = (x0, y0, x1, y1)
+
+    def __call__(self, frame, f):
+        if self.roi is None:
+            return frame
+        x0, y0, x1, y1 = self.roi
+        sy0, sy1 = self.src_rows
+        src = np.maximum(frame[sy0:sy1, x0:x1] - self.base[sy0:sy1, x0:x1], 0)  # the light the effects added
+        small = cv2.resize(src, self.small, interpolation=cv2.INTER_AREA)
+        if self.still is not None:
+            small = small + self.still
+        refl = cv2.remap(small, self.mapx, self.mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        if not refl.any():
+            return frame
+        refl = cv2.GaussianBlur(refl, (0, 0), sigmaX=self.sig[0], sigmaY=self.sig[1]) * self.fade
+        out = frame.copy()
+        out[y0:y1, x0:x1] += cv2.resize(refl, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR) * self.weight
+        return out
+
+
 class LightRays(Effect):
     """Soft shafts of light falling into the room from a window (moonlight, daylight, a street lamp): the mask
     is the window, the light leaves it in `angle` direction and fades over `length`. The shafts breathe slowly
@@ -2337,4 +2412,5 @@ EFFECTS = {
     "shimmer": Shimmer, "window_droplets": WindowDroplets, "sway": Sway,
     "pan_layer": PanLayer, "glass_reflection": GlassReflection, "lightning": Lightning,
     "window_drops": WindowDrops, "light_rays": LightRays, "living_detail": LivingDetail,
+    "surface_reflection": SurfaceReflection,
 }

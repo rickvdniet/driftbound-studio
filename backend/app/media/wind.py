@@ -72,4 +72,5 @@ def with_scene(cfg: dict, data: dict) -> dict:
     if not scene_uses_links(scene):
         return cfg
     loop_s = ((data or {}).get("render") or {}).get("loop_seconds")
+    scene = {k: v for k, v in scene.items() if k != "daylight"}  # laid over the finished loop: no effect or sound reads it
     return {**cfg, "_scene": {**copy.deepcopy(scene), "loop_seconds": loop_s}}

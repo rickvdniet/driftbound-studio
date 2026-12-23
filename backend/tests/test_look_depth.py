@@ -533,3 +533,34 @@ def test_weather_differs_between_loop_variations_and_joins_stay_continuous(tmp_p
     assert level({"weather": 1.0}, low * loop + 3) == quiet  # seeded
     c = Channel({**spec, "weather": 1.0}, sr, 1, scene={"loop_seconds": loop})
     assert c.weather == 0.0  # no scene weather: nothing changes
+
+
+def test_surface_reflection_mirrors_only_the_moving_light_below_its_source(tmp_path):
+    base = np.full((H, W, 3), 0.1, np.float32)
+    fps, loop = 12, 20.0
+    n = int(fps * loop)
+    fire = {"type": "glow", "id": "fire", "mask": {"rect": [0.2, 0.3, 0.3, 0.5], "feather": 0}, "params": {"amount": 0.6, "radius": 0.01}}
+    floor = {"type": "surface_reflection", "id": "floor", "mask": {"rect": [0.0, 0.6, 1.0, 1.0], "feather": 0}, "params": {"strength": 0.8}}
+    def frame(effects, f=None):
+        anim = {"effects": effects}
+        assert validate_animation(anim) == []
+        return rnd.compose_frame(base, rnd.build_effects(base, anim, W, H, n, fps, tmp_path), bright if f is None else f, n, anim).astype(int)
+    bright = max(range(0, n, 5), key=lambda f: frame([fire], f).sum())  # a moment the fire is bright
+    d = frame([fire, floor]) - frame([fire])
+    assert d.min() >= 0 and d[: int(0.6 * H) - 1].max() == 0            # only adds light, only on the surface
+    below, beside = d[int(0.6 * H):, int(0.2 * W):int(0.3 * W)], d[int(0.6 * H):, int(0.6 * W):]
+    assert below.max() >= 4 and beside.max() == 0                        # under the fire, not across the room
+    top_rows, bottom_rows = below[: below.shape[0] // 4].sum(), below[-below.shape[0] // 4:].sum()
+    assert top_rows > bottom_rows                                        # nearest to the mirror line is strongest
+    assert np.array_equal(frame([floor]), frame([]))                     # nothing moves: the painting is left alone
+    assert (frame([{**floor, "params": {"strength": 0.8, "image": 0.5}}]) - frame([]))[int(0.6 * H):].max() > 0
+    assert np.array_equal(frame([fire, floor], 0), frame([fire, floor], n))  # seamless
+    # a flash in a window above the floor is mirrored too: the reflection is drawn after the lightning
+    scene = {"events": {"lightning": {"per_loop": 1, "seed": 1, "distance": "close"}}, "loop_seconds": loop}
+    storm = {"type": "lightning", "id": "storm", "mask": {"rect": [0.6, 0.1, 0.8, 0.5], "feather": 0}, "params": {"amount": 0.7}}
+    anim = {"effects": [floor, storm], "_scene": scene}
+    eff = rnd.build_effects(base, anim, W, H, n, fps, tmp_path)
+    assert [e.cfg["id"] for e in eff] == ["storm", "floor"]
+    pk = eff[0].flashes()[0][1]
+    lit = rnd.compose_frame(base, eff, pk, n, anim).astype(int) - rnd.compose_frame(base, eff[:1], pk, n, anim).astype(int)
+    assert lit[int(0.6 * H):, int(0.6 * W):int(0.8 * W)].max() >= 4

@@ -2628,3 +2628,66 @@ def test_qa_looks_at_a_rare_detail_during_its_moment(ws):
     assert mine and not [i for i in mine if i["status"] == "fail"], mine
     assert _find(res, "Stays inside its mask: snowfall")[0]["status"] == "pass"
     assert not [i for i in res["items"] if i["status"] == "fail" and i["check"].startswith(("Seamless loop", "Static"))], res["items"]
+
+
+def test_daylight_change_is_approved_with_the_preview_and_laid_over_the_final(client, ws, monkeypatch):
+    from app.db import session
+    from app.media.rendering import daylight
+    from app.models import Project
+    from app.services import pipeline, state_machine as sm
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    # planning: whole master lengths, never in the first 15 minutes, nothing for a video that is too short
+    cfg = daylight.spec({"daylight": {"to": "dawn"}})
+    pl = daylight.plan(8 * 3600, 120.0, cfg)
+    assert pl["starts_s"] % 120 == 0 and pl["starts_s"] >= 0.86 * 8 * 3600 and pl["before"] + pl["transition"] + pl["after"] == 240
+    assert daylight.plan(1800, 120.0, {**cfg, "from": 0.1, "until": 0.5})["starts_s"] == 960  # not before 15 min
+    assert daylight.plan(600, 120.0, cfg) is None
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    with session() as db:
+        p = db.get(Project, pid)
+        h0, anim0 = sm.preview_hash(p), pipeline.anim_cfg(p)
+        mask = next(iter(p.data["animation"].get("masks") or {}), None)
+    assert client.put(f"/api/projects/{pid}/config", json={"scene": {"daylight": {"to": "noon"}}}).status_code == 400
+    assert client.put(f"/api/projects/{pid}/config", json={"scene": {"daylight": {"to": "dawn", "outside_mask": "no_such_mask"}}}).status_code == 400
+    day = {"to": "dawn", "strength": 1.0, "from": 0.4, "until": 0.7, **({"outside_mask": mask} if mask else {})}
+    assert client.put(f"/api/projects/{pid}/config", json={"scene": {"daylight": day}}).status_code == 200
+    with session() as db:
+        p = db.get(Project, pid)
+        assert sm.preview_hash(p) != h0          # the approval has to cover it
+        assert pipeline.anim_cfg(p) == anim0     # but the loop itself is the same: no new visual master needed
+    monkeypatch.setattr(daylight, "EARLIEST_S", 8.0)
+    monkeypatch.setattr(pipeline, "preview_seconds", lambda r, payload: 8.0)
+    with session() as db:
+        p = db.get(Project, pid)
+        pipeline._set(p, render={**p.data["render"], "duration_hours": 40 / 3600})
+        db.commit()
+    client.post(f"/api/projects/{pid}/preview", json={"seconds": 8})
+    run_one(claim_next())
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "PREVIEW_READY", proj["data"].get("last_error")
+    sample = [a for a in proj["assets"] if a["kind"] == "daylight_sample"]
+    assert len(sample) == 1 and sample[0]["meta"]["starts_s"] == 16 and sample[0]["meta"]["ends_s"] == 28
+    with session() as db:  # this tiny 4 s scene does not pass every picture check; they are not what is tested here
+        p = db.get(Project, pid)
+        qa = p.data["qa_auto"]
+        p.data = {**p.data, "qa_auto": {**qa, "blocking": False, "items": [i for i in qa["items"] if i["status"] != "fail"]}}
+    r = client.post(f"/api/projects/{pid}/preview/approve")
+    assert r.status_code == 200, r.text
+    client.post(f"/api/projects/{pid}/render", json={})
+    run_one(claim_next())
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "FINAL_REVIEW", proj["data"].get("last_error")
+    assert not proj["data"]["qa_technical"]["errors"], proj["data"]["qa_technical"]["errors"]
+    final = next(a for a in proj["assets"] if a["kind"] == "final_video" and a["role"] == "selected")
+    assert final["meta"]["daylight"]["transition"] == 3 and abs(final["duration_s"] - 40) < 0.01
+    master = next(a for a in proj["assets"] if a["kind"] == "visual_master")
+    fr = list(daylight.read_frames(ws / final["path"], 320, 180))
+    loop = list(daylight.read_frames(ws / master["path"], 320, 180))
+    assert len(fr) == 480 and len(loop) == 48
+    assert all(np.array_equal(fr[i], loop[i % 48]) for i in (0, 20, 47, 48 + 5, 3 * 48 + 47))      # untouched until the change starts
+    assert fr[-1].mean() > fr[47].mean() + 2 and np.array_equal(fr[-1], fr[-1 - 48])          # lighter, and steady, at the end
+    step = [float(np.abs(fr[i + 1].astype(int) - fr[i].astype(int)).mean()) for i in range(len(fr) - 1)]
+    assert max(step[4 * 48 - 1], step[7 * 48 - 1]) < max(step[47] * 3, 3.0)                    # no jump where the parts are joined
+    left = [f.name for f in (ws / master["path"]).parent.iterdir() if "daylight" in f.name]
+    assert left == []                                                                          # the parts are cleaned up
