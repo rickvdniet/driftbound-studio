@@ -39,7 +39,7 @@ def mask_names(effects: list[dict]) -> list[str]:
             names.add(e["mask"])
         for k in MASK_PARAMS:
             v = (e.get("params") or {}).get(k)
-            if isinstance(v, str) and v != "glow":
+            if isinstance(v, str) and v not in ("glow", "lights"):
                 names.add(v)
     return sorted(names)
 

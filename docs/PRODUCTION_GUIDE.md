@@ -152,6 +152,13 @@ schedule, also the way to give it a sound). With loop variations it is in the fi
 (default 0.5) of the others, so it does not come back every loop; this needs scene wind or an event schedule,
 because only then the loops differ. Not for candles or fires: real flame footage already moves by itself.
 
+**One light for the room (all optional, off by default).** Three settings make the effects share their light.
+On rain or dust (`particles`): `"flash": 1.0` lights the particles up during a lightning flash where the flash
+reaches (rain in the window is the striking one; 0.5-1.5), and `"light_tint": 0.6` gives them the colour of the
+light they are in (dust near the fire turns warm, in the light rays cool). `"lit_by": "lights"` shows dust where
+the glows and the light rays fall, not only the glows. On `lightning` with `spill`: `"room_shape": 0.6` makes the
+flash light the surfaces that face the window more than those turned away (needs the depth map).
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark

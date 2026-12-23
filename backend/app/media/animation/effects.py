@@ -184,8 +184,13 @@ class Particles(Effect):
         "streak": {"type": "number", "default": 0.0, "min": 0, "max": 20, "unit": "x speed per frame",
                    "description": "0 = round; > 0 stretches each particle backwards along its velocity, fading out (not for rain)"},
         "units": {"type": "string", "enum": ["frac"], "description": "\"frac\": lengths are fractions of the frame width; omitted: px of a 1920-wide frame"},
-        "lit_by": {"type": "string", "description": "Particles only show where light falls: a mask name, or \"glow\" for "
-                                                   "the light areas of the glow effects (dust sparkling in firelight)"},
+        "lit_by": {"type": "string", "description": "Particles only show where light falls: a mask name, \"glow\" for "
+                                                   "the light areas of the glow effects (dust sparkling in firelight), "
+                                                   "or \"lights\" for the glows and the light rays together"},
+        "light_tint": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                       "description": "Particles take the colour of the light they are in (fire glow, light rays, a flash); 0 = own colour"},
+        "flash": {"type": "number", "default": 0.0, "min": 0, "max": 4,
+                  "description": "Particles light up during a lightning flash, where the flash reaches (0 = off; 1 = twice as bright)"},
         "lit_min": {"type": "number", "default": 0.15, "min": 0, "max": 1,
                     "description": "With lit_by: how visible particles stay outside the light"},
     }
@@ -195,6 +200,7 @@ class Particles(Effect):
 
     def setup(self):
         self.lit = None
+        self.lights = None  # set by link_effects when light_tint or flash is on
         if self.p.get("_mask_lit_by") is not None:
             self._set_light(cv2.GaussianBlur(self.p["_mask_lit_by"].astype(np.float32), (0, 0), max(1.0, 0.01 * self.frame_w)))
         self.streak = max(0.0, float(self.p.get("streak", 0.0))) if self.p.get("kind", "snow") != "rain" else 0.0
@@ -250,10 +256,40 @@ class Particles(Effect):
         lm = float(self.p.get("lit_min", 0.15))
         self.lit = (lm + (1 - lm) * np.clip(light / (light.max() + 1e-6), 0, 1)).astype(np.float32)
 
-    def light_from(self, glows: list):
-        """lit_by "glow": the light areas (with spill) of the glow effects, brightest where the light is."""
-        if glows:
-            self._set_light(np.maximum.reduce([g.area * g.amount for g in glows if g.kind != "ambient"] or [glows[0].area]))
+    def light_from(self, glows: list, rays: list = ()):
+        """lit_by "glow": the light areas (with spill) of the glow effects, brightest where the light is.
+        lit_by "lights": the same plus the light rays."""
+        maps = [g.area * g.amount for g in glows if g.kind != "ambient"] + [r.area * min(1.0, r.strength * 4) for r in rays]
+        if maps or glows:
+            self._set_light(np.maximum.reduce(maps or [glows[0].area]))
+
+    def lights_from(self, glows: list, rays: list, flashes: list):
+        """The light the particles are in: steady lights (glows, light rays) give a colour per place, lightning a
+        flash map with its level per frame. Used by light_tint and flash."""
+        steady = [(g.area * g.amount, g.color) for g in glows if g.kind != "ambient"] + \
+                 [(r.area * min(1.0, r.strength * 4), r.color) for r in rays]
+        w = np.zeros((self.h, self.w), np.float32)
+        c = np.zeros((self.h, self.w, 3), np.float32)
+        for m, col in steady:
+            w += m
+            c += m[..., None] * np.asarray(col, np.float32)
+        self.lights = {"w": np.clip(w / max(float(w.max()), 1e-6), 0, 1) if steady else w, "c": c / (w[..., None] + 1e-6),
+                       "flashes": [(x.area.astype(np.float32), np.asarray(x.color, np.float32), x.curve) for x in flashes]}
+
+    def _lit_layer(self, reg, layer, box, f):
+        """Blend like blend_into, with a colour per place (pulled towards the light there) and the flash on top."""
+        bx0, by0, bx1, by1 = box
+        L = self.lights
+        tint, boost = float(self.p.get("light_tint", 0.0)), float(self.p.get("flash", 0.0))
+        w = L["w"][by0:by1, bx0:bx1, None] * tint
+        col = self.color * (1 - w) + L["c"][by0:by1, bx0:bx1] * w
+        for area, fc, curve in L["flashes"]:
+            lv = float(curve[f % self.T])
+            if lv > 1e-3 and boost > 0:
+                a = area[by0:by1, bx0:bx1] * lv
+                col = col + (fc - col) * np.clip(a, 0, 1)[..., None] * min(1.0, tint + 0.5)
+                layer = layer * (1 + boost * a)
+        return reg * (1 - layer[..., None] * 0.15) + layer[..., None] * col
 
     def positions(self, f):
         ph = f / self.T
@@ -338,7 +374,10 @@ class Particles(Effect):
             blur = ((2 - g) * float(self.p.get("depth_blur", 1.2)) + 0.6) * self.ref
             layer = cv2.GaussianBlur(layer, (0, 0), blur)[by0 - ey0:by1 - ey0, bx0 - ex0:bx1 - ex0]
             layer *= m
-            reg = blend_into(reg, layer, self.color)  # light occlusion + add
+            if self.lights is not None:
+                reg = self._lit_layer(reg, layer, box, f)
+            else:
+                reg = blend_into(reg, layer, self.color)  # light occlusion + add
         out[by0:by1, bx0:bx1] = reg
         return out
 
@@ -2120,6 +2159,9 @@ class Lightning(Effect):
                        "description": "At least this many quick flickers per flash (2-3 = a double or triple flicker)"},
         "glint": {"type": "number", "default": 0.0, "min": 0, "max": 2,
                   "description": "Short highlight on the window drops and glass during a flash (0 = off)"},
+        "room_shape": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                       "description": "With spill: the flash lights the surfaces that face the window more and those "
+                                      "turned away less (needs a depth map; 0 = even)"},
     }
     NOT_SUPPORTED = ["visible lightning bolts", "shadows cast by the flash", "random flashes outside the schedule"]
     NEEDS_MASK = True
@@ -2148,6 +2190,10 @@ class Lightning(Effect):
             else:
                 room = cv2.GaussianBlur(self.mask.astype(np.float32), (0, 0), sigma)
             room /= room.max() + 1e-6
+            rs = float(p.get("room_shape", 0.0) or 0)
+            if rs > 0 and p.get("_depth") is not None:  # light from the window falls on what faces the window
+                room = room * ((1 - rs) + rs * facing_light(p["_depth"], self.mask.astype(np.float32), room))
+                room = np.clip(room, 0, 1)
             self.room = spill * room
             area = np.maximum(area, self.room)
         self.area = area

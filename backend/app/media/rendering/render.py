@@ -61,7 +61,7 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
         params["_abs_path"] = str((workspace / params["path"]).resolve())
     for key in ("spill_mask", "lit_by"):  # params that name another mask of the project
         name = params.get(key)
-        if isinstance(name, str) and name != "glow":
+        if isinstance(name, str) and name not in ("glow", "lights"):
             spec = (anim.get("masks") or {}).get(name)
             if spec is None:
                 raise ValueError(f"Effect '{e.get('id', e['type'])}': {key} '{name}' is not a mask of this project "
@@ -69,6 +69,8 @@ def _make_effect(e: dict, i: int, anim: dict, w, h, T, fps, workspace: Path, bas
             params["_mask_" + key] = build_mask(spec, w, h, workspace)
     if e["type"] == "glow" and float(params.get("shape", 0) or 0) > 0 and w == frame_w:  # not on pan strips
         params["_depth"] = read_depth(anim, w, h, workspace, f"Glow '{e.get('id', 'glow')}' with shape")
+    if e["type"] == "lightning" and float(params.get("room_shape", 0) or 0) > 0 and w == frame_w:
+        params["_depth"] = read_depth(anim, w, h, workspace, f"Lightning '{e.get('id', 'lightning')}' with room_shape")
     obj = EFFECTS[e["type"]](w, h, T, fps, params, mask, int(e.get("seed", i + 1)), base)
     obj.cfg = e  # QA reports and measures per effect
     if params.get("behind") is not None and w == frame_w:
@@ -134,8 +136,12 @@ def link_effects(effects: list):
                 raise ValueError(f"Glow '{o.cfg.get('id', 'glow')}' follows '{o.p['follows']}', which is not an enabled "
                                  f"footage overlay (video_overlay) in this project")
             o.follow(src)
-        elif t == "particles" and o.p.get("lit_by") == "glow":
-            o.light_from(glows)
+        elif t == "particles":
+            rays = [x for x in effects if x.cfg["type"] == "light_rays"]
+            if o.p.get("lit_by") in ("glow", "lights"):
+                o.light_from(glows, rays if o.p["lit_by"] == "lights" else [])
+            if float(o.p.get("light_tint", 0) or 0) > 0 or float(o.p.get("flash", 0) or 0) > 0:
+                o.lights_from(glows, rays, [x for x in effects if x.cfg["type"] == "lightning"])
 
 
 GRAIN_SIGMA = 1.4

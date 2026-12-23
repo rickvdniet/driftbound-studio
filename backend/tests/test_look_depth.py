@@ -400,3 +400,54 @@ def test_youtube_check_sees_fine_particles_disappear_at_a_low_bitrate(tmp_path):
     dust = next(i for i in found if i.get("effect") == "dust")
     assert dust["level"] in ("warn", "error") and "1440p" in dust["detail"] and "estimate" in dust["detail"]
     assert next(i for i in found if i.get("effect") == "shape")["level"] == "ok" and yt.sim_kbps(1440) > yt.sim_kbps(1080)
+
+
+def test_particles_take_the_light_they_are_in_and_lightning_follows_the_room(tmp_path):
+    base = np.full((H, W, 3), 0.08, np.float32)
+    fps, loop = 12, 20.0
+    n = int(fps * loop)
+    scene = {"events": {"lightning": {"per_loop": 2, "seed": 1, "distance": "close"}}, "loop_seconds": loop}
+    glow = {"type": "glow", "id": "fire", "mask": {"rect": [0.6, 0.5, 0.8, 0.9], "feather": 0}, "params": {"color": "#FF6000", "amount": 0.4, "radius": 0.08}}
+    flash = {"type": "lightning", "id": "storm", "mask": {"rect": [0.05, 0.1, 0.35, 0.6], "feather": 0}, "params": {"amount": 0.6}}
+    dust = {"type": "particles", "id": "dust", "mask": None, "seed": 3, "params": {"kind": "dust", "count": 900, "opacity": 0.9, "color": "#FFFFFF"}}
+    def frames(prm, at):
+        anim = {"effects": [glow, {**dust, "params": {**dust["params"], **prm}}, flash], "_scene": scene}
+        assert validate_animation(anim) == []
+        eff = rnd.build_effects(base, anim, W, H, n, fps, tmp_path)
+        no_dust = [e for e in eff if e.cfg["id"] != "dust"]
+        return (rnd.compose_frame(base, eff, at, n, anim).astype(float) - rnd.compose_frame(base, no_dust, at, n, anim).astype(float)), eff
+    from app.media import events as ev
+    t_flash = ev.get(scene, "lightning", loop)[1][0]["t"]
+    calm, at = int((t_flash - 2) * fps) % n, int(round((t_flash + 0.05) * fps)) % n
+    plain, _ = frames({}, calm)
+    tinted, _ = frames({"light_tint": 1.0}, calm)
+    near = (slice(int(0.5 * H), int(0.9 * H)), slice(int(0.6 * W), int(0.8 * W)))  # at the fire
+    far = (slice(int(0.7 * H), int(0.95 * H)), slice(int(0.02 * W), int(0.12 * W)))  # away from every light
+    warm = lambda d, where: d[where][..., 2].sum() / max(d[where][..., 0].sum(), 1e-6)  # red over blue (BGR)
+    assert warm(tinted, near) > 1.5 * warm(plain, near)  # dust at the fire turns the colour of the fire
+    assert np.abs(tinted[far] - plain[far]).max() <= 1   # and keeps its own colour where no light falls
+    win = (slice(int(0.1 * H), int(0.6 * H)), slice(int(0.05 * W), int(0.35 * W)))
+    assert frames({"flash": 2.0}, at)[0][win].sum() > 1.3 * frames({}, at)[0][win].sum()  # lit up in the flash
+    assert np.array_equal(frames({"flash": 2.0}, calm)[0], plain)  # and nothing outside it
+    a, eff = frames({"light_tint": 0.7, "flash": 1.0}, 0)
+    anim = {"effects": [e.cfg for e in eff], "_scene": scene}
+    assert np.array_equal(rnd.compose_frame(base, eff, 0, n, anim), rnd.compose_frame(base, eff, n, n, anim))
+    # lit_by "lights": the glows and the light rays together
+    rays = {"type": "light_rays", "id": "moon", "mask": {"rect": [0.05, 0.1, 0.35, 0.6], "feather": 0}, "params": {"angle": 60, "strength": 0.25}}
+    anim = {"effects": [glow, rays, {**dust, "params": {**dust["params"], "lit_by": "lights", "lit_min": 0.0}}]}
+    assert validate_animation(anim) == []
+    lit = next(e for e in rnd.build_effects(base, anim, W, H, n, fps, tmp_path) if e.cfg["id"] == "dust").lit
+    only_glow = next(e for e in rnd.build_effects(base, {"effects": [glow, rays, {**dust, "params": {**dust["params"], "lit_by": "glow", "lit_min": 0.0}}]},
+                                                  W, H, n, fps, tmp_path) if e.cfg["id"] == "dust").lit
+    below_window = (slice(int(0.65 * H), int(0.8 * H)), slice(int(0.3 * W), int(0.45 * W)))
+    assert lit[below_window].mean() > only_glow[below_window].mean() + 0.02
+    # lightning room light follows the room's shape when asked (needs a depth map)
+    depth = np.zeros((90, 160), np.uint16)
+    depth[:, 80:] = np.linspace(0, 65535, 80).astype(np.uint16)[None, :]  # a wall that turns towards the viewer on the right
+    cv2.imwrite(str(tmp_path / "d.png"), depth)
+    spill = {**flash, "params": {"amount": 0.6, "spill": 0.8, "spill_radius": 0.5}}
+    def room(prm):
+        anim = {"effects": [{**spill, "params": {**spill["params"], **prm}}], "_scene": scene, "depth": "d.png"}
+        assert validate_animation(anim) == []
+        return rnd.build_effects(base, anim, W, H, n, fps, tmp_path)[0].room
+    assert not np.allclose(room({"room_shape": 0.8}), room({})) and np.array_equal(room({"room_shape": 0}), room({}))
