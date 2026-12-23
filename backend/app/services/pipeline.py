@@ -948,6 +948,68 @@ def job_effect_clip(ctx, project_id: str, payload: dict):
     return {"asset_id": a.id, "effect": eff["id"]}
 
 
+def job_youtube_check(ctx, project_id: str, payload: dict):
+    """A few seconds of the current settings at output resolution, re-encoded like YouTube would (an estimate),
+    with what is left of each effect measured. Stored as data.youtube_check; changes no state or approvals."""
+    from app.media.animation.masks import build_mask
+    from app.quality import youtube_check as yt
+    seconds = min(10.0, max(2.0, float(payload.get("seconds", 6))))
+    with session() as db:
+        p = db.get(Project, project_id)
+        img, r, anim, h = _image_path(db, p), p.data["render"], anim_cfg(p), sm.preview_hash(p)
+        workers = None
+        rs = settings_store.get(db, "render")
+    W, H, fps, loop_s = int(r["width"]), int(r["height"]), int(r["fps"]), float(r["loop_seconds"])
+    T = int(round(loop_s * fps))
+    n = min(T, int(seconds * fps))
+    f0 = max(0, min(int(float(payload.get("start", 0)) * fps), T - n))
+    d = wsp.project_dir(project_id) / "quality"
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    src, sim, out = d / f"yt_src_{stamp}.mp4", d / f"yt_sim_{stamp}.webm", d / f"youtube_check_{stamp}.mp4"
+    try:
+        frames = rnd.iter_frames_parallel(img, anim, W, H, fps, loop_s, wsp.ws(), rnd.auto_workers(W, H, rs.get("workers") or workers),
+                                          n_frames=n, start=f0)
+        rnd.encode_frames(frames, src, w=W, h=H, fps=fps, total=n, encoder="libx264", crf=8, preset="veryfast",
+                          progress=lambda f, m: ctx.progress(f * 0.6, m))
+        ctx.progress(0.62, "re-encoding like YouTube (estimate)")
+        info = yt.encode_like_youtube(src, sim, H, fps)
+        if sim.suffix == ".webm" and info["codec"] != "VP9":
+            sim = sim.with_suffix(".mp4") if sim.with_suffix(".mp4").exists() else sim
+        ctx.progress(0.85, "measuring what is left")
+        regions, kinds = {}, {}
+        for e in anim.get("effects", []):
+            spec = (anim.get("masks") or {}).get(e.get("mask")) if isinstance(e.get("mask"), str) else None
+            if e.get("enabled", True) and e.get("id") and not e.get("attach_to") and (spec or e.get("mask") is None):
+                regions[e["id"]] = build_mask(spec, W // 4, H // 4, wsp.ws()) if spec else np.ones((H // 4, W // 4), np.float32)
+                kinds[e["id"]] = e["type"]
+        m = yt.measure(src, sim, regions)
+        found = yt.items(m, info, H, kinds)
+        worst = min((k for k in regions if m["kept"].get(k) is not None), key=lambda k: m["kept"][k], default=None)
+        cw, ch = min(W, 960) // 2 * 2, min(H, 720) // 2 * 2
+        cx, cy = W // 2, H // 2
+        if worst:
+            ys, xs = np.nonzero(regions[worst] > 0.3)
+            if len(xs):
+                cx, cy = int(xs.mean() * 4), int(ys.mean() * 4)
+        box = (max(0, min(W - cw, cx - cw // 2)), max(0, min(H - ch, cy - ch // 2)), cw, ch)
+        yt.side_by_side(src, sim, out, box, fps, f"like YouTube ({info['codec'].split(' ')[0]}, ~{info['kbps'] / 1000:.1f} Mbit/s, estimate)")
+    finally:
+        for tmp in (src, sim, sim.with_suffix(".webm")):
+            tmp.unlink(missing_ok=True)
+    res = {"built_at": datetime.now(timezone.utc).isoformat(), "preview_hash": h, "height": H, "seconds": n / fps,
+           "start_s": f0 / fps, **info, "kept": m["kept"], "flat_before": m["flat_before"], "flat_after": m["flat_after"],
+           "items": found, "shown": worst, "kind": "heuristic"}
+    with session() as db:
+        for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "youtube_check")):
+            _try_delete_file(old.path)
+            db.delete(old)
+        a = wsp.register(db, out, kind="youtube_check", project_id=project_id, provider="driftbound", duration_s=n / fps,
+                         width=2 * box[2] + 4, height=box[3])
+        _set(db.get(Project, project_id), youtube_check=res)
+    return {"asset_id": a.id, "kept": m["kept"]}
+
+
 def job_qa_check(ctx, project_id: str, payload: dict):
     """The visual checks and the picture-sound sync on the current settings, on frames computed in memory: no
     master is built. Finds a loop jump, an invisible or leaking effect or a missing mask before the long build.
@@ -1093,5 +1155,5 @@ def job_inpaint_image(ctx, project_id: str, payload: dict):
 
 TASKS = {"generate_images": job_generate_images, "build_preview": job_build_preview,
          "inpaint_image": job_inpaint_image, "make_depth": job_make_depth,
-         "quick_preview": job_quick_preview, "qa_check": job_qa_check, "effect_clip": job_effect_clip, "upscale_image": job_upscale_image,
+         "quick_preview": job_quick_preview, "qa_check": job_qa_check, "effect_clip": job_effect_clip, "youtube_check": job_youtube_check, "upscale_image": job_upscale_image,
          "render_final": job_render_final, "upload_private": job_upload_private}

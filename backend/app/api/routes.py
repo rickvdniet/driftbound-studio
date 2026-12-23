@@ -821,6 +821,16 @@ def effect_clip(pid: str, body: dict, db: Session = DB):
     return _job(db, "effect_clip", pid, {"effect": body["effect"], "start": float(body.get("start") or 0), "seconds": 5})
 
 
+@api.post("/projects/{pid}/youtube-check")
+def youtube_check(pid: str, body: dict | None = None, db: Session = DB):
+    """6 s of the current settings re-encoded at a YouTube-like bitrate (an estimate), with what is left of each
+    effect measured and a side-by-side clip. Changes no state or approvals."""
+    p = project_or_404(db, pid)
+    if not p.data.get("approved_image_asset_id"):
+        raise HTTPException(400, "Approve an image first")
+    return _job(db, "youtube_check", pid, {"start": float((body or {}).get("start") or 0), "seconds": 6})
+
+
 @api.post("/projects/{pid}/qa-check")
 def qa_check(pid: str, db: Session = DB):
     """Run the visual checks on the current settings without building anything. Changes no state or approvals."""

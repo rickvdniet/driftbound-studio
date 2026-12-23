@@ -369,3 +369,34 @@ def test_living_detail_rests_between_moments_and_skips_some_loop_variations(tmp_
     g = build("curtain", wind, wind="gust")[1][0]
     peak = float(np.argmax(gust_for(wind, loop)(np.arange(n) / fps))) / fps
     assert g.starts[0] <= peak <= g.starts[0] + g.dur or g.starts[0] in (0.0, loop - g.dur)
+
+
+def test_youtube_check_sees_fine_particles_disappear_at_a_low_bitrate(tmp_path):
+    from app.media.rendering import ffmpeg as ff
+    from app.quality import youtube_check as yt
+    w, h, fps, n = 640, 360, 12, 36
+    rng = np.random.default_rng(1)
+    bg = np.clip(cv2.GaussianBlur(rng.uniform(10, 60, (h, w)).astype(np.float32), (0, 0), 30) + np.linspace(0, 25, w)[None, :], 0, 255)
+    px, py = rng.uniform(0, w // 2, 250), rng.uniform(0, h, 250)
+    wr = cv2.VideoWriter(str(tmp_path / "raw.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for f in range(n):
+        fr = bg.copy()
+        for x, y in zip(px, (py + f * 6) % h):
+            fr[int(y), int(x)] += 35  # left half: faint one-pixel dust
+        cv2.circle(fr, (int(w * 0.75 + 30 * np.sin(f / 6)), h // 2), 30, 120, -1, cv2.LINE_AA)  # right half: a big slow shape
+        wr.write(cv2.cvtColor(np.clip(fr, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR))
+    wr.release()
+    src = tmp_path / "src.mp4"
+    ff.run(["-y", "-i", str(tmp_path / "raw.mp4"), "-c:v", "libx264", "-crf", "4", "-pix_fmt", "yuv420p", str(src)])
+    left = np.zeros((h, w), np.float32)
+    left[:, :w // 2] = 1
+    info = {"codec": "x", "kbps": 60}
+    ff.run(["-y", "-i", str(src), "-c:v", "libx264", "-b:v", "60k", "-pix_fmt", "yuv420p", str(tmp_path / "low.mp4")])
+    ff.run(["-y", "-i", str(src), "-c:v", "libx264", "-b:v", "4000k", "-pix_fmt", "yuv420p", str(tmp_path / "high.mp4")])
+    lo = yt.measure(src, tmp_path / "low.mp4", {"dust": left, "shape": 1 - left})
+    hi = yt.measure(src, tmp_path / "high.mp4", {"dust": left, "shape": 1 - left})
+    assert hi["kept"]["dust"] > lo["kept"]["dust"] + 0.25 and lo["kept"]["shape"] > 0.8 and lo["kept"]["dust"] < 0.58, (lo, hi)
+    found = yt.items(lo, info, 1080, {"dust": "particles", "shape": "glow"})
+    dust = next(i for i in found if i.get("effect") == "dust")
+    assert dust["level"] in ("warn", "error") and "1440p" in dust["detail"] and "estimate" in dust["detail"]
+    assert next(i for i in found if i.get("effect") == "shape")["level"] == "ok" and yt.sim_kbps(1440) > yt.sim_kbps(1080)

@@ -97,7 +97,7 @@ def main(argv: list[str]) -> int:
             ids[x.id] = n.id
         data = _rewrite(copy.deepcopy(src.data), old_rel, new_rel, old_abs, new_abs, ids)
         for k in ("preview_hash", "preview_built_at", "preview_render", "loop_check", "qa_auto", "audio_check",
-                  "final_qa", "creative_qa", "upload", "publication", "qa_check"):
+                  "final_qa", "creative_qa", "upload", "publication", "qa_check", "youtube_check"):
             data.pop(k, None)
         p.data = data
         img = data.get("approved_image_asset_id")

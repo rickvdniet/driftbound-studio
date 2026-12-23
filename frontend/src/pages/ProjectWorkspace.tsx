@@ -737,6 +737,8 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
       <ReviewPromptButton pid={p.id} />
       <Btn title="Runs the automatic checks (loop point, visible effects, masks, picture and sound together) on the current settings in a minute or two, without building a preview. Changes nothing."
         onClick={() => api.post(`/projects/${p.id}/qa-check`).then(reload)}>Check now (no build)</Btn>
+      <Btn title="Renders 6 s at full resolution and re-encodes it at about the bitrate YouTube uses for this resolution (an estimate). Shows what is left of rain, dust and dark gradients, side by side. A few minutes; changes nothing."
+        onClick={() => api.post(`/projects/${p.id}/youtube-check`).then(reload)}>YouTube check</Btn>
       <Btn title="10 s at half resolution in about a minute: check effects and sound before the full build"
         onClick={() => api.post(`/projects/${p.id}/quick-preview`).then(reload)}>Quick check (10 s)</Btn>
       <Btn title="One whole loop at half resolution with every effect and the sound: good enough to judge the look; not approvable"
@@ -765,6 +767,17 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
         ? <div><div className="mt-3 text-xs text-atmo">Check without build · {new Date(p.data.qa_check.built_at).toLocaleString()} · same checks the preview build runs on the picture; the sound levels are only checked in a build</div>
             <QaTable qa={p.data.qa_check} /></div>
         : <p className="mt-3 text-xs text-white/50">The last "Check now" was for other settings. Run it again.</p>)}
+      {p.data.youtube_check && (() => { const y = p.data.youtube_check; const clip = p.assets.filter((a: any) => a.kind === "youtube_check").at(-1);
+        const icon: Record<string, string> = { ok: "✓", warn: "!", error: "✗" }; const color: Record<string, string> = { ok: "text-emerald-300", warn: "text-amber-200", error: "text-rose-300" };
+        return <div className="mt-4 rounded-md border border-white/10 p-3 text-xs" aria-label="YouTube check">
+          <div className="mb-1 flex flex-wrap items-center gap-2 text-sm font-medium">After YouTube's compression <Badge tone="info">estimate</Badge>
+            <span className="text-xs font-normal text-white/50">{y.seconds} s from {y.start_s}s at {y.height}p, re-encoded as {y.codec} at about {(y.kbps / 1000).toFixed(1)} Mbit/s · {new Date(y.built_at).toLocaleString()}
+              {y.preview_hash !== p.data.preview_hash && p.data.preview_hash ? " · for other settings than the built preview" : ""}</span></div>
+          <ul>{y.items.map((i: any, k: number) => <li key={k} className={color[i.level]}>{icon[i.level]} {i.check}{i.detail && <span className="text-white/50">: {i.detail}</span>}</li>)}</ul>
+          {clip && <div className="mt-2"><div className="mb-1 text-white/50">Left: the Studio's picture. Right: after the simulated compression. Real pixels, not scaled{y.shown ? `, around "${y.shown}"` : ""}. Watch it full screen.</div>
+            <video key={clip.id} controls loop muted className="max-w-full rounded" src={file(clip.path, clip.id)} /></div>}
+          <div className="mt-1 text-white/40">The bitrate is a rough estimate of what YouTube serves, not its real encoder. The measurements are real for this simulation. Use it as a warning light.</div>
+        </div>; })()}
       {qaCurrent && <div>{p.data.qa_check && p.qa_check_current && <div className="mt-3 text-xs text-atmo">Checks of the built preview</div>}<QaTable qa={qa} /></div>}
     </Card>
   );

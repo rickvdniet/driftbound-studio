@@ -152,6 +152,14 @@ schedule, also the way to give it a sound). With loop variations it is in the fi
 (default 0.5) of the others, so it does not come back every loop; this needs scene wind or an event schedule,
 because only then the loops differ. Not for candles or fires: real flame footage already moves by itself.
 
+**YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
+most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
+YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark
+picture went flat, and a side-by-side clip in real pixels. Under 60% left is a warning, under 35% a problem:
+make the particles larger or brighter, or render at 1440p, which gets roughly 2.5 times the bitrate. The bitrates
+are rough estimates (2.3 Mbit/s at 1080p, 6 at 1440p, 12 at 4K), not YouTube's published numbers, and the encoder
+is not YouTube's. The check changes nothing.
+
 **Before/after and close-ups.** Under the frame preview in section 3, "compare with" shows the same frame without
 one effect (or without all) behind a divider you can drag. "5 s close-up" on an effect renders five seconds of that
 effect's area at full output resolution, with every effect on and no sound, starting at the frame preview's time:
