@@ -488,3 +488,48 @@ def test_the_night_moves_on_late_and_outside_sounds_are_duller():
     a = np.concatenate(list(stream({**cfg, "_total_s": 8 * 3600}, 3, sr)))
     b = np.concatenate(list(stream({"layers": [spec], "seed": 1, "fade_in_s": 0, "fade_out_s": 0}, 3, sr)))
     assert np.array_equal(a, b)
+
+
+def test_weather_differs_between_loop_variations_and_joins_stay_continuous(tmp_path):
+    from app.media import events as ev
+    from app.media.mixing.mixer import Channel
+    loop, fps = 20.0, 12
+    n = int(loop * fps)
+    scene = {"variations": 3, "weather": {"low": 0.3, "seed": 4, "change_s": 6}, "loop_seconds": loop}
+    ev.validate(scene, loop)
+    with pytest.raises(ValueError, match="at least 2 loop variations"):
+        ev.validate({"weather": {"low": 0.3}}, loop)
+    lv = ev.weather_levels(scene)
+    assert lv[0] == 1.0 and len(lv) == 3 and all(0.3 <= x < 1 for x in lv[1:]) and ev.weather_levels({"variations": 3}) is None
+    t = np.arange(0, 3 * loop, 1 / fps)
+    w = ev.weather_at(scene, t, loop)
+    assert np.abs(np.diff(np.concatenate([w, w[:1]]))).max() < 0.02  # no jump anywhere, also not from the last loop to the first
+    assert np.allclose(ev.weather_at(scene, t + 3 * loop, loop), w) and np.allclose(w[: int((loop - 6) * fps)], 1.0)
+    base = np.full((H, W, 3), 0.1, np.float32)
+    rain = {"type": "particles", "id": "rain", "mask": None, "seed": 2, "params": {"kind": "rain", "count": 600, "opacity": 0.9}}
+    def lit(prm, v, f, sc=scene):
+        anim = ev.for_variant({"effects": [{**rain, "params": {**rain["params"], **prm}}], "_scene": sc}, v)
+        assert validate_animation(anim) == []
+        eff = rnd.build_effects(base, anim, W, H, n, fps, tmp_path)
+        return rnd.compose_frame(base, eff, f, n, anim).astype(float) - rnd.compose_frame(base, [], f, n, anim).astype(float)
+    low = int(np.argmin(lv))
+    assert lit({"weather": 1.0}, low, 5).sum() < 0.8 * lit({}, low, 5).sum()     # lighter rain in that loop
+    assert np.array_equal(lit({"weather": 1.0}, 0, 5), lit({}, 0, 5))            # the first loop is the configured rain
+    assert np.array_equal(lit({}, low, 5), lit({}, low, 5, {"variations": 3, "loop_seconds": loop, "events": {}}))  # off: untouched
+    # the last frame of a loop already shows the next loop's weather: the join is as smooth as any other frame step
+    eff_a = rnd.build_effects(base, ev.for_variant({"effects": [{**rain, "params": {**rain["params"], "weather": 1.0}}], "_scene": scene}, low), W, H, n, fps, tmp_path)[0]
+    eff_b = rnd.build_effects(base, ev.for_variant({"effects": [{**rain, "params": {**rain["params"], "weather": 1.0}}], "_scene": scene}, (low + 1) % 3), W, H, n, fps, tmp_path)[0]
+    assert abs(eff_a.shown[-1] - eff_b.shown[0]) < 0.01 and abs(eff_a.shown[0] - lv[low]) < 1e-9
+    # the sound follows the same curve
+    sr = 4000
+    spec = {"id": "r", "type": "noise", "gain_db": -12, "seed": 2, "variation_db": 0}
+    def level(extra, at_s):
+        c = Channel({**spec, **extra}, sr, 1, scene=scene)
+        for _ in range(int(at_s)):
+            c.render(sr)
+        return float(np.sqrt((c.render(sr) ** 2).mean()))
+    quiet, full = level({"weather": 1.0}, low * loop + 3), level({}, low * loop + 3)
+    assert abs(quiet / full - lv[low]) < 0.05 and abs(level({"weather": 1.0}, 3) / level({}, 3) - 1) < 1e-6
+    assert level({"weather": 1.0}, low * loop + 3) == quiet  # seeded
+    c = Channel({**spec, "weather": 1.0}, sr, 1, scene={"loop_seconds": loop})
+    assert c.weather == 0.0  # no scene weather: nothing changes

@@ -304,10 +304,18 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
               {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
+              {e.type === "particles" && p.data?.scene?.weather && <label className="block text-xs" title="Fewer particles in the loops where the weather is lighter">
+                <input type="checkbox" aria-label={`${e.id} follows weather`} checked={(e.params?.weather ?? 0) > 0} onChange={(ev) => { const { weather: _, ...rest } = e.params ?? {}; setFx(i, { params: ev.target.checked ? { ...rest, weather: 1 } : rest }); }} /> follows the weather</label>}
               {e.type === "particles" && e.params?.wind ? <div className="text-xs text-white/50">
                 wind {e.params.wind > 0 ? "→ to the right" : "← to the left"}{p.data?.scene?.wind && e.params?.wind_source !== "own"
                   ? `; follows the scene wind (${(p.data.scene.wind.direction?.[0] ?? 1) >= 0 ? "→ right" : "← left"})` : ""}</div> : null}
             </div>))}
+          {(p.data?.scene?.variations ?? 1) >= 2 && <div className="mt-2 rounded border border-white/10 p-2 text-xs">
+            <label title="Each loop variation gets its own weather: the first loop is as you set it, the others are lighter, down to this share. Rain or snow with 'follows the weather' shows fewer particles in those loops, and sound layers with 'follows weather' get quieter with them. 1 = the same in every loop.">
+              Weather between the {p.data.scene.variations} loops: lightest loop <input aria-label="Weather lightest loop" type="range" min={0.2} max={1} step={0.05} key={`w${p.data.scene.weather?.low ?? 1}`} defaultValue={p.data.scene.weather?.low ?? 1}
+                onPointerUp={async (ev) => { const v = +(ev.target as HTMLInputElement).value; const { weather: _, ...rest } = p.data.scene;
+                  if (v === (p.data.scene.weather?.low ?? 1)) return;
+                  try { await api.put(`/projects/${p.id}/config`, { scene: v >= 1 ? rest : { ...rest, weather: { ...(p.data.scene.weather ?? { seed: 1 }), low: v } } }); reload(); } catch (e: any) { alert(String(e.message ?? e)); } }} /> {p.data.scene.weather?.low ?? "off"}</label></div>}
           <LookCamera p={p} reload={reload} refresh={() => setBust(Date.now())} />
           <FootageImport p={p} reload={reload} />
           <PanStripImport p={p} reload={reload} />
@@ -651,6 +659,8 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
               <td>{l.id}</td><td><Badge>{l.type === "sparse" ? "occasional sounds" : l.type}</Badge>
                 {(l.type === "thunder" || l.type === "fire") && <FollowsSelect p={p} layer={l} onChange={(link) => {
                   const { link: _, ...rest } = l.params ?? {}; setL(i, { params: link ? { ...rest, link } : rest }); }} />}
+                {p.data?.scene?.weather && l.type !== "sparse" && l.type !== "thunder" && <label className="block text-xs" title="Gets quieter in the loops where the weather is lighter, together with the picture">
+                  <input type="checkbox" aria-label={`${l.id} follows weather`} checked={(l.weather ?? 0) > 0} onChange={(e) => setL(i, { weather: e.target.checked ? 1 : 0 })} /> follows weather</label>}
                 {l.type === "sparse" && <div className="text-xs text-white/50">{(l.params?.samples ?? []).map((s: any) => s.name + (s.link ? ` (with ${s.link})` : "")).join(", ")}</div>}</td>
               <td><input aria-label={`${l.id} gain`} type="range" min={-48} max={0} step={1} defaultValue={l.gain_db} onMouseUp={(e) => setL(i, { gain_db: +(e.target as HTMLInputElement).value })} /> {l.gain_db}</td>
               <td><input aria-label={`${l.id} pan`} type="range" min={-1} max={1} step={0.1} defaultValue={l.pan ?? 0} onMouseUp={(e) => setL(i, { pan: +(e.target as HTMLInputElement).value })} /></td>

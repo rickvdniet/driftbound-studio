@@ -62,7 +62,7 @@ def gust_for(scene: dict | None, loop_s: float) -> GustSignal | None:
 def scene_uses_links(scene: dict | None) -> bool:
     """True when the scene drives effects and sound together (wind and/or linked event schedules)."""
     from app.media.events import scene_events
-    return bool(scene_wind(scene) or scene_events(scene))
+    return bool(scene_wind(scene) or scene_events(scene) or (scene or {}).get("weather"))
 
 
 def with_scene(cfg: dict, data: dict) -> dict:

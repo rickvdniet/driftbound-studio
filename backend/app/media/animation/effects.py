@@ -189,6 +189,8 @@ class Particles(Effect):
                                                    "or \"lights\" for the glows and the light rays together"},
         "light_tint": {"type": "number", "default": 0.0, "min": 0, "max": 1,
                        "description": "Particles take the colour of the light they are in (fire glow, light rays, a flash); 0 = own colour"},
+        "weather": {"type": "number", "default": 0.0, "min": 0, "max": 1,
+                    "description": "Follows scene.weather: fewer particles in the loops where the weather is lighter (0 = always the same)"},
         "flash": {"type": "number", "default": 0.0, "min": 0, "max": 4,
                   "description": "Particles light up during a lightning flash, where the flash reaches (0 = off; 1 = twice as bright)"},
         "lit_min": {"type": "number", "default": 0.15, "min": 0, "max": 1,
@@ -204,6 +206,14 @@ class Particles(Effect):
         if self.p.get("_mask_lit_by") is not None:
             self._set_light(cv2.GaussianBlur(self.p["_mask_lit_by"].astype(np.float32), (0, 0), max(1.0, 0.01 * self.frame_w)))
         self.streak = max(0.0, float(self.p.get("streak", 0.0))) if self.p.get("kind", "snow") != "rain" else 0.0
+        self.shown = None  # with weather: the share of particles shown per frame, and each particle's place in line
+        amt, scene = float(self.p.get("weather", 0) or 0), self.p.get("_scene")
+        from app.media import events as ev
+        if amt > 0 and ev.weather_levels(scene):
+            loop_s = self.T / self.fps
+            t = int((scene or {}).get("_variant") or 0) * loop_s + np.arange(self.T) / self.fps
+            self.shown = 1 - amt * (1 - ev.weather_at(scene, t, loop_s))
+            self.rank = np.random.default_rng([self.seed, 4242]).uniform(0, 1, int(self.p.get("count", 400)))
         self.tail_pad = 0.0  # off-frame room for tails, so a tail never vanishes while still in view
         self._layout()
         if self.streak > 0:
@@ -353,6 +363,8 @@ class Particles(Effect):
                 continue
             layer = np.zeros((ey1 - ey0, ex1 - ex0), np.float32)
             a = self.alpha[sel] * self.intensity
+            if self.shown is not None:  # lighter weather: the last in line fade out
+                a = a * np.clip((self.shown[f % self.T] - self.rank[sel]) / 0.08 + 1, 0, 1)
             if self.lit is not None:  # dust only sparkles where light falls on it
                 a = a * self.lit[np.clip(y[sel].astype(int), 0, self.h - 1), np.clip(x[sel].astype(int), 0, self.w - 1)]
             if self.kind == "embers":

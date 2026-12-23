@@ -270,6 +270,9 @@ class Channel:
         else:
             self.night_db = 0.0
         # Heard through a window: the highs are held back, the lows come through (0 = in the room, 1 = well outside)
+        # Follows scene.weather (same curve as the picture: lighter rain in the loops where you see less of it)
+        self.weather = float(np.clip(spec.get("weather", 0.0) or 0.0, 0, 1)) if scene and scene.get("weather") else 0.0
+        self.scene = scene
         self.outside = float(np.clip(spec.get("outside", 0.0) or 0.0, 0, 1))
         self.glass = Filter(sos("lowpass", 900, sr, order=1)) if self.outside else None
 
@@ -291,6 +294,10 @@ class Channel:
         g = self.gain * 10 ** (self.var_db * self.var(n) / 20)
         if self.arc_db:
             g = g * 10 ** (-self.arc_db * self.arc(self.pos + np.arange(n, dtype=np.float64)) / 20)
+        if self.weather:
+            from app.media.events import weather_at
+            t = (self.pos + np.arange(n, dtype=np.float64)) / self.sr
+            g = g * (1 - self.weather * (1 - weather_at(self.scene, t, float(self.scene.get("loop_seconds") or 60))))
         if self.night_db and self.pos + n > self.night[0]:  # before that moment: untouched, bit for bit
             g = g * self.night_gain(self.pos + np.arange(n, dtype=np.float64))
         self.pos += n

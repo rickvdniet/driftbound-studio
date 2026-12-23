@@ -174,6 +174,13 @@ licensed recording and one-off sound you imported before, each file once, with l
 project" copies the file and its licence record and adds it as a looping layer or to the occasional sounds. A real
 recording of a fire or of rain sounds better than the built-in one: import a good one once and reuse it.
 
+**Weather that differs from loop to loop.** With loop variations (`scene.variations` 2 or more), set
+`scene.weather = {"low": 0.4}` (section 3, "Weather between the loops"). The first loop is the weather as you set
+it; every other loop gets its own lighter level, down to `low`. Tick "follows the weather" on the rain or snow
+(fewer drops in the lighter loops) and "follows weather" on the rain sound (quieter in the same loops). The change
+happens in the last 12 seconds of a loop (`change_s`), so every join stays smooth. The picture repeats after all
+variations; for a change over the whole night use "Later in the night" and the daylight change below.
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark

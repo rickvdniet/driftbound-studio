@@ -59,6 +59,33 @@ def variations(scene: dict | None) -> int:
     return max(1, min(MAX_VARIATIONS, int((scene or {}).get("variations") or 1)))
 
 
+def weather_levels(scene: dict | None) -> list[float] | None:
+    """scene.weather = {"low": 0.4, "seed": 1, "change_s": 12}: how heavy the weather is in each loop variation,
+    1 = as configured. Variation 0 is always 1 (the preview starts with the heaviest state), the others are
+    seeded between low and 1. None when the scene has no weather."""
+    w = (scene or {}).get("weather")
+    if not w:
+        return None
+    low = float(np.clip(w.get("low", 0.4), 0.0, 1.0))
+    rng = np.random.default_rng([int(w.get("seed", 1)), 5519])
+    return [1.0] + [float(low + (1 - low) * x) for x in rng.uniform(0, 0.8, variations(scene) - 1)]
+
+
+def weather_at(scene: dict | None, t, loop_s: float):
+    """Weather level at time t (s, any length: it repeats with the whole cycle of loop variations). Inside a
+    variation the level is steady; in its last change_s seconds it moves to the level of the next one, so every
+    join between two loops is continuous."""
+    lv = weather_levels(scene)
+    t = np.asarray(t, np.float64)
+    if lv is None:
+        return np.ones_like(t)
+    lv = np.asarray(lv)
+    ramp = min(float(scene["weather"].get("change_s", 12.0)), 0.5 * loop_s)
+    v = np.floor(t / loop_s).astype(int) % len(lv)
+    u = np.clip((t % loop_s - (loop_s - ramp)) / max(ramp, 1e-6), 0, 1)
+    return lv[v] + (lv[(v + 1) % len(lv)] - lv[v]) * (u * u * (3 - 2 * u))
+
+
 def for_variant(cfg: dict, variant: int) -> dict:
     """Animation config whose effects draw loop variation `variant` (0 = the config as it is)."""
     if not variant or not cfg.get("_scene"):
@@ -190,8 +217,14 @@ def validate(scene: dict | None, loop_s: float):
     if nv is not None and (isinstance(nv, bool) or not isinstance(nv, int) or not 1 <= nv <= MAX_VARIATIONS):
         raise ValueError(f"scene.variations must be a whole number from 1 to {MAX_VARIATIONS} (got {nv!r})")
     evs = (scene or {}).get("events")
-    if (nv or 1) > 1 and not evs:
-        raise ValueError("Loop variations only change linked events (lightning, crackles): add one first, or set variations to 1")
+    wt = (scene or {}).get("weather")
+    if wt is not None:
+        if not isinstance(wt, dict) or set(wt) - {"low", "seed", "change_s"}:
+            raise ValueError("scene.weather must be an object with: low (0-1), seed, change_s")
+        if wt and (nv or 1) < 2:
+            raise ValueError("Changing weather needs at least 2 loop variations (scene.variations): the weather differs from loop to loop")
+    if (nv or 1) > 1 and not evs and not wt:
+        raise ValueError("Loop variations only change linked events (lightning, crackles) and the weather: add one first, or set variations to 1")
     if evs is None:
         return
     if not isinstance(evs, dict):
