@@ -159,6 +159,21 @@ light they are in (dust near the fire turns warm, in the light rays cool). `"lit
 the glows and the light rays fall, not only the glows. On `lightning` with `spill`: `"room_shape": 0.6` makes the
 flash light the surfaces that face the window more than those turned away (needs the depth map).
 
+**A night that moves on (sound table, "Later in the night dB").** The picture loops, the sound does not have to.
+Give a layer a negative value and it goes down by that much once over the whole video and stays there: thunder
+-30 (the storm passes), rain -6 (it thins out), fire -5 (it settles), taps -12. The change runs from 30% to 80% of
+the video (`night_from`, `night_until` in the layer) and never starts in the first 15 minutes, so the preview and
+the start of the final stay the same. It only ever gets quieter, so the measured loudness is never exceeded.
+
+**Heard through the window (sound table, "Outside").** 0.6-0.8 on rain, wind and thunder outside holds back their
+highs, as glass does, while the fire and the taps on the pane stay clear. 0 is unchanged. Together with "in room"
+switched off for those layers the room sounds like a room.
+
+**Sound library.** Under the import fields in section 4, "Reuse a recording from another project" lists every
+licensed recording and one-off sound you imported before, each file once, with licence and length. "Add to this
+project" copies the file and its licence record and adds it as a looping layer or to the occasional sounds. A real
+recording of a fire or of rain sounds better than the built-in one: import a good one once and reuse it.
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark

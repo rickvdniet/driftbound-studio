@@ -783,6 +783,72 @@ async def import_sample(pid: str, file: UploadFile = File(...), license: str = F
     return {"asset": ser(a), "evaluation": ev, "layer_id": lid}
 
 
+@api.get("/library/sounds")
+def sound_library(exclude_project: str | None = None, db: Session = DB):
+    """Every licensed recording and one-off sound already imported in any project, each file once, with its
+    licence record: to reuse in another project without importing and describing it again."""
+    seen, out = set(), []
+    for a in db.scalars(select(Asset).where(Asset.kind == "audio_licensed").order_by(Asset.id.desc())):
+        if a.project_id == exclude_project or a.sha256 in seen:
+            continue
+        try:
+            if not wsp.resolve(a.path).exists():
+                continue
+        except ValueError:
+            continue
+        seen.add(a.sha256)
+        lic = a.license or {}
+        out.append({"asset_id": a.id, "project_id": a.project_id, "file": a.path.rsplit("/", 1)[-1], "one_off": a.role == "sample",
+                    "duration_s": a.duration_s, "license": lic.get("name"), "title": lic.get("title"), "creator": lic.get("creator"),
+                    "commercial_ok": a.commercial_ok, "issues": ((a.meta or {}).get("evaluation") or {}).get("issues", [])})
+    return out
+
+
+@api.post("/projects/{pid}/audio/use")
+def use_library_sound(pid: str, body: dict, db: Session = DB):
+    """Copy a recording from another project into this one, with its licence record, and add it to the soundscape:
+    a long recording as a looping layer, a one-off to the occasional sounds. The other project is only read."""
+    import shutil as sh
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "sounds are not added to it")
+    src = db.get(Asset, int(body.get("asset_id") or 0))
+    if src is None or src.kind != "audio_licensed":
+        raise HTTPException(404, "That recording is not in the library")
+    one_off = src.role == "sample"
+    out = wsp.project_dir(pid) / "audio" / ("samples" if one_off else "licensed") / src.path.rsplit("/", 1)[-1]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not out.exists():
+        sh.copy2(wsp.resolve(src.path), out)
+    a = wsp.register(db, out, kind="audio_licensed", project_id=pid, provider="licensed_import", duration_s=src.duration_s,
+                     role=src.role, license={**(src.license or {}), "copied_from_asset": src.id, "copied_from_project": src.project_id},
+                     commercial_ok=src.commercial_ok, meta={"evaluation": (src.meta or {}).get("evaluation")})
+    audio = dict(p.data["audio"])
+    layers = [dict(l) for l in audio.get("layers", [])]
+    if one_off:
+        lid = "occasional"
+        layer = next((l for l in layers if l["id"] == lid and l["type"] == "sparse"), None)
+        if layer is None:
+            layer = {"id": lid, "type": "sparse", "gain_db": -12, "seed": a.id, "params": {"per_hour": 12, "samples": []}}
+            layers.append(layer)
+        smp = {"path": str(out), "name": ((src.license or {}).get("title") or out.stem)[:40], "weight": 1.0, "asset_id": a.id}
+        layer["params"] = {**(layer.get("params") or {}), "samples": list((layer.get("params") or {}).get("samples", [])) + [smp]}
+    else:
+        lid, n = wsp.safe_filename(out.stem)[:30], 1
+        while any(l["id"] == lid for l in layers):
+            n += 1
+            lid = f"{wsp.safe_filename(out.stem)[:27]}_{n}"
+        layers.append({"id": lid, "type": "file", "gain_db": -12, "seed": a.id, "params": {"path": str(out), "crossfade_s": 3.0},
+                       "asset_id": a.id})
+    audio["layers"] = layers
+    from app.services import snapshots
+    snapshots.save(pid, p.data, "before adding a library sound", auto=True)
+    try:
+        pipeline.update_config(db, p, audio=audio)
+    except pipeline.StageError as e:
+        err(e)
+    return {"asset": ser(a), "layer_id": lid, "evaluation": (src.meta or {}).get("evaluation")}
+
+
 @api.post("/projects/{pid}/images/{aid}/inpaint")
 def inpaint_image(pid: str, aid: int, body: dict, db: Session = DB):
     """Redo a masked area with the local ComfyUI: {mask: <mask name> or {polygons: ...}, prompt, negative?, seed?}.

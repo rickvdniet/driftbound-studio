@@ -1928,6 +1928,24 @@ def test_scene_events_validation_hash_and_sample_import(client, ws):
     assert r.status_code == 200, r.text
     layer = next(l for l in client.get(f"/api/projects/{pid}").json()["data"]["audio"]["layers"] if l["type"] == "sparse")
     assert layer["params"]["samples"][0]["link"] == "log_pop" and layer["params"]["samples"][0]["asset_id"] == r.json()["asset"]["id"]
+    # sound library: the same sound in another project, with its licence record, without importing it again
+    other = next(x["id"] for x in client.get("/api/projects").json() if x["id"] != pid)
+    lib = client.get(f"/api/library/sounds?exclude_project={other}").json()
+    entry = next(x for x in lib if x["asset_id"] == r.json()["asset"]["id"])
+    assert entry["one_off"] and entry["license"] == "CC0-1.0" and entry["project_id"] == pid
+    before = client.get(f"/api/projects/{pid}").json()["data"]
+    u = client.post(f"/api/projects/{other}/audio/use", json={"asset_id": entry["asset_id"]})
+    if u.status_code == 409:  # that project is past editing: the library refuses, as every other change does
+        assert "sounds are not added" in u.text
+    else:
+        assert u.status_code == 200, u.text
+        got = client.get(f"/api/projects/{other}").json()
+        new = next(x for x in got["assets"] if x["id"] == u.json()["asset"]["id"])
+        assert new["license"]["name"] == "CC0-1.0" and new["license"]["copied_from_asset"] == entry["asset_id"] and new["role"] == "sample"
+        sparse = next(l for l in got["data"]["audio"]["layers"] if l["id"] == u.json()["layer_id"])
+        assert sparse["params"]["samples"][-1]["asset_id"] == new["id"] and f"projects/{other}/" in sparse["params"]["samples"][-1]["path"].replace("\\", "/")
+    assert client.get(f"/api/projects/{pid}").json()["data"] == before  # the source project is only read
+    assert client.post(f"/api/projects/{pid}/audio/use", json={"asset_id": 999999}).status_code == 404
 
 
 def test_video_overlay_rect_partly_outside_the_frame_is_clipped(ws):

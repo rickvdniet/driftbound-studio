@@ -146,6 +146,8 @@ def anim_cfg(project: Project) -> dict:
 def audio_cfg_of(project: Project) -> dict:
     cfg = with_scene(project.data["audio"], project.data)
     pos = picture_positions(project)
+    if any(l.get("night_db") for l in cfg.get("layers", [])):  # the night arc is laid over the full video length
+        cfg = {**cfg, "_total_s": float(project.data["render"]["duration_hours"]) * 3600}
     return {**cfg, "_positions": pos} if pos else cfg
 
 
@@ -549,6 +551,8 @@ def job_render_final(ctx, project_id: str, payload: dict):
                 ag.get("measure_s", 60) != gain_measure_seconds(p):
             raise StageError("Audio gain is stale; rebuild the preview")
         audio_cfg = dict(audio_cfg_of(p), master_gain_db=gain)
+        if "_total_s" in audio_cfg:
+            audio_cfg["_total_s"] = duration  # the length actually rendered
         master = _latest_asset_path(db, project_id, "visual_master")
         if not master or not master.exists():
             raise StageError("Visual master missing; rebuild the preview")

@@ -643,7 +643,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
           onPointerUp={(e) => { const v = +(e.target as HTMLInputElement).value; if (v !== (audio.room?.size ?? 0.4)) put(audio.layers, { room: { ...audio.room, size: v } }); }} /></label>
       <label className="text-xs">mix seed <input className={`${inputCls} w-16`} type="number" defaultValue={audio.seed} onBlur={(e) => put(audio.layers, { seed: +e.target.value })} /></label></>}>
       <div className="overflow-x-auto"><table>
-        <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th title="The layer slowly gets quieter by up to this much and comes back, once per period. It is at full strength at the start, so the preview is the loudest moment. Example: rain 8 dB over 40 min.">Slow ebb dB / min</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
+        <thead><tr><th>Layer</th><th>Type</th><th>Gain dB</th><th>Pan</th><th>Variation dB</th><th title="The layer slowly gets quieter by up to this much and comes back, once per period. It is at full strength at the start, so the preview is the loudest moment. Example: rain 8 dB over 40 min.">Slow ebb dB / min</th><th title="The night moves on: over the whole video this layer goes down by this many dB, once, and stays there (thunder -30 = the storm passes, rain -6 = it thins out, fire -5 = it settles). It starts after the first 30% of the video and never in the first 15 minutes, so the preview is not affected.">Later in the night dB</th><th title="Heard through the window: the highs are held back. 0 = in the room, 0.7 = rain or thunder outside.">Outside</th><th>HP / LP Hz</th><th>Seed</th><th>Render</th><th>Preview stem</th><th /></tr></thead>
         <tbody>{audio.layers.map((l: any, i: number) => {
           const stem = stems.find((s) => s.meta?.layer_id === l.id);
           return (
@@ -657,6 +657,8 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
               <td><input className={`${inputCls} w-14`} type="number" step={0.5} defaultValue={l.variation_db ?? 1.5} onBlur={(e) => setL(i, { variation_db: +e.target.value })} /></td>
               <td className="whitespace-nowrap"><input aria-label={`${l.id} ebb depth`} className={`${inputCls} w-14`} type="number" min={0} max={24} step={1} defaultValue={l.arc_db ?? 0} onBlur={(e) => { const v = Math.max(0, Math.min(24, +e.target.value || 0)); if (v !== (l.arc_db ?? 0)) setL(i, { arc_db: v }); }} />
                 <input aria-label={`${l.id} ebb period`} className={`${inputCls} w-14`} type="number" min={5} max={240} step={5} defaultValue={l.arc_period_min ?? 40} onBlur={(e) => { const v = Math.max(5, Math.min(240, +e.target.value || 40)); if (v !== (l.arc_period_min ?? 40)) setL(i, { arc_period_min: v }); }} /></td>
+              <td><input aria-label={`${l.id} night change`} className={`${inputCls} w-16`} type="number" min={-60} max={0} step={1} defaultValue={l.night_db ?? 0} onBlur={(e) => { const v = Math.max(-60, Math.min(0, +e.target.value || 0)); if (v !== (l.night_db ?? 0)) setL(i, { night_db: v }); }} /></td>
+              <td><input aria-label={`${l.id} outside`} className={`${inputCls} w-14`} type="number" min={0} max={1} step={0.1} defaultValue={l.outside ?? 0} onBlur={(e) => { const v = Math.max(0, Math.min(1, +e.target.value || 0)); if (v !== (l.outside ?? 0)) setL(i, { outside: v }); }} /></td>
               <td className="whitespace-nowrap"><input className={`${inputCls} w-16`} type="number" placeholder="hp" defaultValue={l.highpass_hz ?? ""} onBlur={(e) => setL(i, { highpass_hz: e.target.value ? +e.target.value : null })} />
                 <input className={`${inputCls} w-16`} type="number" placeholder="lp" defaultValue={l.lowpass_hz ?? ""} onBlur={(e) => setL(i, { lowpass_hz: e.target.value ? +e.target.value : null })} /></td>
               <td><input className={`${inputCls} w-16`} type="number" defaultValue={l.seed} onBlur={(e) => setL(i, { seed: +e.target.value })} /></td>
@@ -687,7 +689,30 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
         }}>Import as looping layer</Btn></div>
       </div>
       <SampleImport p={p} reload={reload} lic={lic} />
+      <SoundLibrary p={p} reload={reload} />
     </Card>
+  );
+}
+
+/** Recordings already imported in other projects: reuse one here with its licence record. */
+function SoundLibrary({ p, reload }: { p: any; reload: () => void }) {
+  const [list, setList] = useState<any[]>([]);
+  const [pick, setPick] = useState("");
+  const [msg, setMsg] = useState("");
+  useEffect(() => { api.get(`/library/sounds?exclude_project=${p.id}`).then((r: any) => { setList(r); setPick(r[0] ? String(r[0].asset_id) : ""); }).catch(() => {}); }, [p.id]);
+  const cur = list.find((x) => String(x.asset_id) === pick);
+  if (!list.length) return null;
+  const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  return (
+    <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-white/10 pt-3 text-xs">
+      <Field label="Reuse a recording from another project (a real fire or rain recording sounds better than the built-in one)">
+        <select aria-label="Library sound" className={inputCls} value={pick} onChange={(e) => setPick(e.target.value)}>
+          {list.map((x) => <option key={x.asset_id} value={x.asset_id}>{x.title || x.file} · {x.one_off ? "one-off" : "loop"} · {mmss(x.duration_s ?? 0)} · {x.license ?? "no licence"} · from {x.project_id}</option>)}</select></Field>
+      <Btn disabled={!cur} onClick={() => api.post(`/projects/${p.id}/audio/use`, { asset_id: +pick }).then((r: any) => {
+        setMsg(`Added as "${r.layer_id}", with its licence record.${r.evaluation && r.evaluation.ok === false ? " Publication is blocked until its rights are clear: " + (r.evaluation.issues ?? []).join("; ") : ""}`); reload(); }).catch((e: any) => setMsg(String(e.message ?? e)))}>Add to this project</Btn>
+      {cur && !cur.commercial_ok && <Badge tone="warn">rights not clear for publishing</Badge>}
+      {msg && <span className="text-amber-200">{msg}</span>}
+    </div>
   );
 }
 

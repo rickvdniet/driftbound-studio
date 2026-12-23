@@ -227,8 +227,10 @@ class SparseLayer(EventLayer):
 
 
 class Channel:
+    NIGHT_EARLIEST_S = 900.0  # the night never starts changing before this: previews equal the start of the final
+
     def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None, force_s: float | None = None,
-                 positions: dict | None = None):
+                 positions: dict | None = None, total_s: float | None = None):
         cls = {"file": FileLoopLayer, "sparse": SparseLayer}.get(spec["type"]) or GENERATORS[spec["type"]]
         seed = int(spec.get("seed", 0)) + base_seed * 1000
         params = dict(spec.get("params", {}))
@@ -259,6 +261,21 @@ class Channel:
         self.arc_w = 2 * np.pi / (max(1.0, float(spec.get("arc_period_min", 40) or 40)) * 60 * sr)
         self.arc_ph = float(np.random.default_rng(seed + 11).uniform(0, 2 * np.pi))
         self.sr, self.pos = sr, 0
+        # The night moves on (the storm passes, the fire settles): once, over the whole video, this layer goes
+        # down to night_db between the fractions night_from and night_until of the full length, and stays there.
+        self.night_db = min(0.0, float(spec.get("night_db", 0.0) or 0.0))
+        if self.night_db and total_s:
+            a = max(float(spec.get("night_from", 0.3)) * total_s, self.NIGHT_EARLIEST_S)
+            self.night = (a * sr, max(float(spec.get("night_until", 0.8)) * total_s, a + 60.0) * sr)
+        else:
+            self.night_db = 0.0
+        # Heard through a window: the highs are held back, the lows come through (0 = in the room, 1 = well outside)
+        self.outside = float(np.clip(spec.get("outside", 0.0) or 0.0, 0, 1))
+        self.glass = Filter(sos("lowpass", 900, sr, order=1)) if self.outside else None
+
+    def night_gain(self, pos: np.ndarray) -> np.ndarray:
+        u = np.clip((pos - self.night[0]) / (self.night[1] - self.night[0]), 0, 1)
+        return 10 ** (self.night_db * (u * u * (3 - 2 * u)) / 20)
 
     def arc(self, pos: np.ndarray) -> np.ndarray:
         """Ebb depth, 0 (full strength) to 1 (quietest), at sample positions: back at 0 every period; how deep
@@ -269,9 +286,13 @@ class Channel:
         y = self.layer.render(n)
         for f in self.filters:
             y = f(y)
+        if self.glass is not None:
+            y = (1 - self.outside) * y + self.outside * self.glass(y)
         g = self.gain * 10 ** (self.var_db * self.var(n) / 20)
         if self.arc_db:
             g = g * 10 ** (-self.arc_db * self.arc(self.pos + np.arange(n, dtype=np.float64)) / 20)
+        if self.night_db and self.pos + n > self.night[0]:  # before that moment: untouched, bit for bit
+            g = g * self.night_gain(self.pos + np.arange(n, dtype=np.float64))
         self.pos += n
         return y * self.pan[None, :] * g[:, None]
 
@@ -319,7 +340,8 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
     if only_layer:
         layers = [l for l in audio_cfg.get("layers", []) if l["id"] == only_layer]
     base_seed = int(audio_cfg.get("seed", 1))
-    chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene"), force_s, audio_cfg.get("_positions")) for l in layers]
+    chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene"), force_s, audio_cfg.get("_positions"),
+                     float(audio_cfg.get("_total_s") or duration_s)) for l in layers]
     if stats is not None:
         stats["forced"] = [{"layer": l["id"], **it} for l, c in zip(layers, chans) for it in getattr(c.layer, "forced", [])]
     master = 10 ** (audio_cfg.get("master_gain_db", 0.0) / 20)

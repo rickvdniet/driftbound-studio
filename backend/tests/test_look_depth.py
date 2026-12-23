@@ -451,3 +451,40 @@ def test_particles_take_the_light_they_are_in_and_lightning_follows_the_room(tmp
         assert validate_animation(anim) == []
         return rnd.build_effects(base, anim, W, H, n, fps, tmp_path)[0].room
     assert not np.allclose(room({"room_shape": 0.8}), room({})) and np.array_equal(room({"room_shape": 0}), room({}))
+
+
+def test_the_night_moves_on_late_and_outside_sounds_are_duller():
+    from app.media.mixing.mixer import Channel, stream
+    sr = 8000
+    spec = {"id": "n", "type": "noise", "gain_db": -12, "seed": 2, "variation_db": 0}
+    def run(extra, total, secs, skip=0):
+        c = Channel({**spec, **extra}, sr, 1, total_s=total)
+        out = []
+        for i in range(skip + secs):
+            y = c.render(sr)
+            if i >= skip:
+                out.append(y)
+        return np.concatenate(out)
+    plain = run({}, 4000, 5)
+    assert np.array_equal(run({"night_db": -20}, 4000, 5), plain)  # the start is untouched, bit for bit
+    rms = lambda y: float(np.sqrt((y ** 2).mean()))
+    c = Channel({**spec, "night_db": -20}, sr, 1, total_s=4000)
+    assert c.night[0] == max(0.3 * 4000, 900) * sr and abs(float(c.night_gain(np.array([4000.0 * sr]))[0]) - 0.1) < 1e-6
+    assert float(c.night_gain(np.array([c.night[0]]))[0]) == 1.0
+    mid = float(c.night_gain(np.array([(c.night[0] + c.night[1]) / 2]))[0])
+    assert 0.1 < mid < 1.0
+    assert Channel({**spec, "night_db": 6}, sr, 1, total_s=4000).night_db == 0  # never louder later
+    assert Channel({**spec, "night_db": -20}, sr, 1).night_db == 0              # no total length known: no change
+    # short video: the change still never starts before 15 minutes
+    assert Channel({**spec, "night_db": -20}, sr, 1, total_s=1200).night[0] == 900 * sr
+    out = run({"outside": 0.8}, 4000, 5)
+    spec_of = lambda y: np.abs(np.fft.rfft(y[:, 0]))
+    f = np.fft.rfftfreq(len(plain), 1 / sr)
+    hi, lo = f > 2500, f < 300
+    assert spec_of(out)[hi].sum() < 0.5 * spec_of(plain)[hi].sum() and spec_of(out)[lo].sum() > 0.85 * spec_of(plain)[lo].sum()
+    assert np.array_equal(run({"outside": 0}, 4000, 5), plain)
+    # through the mixer: _total_s lays the arc over the final length, a short preview of it is unchanged
+    cfg = {"layers": [{**spec, "night_db": -20}], "seed": 1, "fade_in_s": 0, "fade_out_s": 0}
+    a = np.concatenate(list(stream({**cfg, "_total_s": 8 * 3600}, 3, sr)))
+    b = np.concatenate(list(stream({"layers": [spec], "seed": 1, "fade_in_s": 0, "fade_out_s": 0}, 3, sr)))
+    assert np.array_equal(a, b)
