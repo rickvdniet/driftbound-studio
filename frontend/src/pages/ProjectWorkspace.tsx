@@ -305,6 +305,14 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
               {e.type === "pan_layer" && <PanLayerControls p={p} e={e} set={(params) => setFx(i, { params })} />}
               <details className="mt-1"><summary className="cursor-pointer text-xs text-atmo">parameters</summary>
                 <JsonEdit rows={6} value={e.params ?? {}} onSave={(v) => setFx(i, { params: v })} /></details>
+              {p.data?.scene?.daylight?.to === "second_picture" && <div className="text-xs" title="Dawn with a second picture: how strong this effect is in the morning loop. 1 = the same, 0 = off (for example lightning), 0.5 = half. Movement and timing stay the same in both loops.">
+                morning × <input aria-label={`${e.id} morning strength`} className={`${inputCls} w-14`} type="number" min={0} max={2} step={0.1} key={`m${e.morning?.intensity ?? 1}`} defaultValue={e.morning?.intensity ?? 1}
+                  onBlur={(ev) => { const v = Math.max(0, Math.min(2, +ev.target.value)); if (v === (e.morning?.intensity ?? 1)) return; const { intensity: _, ...rest } = e.morning ?? {}; const m = v === 1 ? rest : { ...rest, intensity: v };
+                    const { morning: __, ...bare } = e; put(anim.effects.map((x: any, j: number) => j === i ? (Object.keys(m).length ? { ...bare, morning: m } : bare) : x)); }} />
+                {["glow", "light_rays", "lightning", "particles", "fog"].includes(e.type) && <> colour <input aria-label={`${e.id} morning colour`} className={`${inputCls} w-20`} placeholder="#FFC890" key={`c${e.morning?.color ?? ""}`} defaultValue={e.morning?.color ?? ""}
+                  onBlur={(ev) => { const v = ev.target.value.trim(); if (v === (e.morning?.color ?? "")) return; if (v && !/^#[0-9a-fA-F]{6}$/.test(v)) { alert("Use a colour like #FFC890"); return; }
+                    const { color: _, ...rest } = e.morning ?? {}; const m = v ? { ...rest, color: v } : rest; const { morning: __, ...bare } = e;
+                    put(anim.effects.map((x: any, j: number) => j === i ? (Object.keys(m).length ? { ...bare, morning: m } : bare) : x)); }} /></>}</div>}
               {e.type === "particles" && p.data?.scene?.weather && <label className="block text-xs" title="Fewer particles in the loops where the weather is lighter">
                 <input type="checkbox" aria-label={`${e.id} follows weather`} checked={(e.params?.weather ?? 0) > 0} onChange={(ev) => { const { weather: _, ...rest } = e.params ?? {}; setFx(i, { params: ev.target.checked ? { ...rest, weather: 1 } : rest }); }} /> follows the weather</label>}
               {e.type === "particles" && e.params?.wind ? <div className="text-xs text-white/50">
@@ -698,6 +706,8 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
                   const { link: _, ...rest } = l.params ?? {}; setL(i, { params: link ? { ...rest, link } : rest }); }} />}
                 {p.data?.scene?.weather && l.type !== "sparse" && l.type !== "thunder" && <label className="block text-xs" title="Gets quieter in the loops where the weather is lighter, together with the picture">
                   <input type="checkbox" aria-label={`${l.id} follows weather`} checked={(l.weather ?? 0) > 0} onChange={(e) => setL(i, { weather: e.target.checked ? 1 : 0 })} /> follows weather</label>}
+                {p.data?.scene?.daylight?.to === "second_picture" && <label className="block text-xs" title="Dawn with a second picture: this sound changes by this many dB while the picture goes from night to morning (rain -8, thunder -40, birds +12). 0 = no change.">
+                  morning dB <input aria-label={`${l.id} morning dB`} className={`${inputCls} w-14`} type="number" min={-60} max={24} step={1} defaultValue={l.morning_db ?? 0} onBlur={(e) => { const v = Math.max(-60, Math.min(24, +e.target.value || 0)); if (v !== (l.morning_db ?? 0)) setL(i, { morning_db: v }); }} /></label>}
                 {l.type === "sparse" && <div className="text-xs text-white/50">{(l.params?.samples ?? []).map((s: any) => s.name + (s.link ? ` (with ${s.link})` : "")).join(", ")}</div>}</td>
               <td><input aria-label={`${l.id} gain`} type="range" min={-48} max={0} step={1} defaultValue={l.gain_db} onMouseUp={(e) => setL(i, { gain_db: +(e.target as HTMLInputElement).value })} /> {l.gain_db}</td>
               <td><input aria-label={`${l.id} pan`} type="range" min={-1} max={1} step={0.1} defaultValue={l.pan ?? 0} onMouseUp={(e) => setL(i, { pan: +(e.target as HTMLInputElement).value })} /></td>
@@ -745,6 +755,7 @@ function Audio({ p, stems, reload }: { p: any; stems: any[]; reload: () => void 
 function Daylight({ p, reload }: { p: any; reload: () => void }) {
   const scene = p.data?.scene ?? {};
   const day = scene.daylight;
+  const second = day?.to === "second_picture";
   const masks = Object.keys(p.data?.animation?.masks ?? {});
   const hours = p.data?.render?.duration_hours ?? 0;
   const save = async (next: any) => {
@@ -753,17 +764,97 @@ function Daylight({ p, reload }: { p: any; reload: () => void }) {
   };
   const from = day?.from ?? 0.86, until = day?.until ?? 0.98;
   const clock = (f: number) => { const m = Math.round(f * hours * 60); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`; };
+  const pick = (to: string) => {
+    if (!to) return save(null);
+    if (to === "second_picture") return save({ to, from, until });
+    save({ strength: 0.6, ...(day && !second ? day : {}), to, from, until, ...(day?.outside_mask || !masks.includes("window") ? {} : { outside_mask: "window" }) });
+  };
+  const pct = (key: "from" | "until", label: string) => (
+    <label className="ml-2">{label} <input aria-label={`Daylight ${key}`} className={`${inputCls} w-14`} type="number" min={0} max={100} step={1} key={`${key}${day[key] ?? ""}`} defaultValue={Math.round((key === "from" ? from : until) * 100)}
+      onBlur={(e) => { const v = Math.max(0, Math.min(100, +e.target.value || 0)) / 100; if (v !== (key === "from" ? from : until)) save({ ...day, [key]: v }); }} />%</label>);
   return (
     <div className="mt-2 rounded border border-white/10 p-2 text-xs">
-      <label title="The picture slowly changes once over the whole video, for example from night to the first light of dawn. The loop is not rendered again: the change is laid over it in the full render. The start of the video stays exactly as in the preview.">
-        Daylight over the whole video <select aria-label="Daylight change" className={inputCls} value={day?.to ?? ""} onChange={(e) => save(e.target.value ? { strength: 0.6, ...(day ?? {}), to: e.target.value, ...(day?.outside_mask || !masks.includes("window") ? {} : { outside_mask: "window" }) } : null)}>
-          <option value="">off</option><option value="dawn">night to dawn (gets lighter)</option><option value="nightfall">dusk to night (gets darker)</option></select></label>
+      <label title="The picture slowly changes once over the whole video, for example from night to the first light of dawn. The loop is not rendered again for the two simple options: the change is laid over it in the full render. With a morning picture a second loop is built from that picture. The start of the video stays exactly as in the preview.">
+        Daylight over the whole video <select aria-label="Daylight change" className={inputCls} value={day?.to ?? ""} onChange={(e) => pick(e.target.value)}>
+          <option value="">off</option><option value="dawn">night to dawn (gets lighter)</option><option value="nightfall">dusk to night (gets darker)</option>
+          <option value="second_picture">dawn with a second picture (morning image)</option></select></label>
       {day && <>
-        <label className="ml-2">strength <input aria-label="Daylight strength" type="range" min={0.1} max={1} step={0.05} key={`ds${day.strength}`} defaultValue={day.strength ?? 0.6}
+        {!second && <><label className="ml-2">strength <input aria-label="Daylight strength" type="range" min={0.1} max={1} step={0.05} key={`ds${day.strength}`} defaultValue={day.strength ?? 0.6}
           onPointerUp={(e) => { const v = +(e.target as HTMLInputElement).value; if (v !== (day.strength ?? 0.6)) save({ ...day, strength: v }); }} /> {day.strength ?? 0.6}</label>
         <label className="ml-2" title="Where you see the sky: this part changes most. Without it only the room changes a little.">sky seen through <select aria-label="Daylight outside mask" className={inputCls} value={day.outside_mask ?? ""} onChange={(e) => { const { outside_mask: _, ...rest } = day; save(e.target.value ? { ...rest, outside_mask: e.target.value } : rest); }}>
-          <option value="">(no mask)</option>{masks.map((m) => <option key={m}>{m}</option>)}</select></label>
-        <div className="mt-1 text-white/50">Changes between {clock(from)} and {clock(until)} of the {hours} h video, never in the first 15 minutes. It becomes part of the preview approval: rebuild the preview (sound only is enough) to see a sample. The full render takes longer: about {Math.round((until - from) * hours * 60)} min of video is encoded again.</div></>}
+          <option value="">(no mask)</option>{masks.map((m) => <option key={m}>{m}</option>)}</select></label></>}
+        {pct("from", "starts at")}{pct("until", "ends at")}
+        <div className="mt-1 text-white/50">Changes between {clock(from)} and {clock(until)} of the {+hours.toFixed(2)} h video, never in the first 15 minutes. It becomes part of the preview approval.
+          {second ? " A night loop and a morning loop are built with the same movement; the full video fades from one to the other. Set a different strength per effect (\"morning ×\") and per sound (\"morning dB\") below."
+            : ` Rebuild the preview (sound only is enough) to see a sample. The full render takes longer: about ${Math.round((until - from) * hours * 60)} min of video is encoded again.`}</div>
+        {second && <MorningPicture p={p} reload={reload} />}</>}
+    </div>
+  );
+}
+
+/** Dawn with a second picture: the morning image (import, alignment, approval) and the cost before building. */
+function MorningPicture({ p, reload }: { p: any; reload: () => void }) {
+  const [f, setF] = useState<File | null>(null);
+  const [lic, setLic] = useState("user-owned");
+  const [ai, setAi] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [pos, setPos] = useState(50);
+  const [show, setShow] = useState<number | null>(null);
+  const [est, setEst] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
+  const night = p.assets.find((a: any) => a.kind === "image" && a.role === "approved");
+  const list = p.assets.filter((a: any) => a.kind === "morning_image" && a.meta?.aligned_to === night?.id).reverse();
+  const others = p.assets.filter((a: any) => a.kind === "image" && a.role !== "approved");
+  const cur = list.find((a: any) => a.id === (show ?? p.data.morning_image_asset_id)) ?? list[0];
+  const fail = (e: any) => setMsg(String(e.message ?? e));
+  const gb = (b?: number | null) => b == null ? "?" : b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`;
+  const mins = (s?: number | null) => s == null ? "not recorded" : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
+  const tone = (al: any) => al?.blocks_build ? "bad" : (al?.score ?? 0) < 0.7 ? "warn" : "ok";
+  return (
+    <div className="mt-2 border-t border-white/10 pt-2">
+      <div className="mb-1 font-semibold">Morning version of the image</div>
+      <div className="flex flex-wrap items-end gap-2">
+        <Field label="The same scene in the morning"><input aria-label="Morning image file" type="file" accept="image/*" onChange={(e) => setF(e.target.files?.[0] ?? null)} className="text-sm" /></Field>
+        <Field label="Licence"><select aria-label="Morning image licence" className={inputCls} value={lic} onChange={(e) => setLic(e.target.value)}>
+          {["user-owned", "CC0-1.0", "CC-BY-4.0", "pixabay-content-license", "custom"].map((x) => <option key={x}>{x}</option>)}</select></Field>
+        <label><input type="checkbox" checked={ai} onChange={(e) => setAi(e.target.checked)} /> made with AI</label>
+        <Btn disabled={!f} onClick={async () => {
+          const fd = new FormData(); fd.append("file", f!); fd.append("license", JSON.stringify({ name: lic, ai_generated: ai, commercial_use: lic !== "custom" }));
+          try { const r = await api.post(`/projects/${p.id}/morning-image/import`, fd); setShow(r.id); setMsg(""); setF(null); reload(); } catch (e) { fail(e); } }}>Import and line up</Btn>
+        {others.length > 0 && <select aria-label="Morning image from candidates" className={inputCls} value="" onChange={async (e) => {
+          if (!e.target.value) return;
+          try { const r = await api.post(`/projects/${p.id}/morning-image/from/${e.target.value}`, {}); setShow(r.id); setMsg(""); reload(); } catch (x) { fail(x); } }}>
+          <option value="">or use an image that is already in this project…</option>{others.map((a: any) => <option key={a.id} value={a.id}>image #{a.id} ({a.width}×{a.height})</option>)}</select>}
+      </div>
+      {msg && <div className="mt-1 text-rose-300">{msg}</div>}
+      {list.length > 1 && <div className="mt-1">Versions: {list.map((a: any) => <button key={a.id} className={`mr-2 underline ${a.id === cur?.id ? "text-gold" : ""}`} onClick={() => setShow(a.id)}>#{a.id} ({Math.round((a.meta?.alignment?.score ?? 0) * 100)}%)</button>)}</div>}
+      {cur && night && <div className="mt-2 grid gap-2 lg:grid-cols-2">
+        <div>
+          <div className="relative select-none">
+            <img alt="Morning image, lined up" className="w-full rounded" src={file(cur.path, cur.id)} />
+            <img alt="Night image" className="absolute inset-0 h-full w-full rounded" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} src={file(night.path, night.id)} />
+            <div className="pointer-events-none absolute inset-y-0 w-px bg-gold" style={{ left: `${pos}%` }} />
+            <span className="pointer-events-none absolute left-1 top-1 rounded bg-black/60 px-1 text-[11px]">night</span>
+            <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px]">morning</span>
+          </div>
+          <input aria-label="Night and morning divider" type="range" min={0} max={100} value={pos} onChange={(e) => setPos(+e.target.value)} className="w-full" />
+        </div>
+        <div className="space-y-1">
+          <div>Alignment: <Badge tone={tone(cur.meta?.alignment)}>{Math.round((cur.meta?.alignment?.score ?? 0) * 100)}% of the edges match</Badge>
+            <span className="text-white/50"> needed: {Math.round((cur.meta?.alignment?.threshold ?? 0.55) * 100)}%. An estimate from the edges of walls, window and furniture; move the slider across them to check by eye.</span></div>
+          <div className="text-white/50">{cur.meta?.alignment?.warped ? `Lined up automatically: moved ${cur.meta.alignment.shift_px?.[0]} / ${cur.meta.alignment.shift_px?.[1]} px, scale ${cur.meta.alignment.scale} (before: ${Math.round((cur.meta.alignment.before_alignment ?? 0) * 100)}%).` : "It already lines up: no correction was needed."} Your imported file is kept as it is.</div>
+          {cur.meta?.alignment?.blocks_build ? <div className="text-rose-300">The build is blocked: the shapes differ too much, so halfway the change you would see double edges. Use a morning picture made from the same image.</div>
+            : cur.id === p.data.morning_image_asset_id && p.morning_image_approved ? <Badge tone="ok">approved as the morning image</Badge>
+            : <Btn onClick={async () => { try { await api.post(`/projects/${p.id}/morning-image/${cur.id}/approve`, {}); setMsg(""); reload(); } catch (e) { fail(e); } }}>Approve as the morning image</Btn>}
+          <div className="pt-1"><Btn disabled={busy} title="Measures the speed of the cross-fade on this computer for about 2 seconds. Do not press it while a build is running: the number would be too low." onClick={async () => { setBusy(true); try { setEst(await api.get(`/projects/${p.id}/dawn/estimate`)); } catch (e) { fail(e); } setBusy(false); }}>Estimate extra time and disk space</Btn></div>
+          {est && (est.plan ? <div className="text-white/70">
+            Morning loop: {est.morning_loop_current ? "already built from these settings" : `about as long as the night loop took (${mins(est.loop_seconds_measured)}), ${gb(est.loop_bytes)}`}.
+            {!est.night_loop_current && " The night loop is built too (it is missing or older than the settings)."}
+            {" "}Cross-fade in the full render: {Math.round(est.crossfade_video_s / 60)} min of video at {est.crossfade_fps_measured} frames/s measured just now, so about {mins(est.crossfade_seconds)}; it needs {gb(est.crossfade_bytes)} while rendering.
+            {" "}Extra disk space in total: about {gb(est.extra_disk_bytes)}. Estimates: detailed pictures encode slower.</div>
+            : <div className="text-amber-200">The video is too short for the change to start (it never starts in the first 15 minutes).</div>)}
+        </div>
+      </div>}
     </div>
   );
 }
@@ -824,6 +915,7 @@ function ReviewPromptButton({ pid }: { pid: string }) {
 
 function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
   const prev = p.assets.filter((a: any) => a.kind === "preview").at(-1);
+  const dawnClip = p.data?.scene?.daylight?.to === "second_picture" ? p.assets.filter((a: any) => a.kind === "dawn_change").at(-1) : null;
   const daySample = p.data?.scene?.daylight ? p.assets.filter((a: any) => a.kind === "daylight_sample").at(-1) : null;
   const quick = p.assets.filter((a: any) => a.kind === "quick_preview").at(-1);
   const qa = p.data.qa_auto;
@@ -853,9 +945,21 @@ function PreviewStage({ p, reload }: { p: any; reload: () => void }) {
       {quick && <div className="mb-3"><div className="mb-1 text-xs text-atmo">{(quick.duration_s ?? 10) > 10 ? `Fast preview (${quick.duration_s} s` : "Quick check (10 s"}, half resolution, not approvable) · {new Date(quick.created_at).toLocaleTimeString()}</div>
         <video key={quick.id} controls loop className="w-full max-w-xl rounded" src={file(quick.path, quick.id)} /></div>}
       {daySample && <div className="mb-3 rounded border border-white/10 p-2 text-xs">
-        <div className="mb-1">Daylight change ({p.data.scene.daylight.to === "dawn" ? "night to dawn" : "dusk to night"}): the picture at the start, halfway the change and at the end. Approving the preview approves this too.
-          {daySample.meta?.starts_s != null && <span className="text-white/50"> In the {(daySample.meta.video_s / 3600).toFixed(1)} h video it changes from {Math.round(daySample.meta.starts_s / 60)} min to {Math.round(daySample.meta.ends_s / 60)} min.</span>}</div>
-        <img alt="Daylight change: start, halfway, end" className="w-full rounded" src={file(daySample.path, daySample.id)} /></div>}
+        {p.data.scene.daylight.to === "second_picture" ? <>
+          <div className="mb-1">Dawn with a second picture. Approving the preview approves this change too.
+            {daySample.meta?.starts_s != null && <span className="text-white/50"> In the {(daySample.meta.video_s / 3600).toFixed(1)} h video it runs from {Math.round(daySample.meta.starts_s / 60)} min to {Math.round(daySample.meta.ends_s / 60)} min.</span>}</div>
+          {dawnClip && <><div className="text-white/50">The whole change in 30 seconds (the loop plays at normal speed, only the light is sped up):</div>
+            <video key={dawnClip.id} controls loop muted className="mb-2 w-full max-w-3xl rounded" src={file(dawnClip.path, dawnClip.id)} /></>}
+          <div className="text-white/50">The change at 0, 25, 50, 75 and 100%:</div>
+          <img alt="Dawn change at 0, 25, 50, 75 and 100 percent" className="w-full rounded" src={file(daySample.path, daySample.id)} />
+          {[...(p.data.dawn_check?.items ?? []), ...(p.data.dawn_check?.final_items ?? [])].map((it: any) => (
+            <div key={it.check} className="mt-1"><Badge tone={it.status === "pass" ? "ok" : it.status === "warn" ? "warn" : "bad"}>{it.status}</Badge> {it.check}
+              <span className="text-white/50"> · {it.measured}{it.kind === "heuristic" ? " (estimate)" : ""}{it.detail ? ` · ${it.detail}` : ""}</span></div>))}
+          {p.data.dawn_check?.loop_check_morning && <div className="mt-1"><Badge tone={p.data.dawn_check.loop_check_morning.seamless ? "ok" : "bad"}>{p.data.dawn_check.loop_check_morning.seamless ? "pass" : "fail"}</Badge> Morning loop boundary is seamless</div>}
+        </> : <>
+          <div className="mb-1">Daylight change ({p.data.scene.daylight.to === "dawn" ? "night to dawn" : "dusk to night"}): the picture at the start, halfway the change and at the end. Approving the preview approves this too.
+            {daySample.meta?.starts_s != null && <span className="text-white/50"> In the {(daySample.meta.video_s / 3600).toFixed(1)} h video it changes from {Math.round(daySample.meta.starts_s / 60)} min to {Math.round(daySample.meta.ends_s / 60)} min.</span>}</div>
+          <img alt="Daylight change: start, halfway, end" className="w-full rounded" src={file(daySample.path, daySample.id)} /></>}</div>}
       {prev ? <div className="grid gap-3 lg:grid-cols-3">
         <video key={prev.id} controls loop className="w-full rounded lg:col-span-2" src={file(prev.path, prev.id)} />
         <div className="flex flex-col gap-2 text-sm">

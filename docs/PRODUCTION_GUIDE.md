@@ -207,6 +207,25 @@ that only connect things the scene already has are ticked; those that add someth
 of thumb from the settings, not a measurement of the picture, so judge the result in the preview. "Apply" makes
 one settings change with a snapshot before it ("Undo"); the preview has to be rebuilt and approved again.
 
+**Dawn with a second picture (section 3, Daylight; off by default).** The third daylight option uses a second
+image: the same scene in the morning. Import it under "Morning version of the image" (with its own licence) or pick
+an image that is already in the project. The Studio resizes it and lines it up with the approved night image, shows
+how much of the edges (walls, window, furniture) coincide, and gives a night/morning slider to check by eye. Below
+55% the build is blocked, because halfway the change you would see double edges; the score is an estimate, the
+slider is the judge. You approve the morning image yourself. The preview build then makes two loops with the same
+length, seeds, event moments, camera movement and loop variations: the night loop from the night image and the
+morning loop from the morning image. Per effect you can set "morning ×" (0 = off, for example lightning; 0.5 =
+half) and for light effects a morning colour; per sound a "morning dB" that is reached while the picture changes.
+A loop that is still current is not built again: when only morning settings change, only the morning loop is
+rendered. The preview shows the whole change in 30 seconds, stills at 0, 25, 50, 75 and 100%, and checks for
+sudden brightness steps and double edges at 50%. The full render copies the night loop without re-encoding,
+encodes only the cross-fade (blended in linear light, so the middle is not grey), and copies the morning loop;
+afterwards it checks every join for jumps and that picture, sound and the planned length are equal. Start and end
+are percentages of the video (default 86 to 98), rounded to whole loops and never in the first 15 minutes.
+"Estimate extra time and disk space" measures the cross-fade speed on your computer; do not press it during a
+build. Flames from footage are the same frames in both loops, so they cannot look double; a glow that is weaker
+in the morning simply fades down. The morning image and all morning settings are part of the preview approval.
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark

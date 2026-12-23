@@ -62,6 +62,9 @@ def preview_hash(project: Project) -> str:
     d = project.data
     from app.media.wind import scene_uses_links
     if scene_uses_links(d.get("scene")) or (d.get("scene") or {}).get("daylight"):  # scene wind / linked events drive effects and sound; others keep their hash
+        if ((d.get("scene") or {}).get("daylight") or {}).get("to") == "second_picture":  # the morning image is part of it
+            return config_hash(d.get("approved_image_asset_id"), d.get("animation"), d.get("audio"), d.get("scene"),
+                               d.get("morning_image_asset_id"))
         return config_hash(d.get("approved_image_asset_id"), d.get("animation"), d.get("audio"), d.get("scene"))
     return config_hash(d.get("approved_image_asset_id"), d.get("animation"), d.get("audio"))
 

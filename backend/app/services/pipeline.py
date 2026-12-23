@@ -92,6 +92,8 @@ def approve_image(db: Session, project: Project, asset_id: int, note=None):
         raise StageError("Image not found in this project")
     if project.data.get("approved_image_asset_id") not in (None, asset_id):
         sm.invalidate_from(db, project, "preview", "approved image changed")
+        if project.data.get("morning_image_asset_id"):  # it was lined up with the image that is being replaced
+            sm.invalidate_from(db, project, "morning_image", "night image changed")
     for other in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "image", Asset.role == "approved")):
         other.role = "candidate"
     a.role = "approved"
@@ -101,6 +103,98 @@ def approve_image(db: Session, project: Project, asset_id: int, note=None):
     _set(project, approved_image_asset_id=asset_id, animation=anim)
     sm.approve(db, project, "image", "approved", note, str(asset_id))
     sm.transition(db, project, "IMAGE_APPROVED", "user", f"Visual direction approved (asset {asset_id})")
+
+
+def import_morning_image(db: Session, project: Project, filename: str, data: bytes | None, license: dict,
+                         source: Asset | None = None) -> Asset:
+    """Dawn with a second picture: the same scene in the morning. The file is kept as imported; what the Studio
+    uses is a copy resized and lined up with the approved night image, with the alignment report in its meta.
+    source: take an image that is already in the project (a candidate) in place of an upload."""
+    import cv2
+    from app.media.rendering import dawn_picture as dp
+    night_id = project.data.get("approved_image_asset_id")
+    if not night_id:
+        raise StageError("Approve the night image first: the morning picture is lined up with it")
+    d = wsp.project_dir(project.id) / "images" / "morning"
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if source is not None:
+        src, license = wsp.resolve(source.path), dict(source.license or license)
+    else:
+        src = d / f"{stamp}_{wsp.safe_filename(filename)}"
+        src.write_bytes(data)
+    morning, night = cv2.imread(str(src), cv2.IMREAD_COLOR), cv2.imread(str(_image_path(db, project)), cv2.IMREAD_COLOR)
+    if morning is None:
+        if source is None:
+            src.unlink(missing_ok=True)
+        raise StageError("Not a valid image file")
+    aligned, report = dp.align(night, morning)
+    out = d / f"morning_aligned_{stamp}.png"
+    cv2.imwrite(str(out), aligned)
+    return wsp.register(db, out, kind="morning_image", project_id=project.id, role="candidate",
+                        provider=(source.provider if source else "import_ai" if license.get("ai_generated") else "import"),
+                        model=license.get("model"), license=license, commercial_ok=license.get("commercial_use"),
+                        width=aligned.shape[1], height=aligned.shape[0],
+                        meta={"alignment": report, "aligned_to": night_id, "source": wsp.rel(src),
+                              "source_asset": source.id if source else None})
+
+
+def _morning_image(db: Session, project: Project, asset_id: int | None = None, approved: bool = True) -> Asset:
+    """The morning image when it can be used (approved, lined up with the current night image, edges matching);
+    otherwise a StageError that says what to do."""
+    aid = asset_id or project.data.get("morning_image_asset_id")
+    a = db.get(Asset, aid) if aid else None
+    if not a or a.project_id != project.id or a.kind != "morning_image":
+        raise StageError("Dawn with a second picture is on, but there is no approved morning image: import and approve one "
+                         "(section 3, under Daylight), or switch the option off there")
+    m = a.meta or {}
+    if m.get("aligned_to") != project.data.get("approved_image_asset_id"):
+        raise StageError("The night image changed after the morning picture was lined up with it: import the morning picture again")
+    al = m.get("alignment") or {}
+    if al.get("blocks_build", True):
+        raise StageError(f"The morning picture does not match the night image well enough: {al.get('score', 0):.0%} of the edges "
+                         f"(walls, window, furniture) coincide, {al.get('threshold', 0):.0%} is needed. Halfway the change you "
+                         "would see double edges. Use a morning picture made from the same image.")
+    if approved and not sm.valid_approval(db, project, "morning_image", str(a.id)):
+        raise StageError("The morning image is not approved yet (section 3, under Daylight)")
+    return a
+
+
+def approve_morning_image(db: Session, project: Project, asset_id: int, note=None):
+    a = _morning_image(db, project, asset_id, approved=False)
+    for other in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "morning_image", Asset.role == "approved")):
+        other.role = "candidate"
+    a.role = "approved"
+    _set(project, morning_image_asset_id=a.id)
+    sm.approve(db, project, "morning_image", "approved", note, str(a.id))
+    if sm.valid_approval(db, project, "preview") and not sm.valid_approval(db, project, "preview", sm.preview_hash(project)):
+        sm.invalidate_from(db, project, "preview", "morning image changed")
+
+
+def dawn_estimate(db: Session, project: Project) -> dict:
+    """Extra build time and disk space of the second-picture dawn, before anything is built. The cross-fade speed
+    is measured now on this computer (a 2 s sample); the loop time is what the night loop took, when recorded."""
+    from app.media.rendering import dawn_picture as dp
+    r, rs = project.data["render"], settings_store.get(db, "render")
+    pl = dawn_plan(project)
+    vm = _latest_asset(db, project.id, "visual_master")
+    mm = _latest_asset(db, project.id, "visual_master_morning")
+    master_s = r["loop_seconds"] * loop_variations(project)
+    encoder = ((vm.meta or {}).get("encoder") if vm else None) or rnd.pick_encoder(rs["video_encoder"])
+    rate = dp.benchmark(r["width"], r["height"], r["fps"], encoder, rs["crf"] - 2, rs["preset"],
+                        wsp.project_dir(project.id) / "animations" / "_dawn_benchmark.mp4")
+    loop_bytes = vm.size_bytes if vm else None
+    night_ok = bool(vm) and _loop_fresh(db, project, "visual_master", anim_cfg(project), project.data.get("approved_image_asset_id"), master_s)
+    morning_ok = bool(mm) and bool(project.data.get("morning_image_asset_id")) and _loop_fresh(
+        db, project, "visual_master_morning", morning_cfg(project), project.data.get("morning_image_asset_id"), master_s)
+    change_s = pl["transition"] * master_s if pl else 0.0
+    out = {"plan": pl, "kind": "estimate", "night_loop_current": night_ok, "morning_loop_current": morning_ok,
+           "loop_seconds_measured": (vm.meta or {}).get("seconds") if vm else None, "loop_bytes": loop_bytes,
+           "crossfade_video_s": change_s, "crossfade_fps_measured": round(rate, 1),
+           "crossfade_seconds": round(change_s * r["fps"] / rate, 0) if pl else 0,
+           "crossfade_bytes": int(loop_bytes * pl["transition"] * 1.3) if pl and loop_bytes else None}
+    out["extra_disk_bytes"] = (0 if morning_ok else (loop_bytes or 0)) + (out["crossfade_bytes"] or 0)
+    return out
 
 
 def _geometry(project: Project) -> dict:
@@ -139,8 +233,27 @@ def loop_variations(project: Project) -> int:
 
 
 def anim_cfg(project: Project) -> dict:
-    """Animation config as renderers see it (scene wind attached when the project has one)."""
-    return with_scene(project.data["animation"], project.data)
+    """Animation config as renderers see it (scene wind attached when the project has one). This is the night
+    loop: morning overrides (dawn with a second picture) are left out, so they never make it stale."""
+    from app.media.rendering.dawn_picture import night_anim
+    return with_scene(night_anim(project.data["animation"]), project.data)
+
+
+def morning_cfg(project: Project) -> dict:
+    """The same animation for the morning loop: same seeds, timing and camera, with each effect's morning overrides."""
+    from app.media.rendering.dawn_picture import morning_anim
+    return with_scene(morning_anim(project.data["animation"]), project.data)
+
+
+def dawn_plan(project: Project, duration_s: float | None = None) -> dict | None:
+    """Where the second-picture dawn falls in the video (None: option off, or the video is too short for it)."""
+    from app.media.rendering import daylight, dawn_picture
+    scene = project.data.get("scene")
+    if not dawn_picture.active(scene):
+        return None
+    r = project.data["render"]
+    return daylight.plan(duration_s or float(r["duration_hours"]) * 3600, r["loop_seconds"] * loop_variations(project),
+                         daylight.spec(scene))
 
 
 def audio_cfg_of(project: Project) -> dict:
@@ -148,6 +261,10 @@ def audio_cfg_of(project: Project) -> dict:
     pos = picture_positions(project)
     if any(l.get("night_db") for l in cfg.get("layers", [])):  # the night arc is laid over the full video length
         cfg = {**cfg, "_total_s": float(project.data["render"]["duration_hours"]) * 3600}
+    if any(l.get("morning_db") for l in cfg.get("layers", [])):  # sound changes while the picture goes to morning
+        pl = dawn_plan(project)
+        if pl:
+            cfg = {**cfg, "_dawn": [pl["starts_s"], pl["ends_s"]]}
     return {**cfg, "_positions": pos} if pos else cfg
 
 
@@ -356,6 +473,16 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         anim, audio_cfg = anim_cfg(p), audio_cfg_of(p)
         gain = _audio_gain(db, p, rs["sample_rate"], profile, wsp.project_dir(project_id) / "audio" / "mixes" / "_measure.wav") if "audio" in parts else None
         encoder = rnd.pick_encoder(rs["video_encoder"])
+        from app.media.rendering import dawn_picture
+        dawn, night_fresh = None, False
+        if dawn_picture.active(p.data.get("scene")):  # dawn with a second picture: a morning loop next to the night loop
+            ma = _morning_image(db, p)
+            night_fresh = _loop_fresh(db, p, "visual_master", anim, p.data.get("approved_image_asset_id"), r["loop_seconds"] * nvar)
+            dawn = {"image": wsp.resolve(ma.path), "image_id": ma.id, "anim": morning_cfg(p)}
+            dawn["fresh"] = _loop_fresh(db, p, "visual_master_morning", dawn["anim"], ma.id, r["loop_seconds"] * nvar)
+            vm = _latest_asset(db, project_id, "visual_master")
+            if night_fresh and (vm.meta or {}).get("encoder"):
+                encoder = vm.meta["encoder"]  # both loops and the cross-fade must come from the same encoder
     d = wsp.project_dir(project_id)
     w, h, fps, loop_s = r["width"], r["height"], r["fps"], r["loop_seconds"]
     result, t0 = {}, time.time()
@@ -365,7 +492,8 @@ def job_build_preview(ctx, project_id: str, payload: dict):
     with session() as db:
         master = _latest_asset_path(db, project_id, "visual_master")
         mix = _latest_asset_path(db, project_id, "audio_mix")
-    if "visual" in parts:
+    rendered_night = "visual" in parts and not night_fresh  # a night loop that is still current is not built again
+    if rendered_night:
         master = d / "animations" / "masters" / f"master_{stamp}.mp4"
         info = rnd.render_master(img, anim, master, w=w, h=h, fps=fps, loop_s=loop_s, workspace=wsp.ws(), encoder=encoder,
                                  crf=rs["crf"] - 2, preset=rs["preset"], progress=lambda f, m: ctx.progress(f * 0.7, m),
@@ -379,8 +507,25 @@ def job_build_preview(ctx, project_id: str, payload: dict):
             _replace_assets(db, project_id, ("visual_master",))
             wsp.register(db, master, kind="visual_master", project_id=project_id, provider="procedural", model="driftbound-fx",
                          duration_s=loop_s * nvar, width=w, height=h, codec="h264",
-                         meta={"animation": anim, "loop_check": loop, "encoder": encoder})
+                         meta={"animation": anim, "loop_check": loop, "encoder": encoder, "geometry": _geometry(p),
+                               "image": p.data.get("approved_image_asset_id"), "seconds": round(info["seconds"], 1)})
             _set(p, loop_check=loop, preview_render={"width": w, "height": h, "fps": fps, "loop_seconds": loop_s})
+    if dawn and "visual" in parts and not (dawn["fresh"] and not rendered_night):
+        # the morning loop: the same loop from the morning image (same seeds, event moments, camera and variations)
+        mm = d / "animations" / "masters" / f"master_morning_{stamp}.mp4"
+        info_m = rnd.render_master(dawn["image"], dawn["anim"], mm, w=w, h=h, fps=fps, loop_s=loop_s, workspace=wsp.ws(),
+                                   encoder=encoder, crf=rs["crf"] - 2, preset=rs["preset"],
+                                   progress=lambda f, m: ctx.progress(0.35 + f * 0.35, "morning loop: " + m),
+                                   workers=rs.get("workers") or None, variants=nvar)
+        loop_m = rnd.loop_check(mm, dawn["image"], dawn["anim"], w // 2, h // 2, fps, loop_s, wsp.ws(), variants=nvar)
+        result.update(master_morning=info_m, loop_check_morning=loop_m)
+        with session() as db:
+            p = db.get(Project, project_id)
+            _replace_assets(db, project_id, ("visual_master_morning",))
+            wsp.register(db, mm, kind="visual_master_morning", project_id=project_id, provider="procedural", model="driftbound-fx",
+                         duration_s=loop_s * nvar, width=w, height=h, codec="h264",
+                         meta={"animation": dawn["anim"], "loop_check": loop_m, "encoder": encoder, "geometry": _geometry(p),
+                               "image": dawn["image_id"], "seconds": round(info_m["seconds"], 1)})
     if "audio" in parts:
         ctx.progress(0.75, "rendering audio stems and preview mix")
         # Preview = the first N seconds of the final video: fade-in, but no fade-out
@@ -423,6 +568,10 @@ def job_build_preview(ctx, project_id: str, payload: dict):
                                                    "audio": audio_cfg})
             _set(p, audio_check=result["audio_check"])
     missing = _missing_masters(project_id, anim, audio_cfg, gain, loop_s * nvar, seconds)
+    if dawn:
+        with session() as db:
+            if not _loop_fresh(db, db.get(Project, project_id), "visual_master_morning", dawn["anim"], dawn["image_id"], loop_s * nvar):
+                missing = ", ".join(x for x in (missing, "visual (no morning loop from the current settings yet)") if x)
     if missing:
         # Partial build: what was built is kept; the preview needs the other part too.
         with session() as db:
@@ -433,7 +582,7 @@ def job_build_preview(ctx, project_id: str, payload: dict):
             msg = f"Done: {built} master ready, no preview yet. Still needed: {missing}. Build that part to get a preview."
             sm.transition(db, p, back, note=msg)
             budget.record_local_render(db, project_id, time.time() - t0, "partial preview build")
-        return {k: v for k, v in result.items() if k != "master"} | {
+        return {k: v for k, v in result.items() if k not in ("master", "master_morning")} | {
             "partial": True, "message": msg, "missing": missing, "seconds": round(time.time() - t0, 1)}
     with session() as db:
         master = _latest_asset_path(db, project_id, "visual_master")
@@ -446,14 +595,29 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         prev_qa = p.data.get("qa_auto") or {}
         last_audio = result.get("audio_check") or p.data.get("audio_check")
         vis_hash = sm.config_hash(p.data.get("approved_image_asset_id"), anim, _geometry(p))
-    result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, "visual" in parts, audio_cfg)
+    result["qa_auto"] = _qa_auto(img, anim, r, d, stamp, vis_hash, prev_qa, last_audio, rendered_night, audio_cfg)
+    dawn_out = None
+    if dawn:
+        ctx.progress(0.97, "dawn: sped-up sample of the change and stills")
+        with session() as db:
+            mm = _latest_asset_path(db, project_id, "visual_master_morning")
+        dawn_out = dawn_picture.samples(master, mm, d / "previews", stamp, w=w, h=h, fps=fps)
     with session() as db:
         p = db.get(Project, project_id)
         _replace_assets(db, project_id, ("preview", "daylight_sample"))
         wsp.register(db, preview, kind="preview", project_id=project_id, provider="driftbound", duration_s=seconds)
         from app.media.rendering import daylight
         day = daylight.spec(p.data.get("scene"))
-        if day:  # what the approval of this preview also covers: the picture at the start, halfway and at the end
+        if dawn_out:  # dawn with a second picture: the change sped up, five stills, and the checks on them
+            _replace_assets(db, project_id, ("dawn_change",))
+            pl = dawn_plan(p) or {}
+            meta = {**day, **pl, "video_s": r["duration_hours"] * 3600}
+            wsp.register(db, dawn_out["video"], kind="dawn_change", project_id=project_id, provider="driftbound", duration_s=30.0, meta=meta)
+            wsp.register(db, dawn_out["stills"], kind="daylight_sample", project_id=project_id, provider="driftbound", meta=meta)
+            _set(p, dawn_check={"items": dawn_out["checks"], "preview_hash": sm.preview_hash(p),
+                                "loop_check_morning": (_latest_asset(db, project_id, "visual_master_morning").meta or {}).get("loop_check"),
+                                "built_at": datetime.now(timezone.utc).isoformat()})
+        elif day:  # what the approval of this preview also covers: the picture at the start, halfway and at the end
             total = r["duration_hours"] * 3600
             pl = daylight.plan(total, loop_s * nvar, day)
             frame = next(daylight.read_frames(master, w, h), None)
@@ -467,7 +631,28 @@ def job_build_preview(ctx, project_id: str, payload: dict):
         _set(p, preview_hash=sm.preview_hash(p), preview_built_at=datetime.now(timezone.utc).isoformat())
         budget.record_local_render(db, project_id, time.time() - t0, "preview build")
         sm.transition(db, p, "PREVIEW_READY", note=f"Preview ready: {seconds:g} s (loop {loop_s:g} s)")
-    return {k: v for k, v in result.items() if k != "master"} | {"seconds": round(time.time() - t0, 1)}
+    return {k: v for k, v in result.items() if k not in ("master", "master_morning")} | {"seconds": round(time.time() - t0, 1)}
+
+
+def _latest_asset(db: Session, project_id: str, kind: str) -> Asset | None:
+    return db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == kind).order_by(Asset.id.desc())).first()
+
+
+def _loop_fresh(db: Session, p: Project, kind: str, anim: dict, image_id, loop_s: float) -> bool:
+    """True when the stored loop of this kind was built from exactly these settings, this image and this size, so
+    it can be used again. A loop from before images were recorded counts when the last picture check saw the same
+    settings."""
+    a = _latest_asset(db, p.id, kind)
+    if not a or not wsp.resolve(a.path).exists():
+        return False
+    m = a.meta or {}
+    if m.get("animation") != anim or a.duration_s is None or abs(float(a.duration_s) - loop_s) > 1e-3:
+        return False
+    if m.get("geometry", p.data.get("preview_render")) != _geometry(p):
+        return False
+    if "image" in m:
+        return m["image"] == image_id
+    return (p.data.get("qa_auto") or {}).get("visual_hash") == sm.config_hash(image_id, anim, _geometry(p))
 
 
 def _replace_assets(db, project_id: str, kinds: tuple):
@@ -573,6 +758,9 @@ def job_render_final(ctx, project_id: str, payload: dict):
         audio_cfg = dict(audio_cfg_of(p), master_gain_db=gain)
         if "_total_s" in audio_cfg:
             audio_cfg["_total_s"] = duration  # the length actually rendered
+        if "_dawn" in audio_cfg:
+            pl = dawn_plan(p, duration)
+            audio_cfg = {k: v for k, v in audio_cfg.items() if k != "_dawn"} | ({"_dawn": [pl["starts_s"], pl["ends_s"]]} if pl else {})
         master = _latest_asset_path(db, project_id, "visual_master")
         if not master or not master.exists():
             raise StageError("Visual master missing; rebuild the preview")
@@ -582,9 +770,18 @@ def job_render_final(ctx, project_id: str, payload: dict):
         master_s = r["loop_seconds"] * loop_variations(p)
         day = daylight.spec(p.data.get("scene"))
         day_plan = daylight.plan(duration, master_s, day) if day else None
-        if day_plan:  # the end state and the transition are made first, as files next to the master
+        from app.media.rendering import dawn_picture
+        morning_master = None
+        if day_plan and dawn_picture.active(p.data.get("scene")):  # the morning loop exists already; only the cross-fade is made
+            ma_img = _morning_image(db, p)
+            if not _loop_fresh(db, p, "visual_master_morning", morning_cfg(p), ma_img.id, master_s):
+                raise StageError("The morning loop is missing or was built from older settings; rebuild the preview")
+            morning_master = _latest_asset_path(db, project_id, "visual_master_morning")
+            est += int(mbytes * day_plan["transition"] * 1.3)
+        elif day_plan:  # the end state and the transition are made first, as files next to the master
             est += int(mbytes * (day_plan["transition"] + 1) * 1.3)
             day_grade = daylight.Grade(day, p.data["animation"].get("masks"), r["width"], r["height"], wsp.ws())
+        if day_plan:
             ma = db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "visual_master")
                             .order_by(Asset.id.desc())).first()
             # the same encoder as the master, so the parts can be joined without re-encoding
@@ -603,11 +800,17 @@ def job_render_final(ctx, project_id: str, payload: dict):
         enc = dict(encoder=encoder, crf=rs["crf"] - 2, preset=rs["preset"])
         graded, trans = (master.with_name(f"{master.stem}_daylight_{x}.mp4") for x in ("end", "change"))
         parts = [graded, trans, master.with_name(f"{master.stem}_daylight.ffconcat")]
-        daylight.render_graded(master, graded, day_grade, w=r["width"], h=r["height"], fps=r["fps"], frames=frames, **enc,
-                               progress=lambda f, m: ctx.progress(f * 0.08, m))
-        ctx.progress(0.08, f"daylight: the change itself ({day_plan['transition'] * master_s / 60:.0f} min of video to encode)")
-        daylight.render_transition(master, graded, trans, day_plan["transition"], frames, fps=r["fps"], h=r["height"], **enc)
-        playlist = daylight.concat_list(parts[2], master, trans, graded, day_plan, master_s)
+        if morning_master:  # night loop, cross-fade in linear light, morning loop: only the cross-fade is encoded
+            parts = parts[1:]
+            dawn_picture.render_crossfade(master, morning_master, trans, day_plan["transition"], frames, w=r["width"], h=r["height"],
+                                          fps=r["fps"], **enc, progress=lambda f, m: ctx.progress(f * share, m))
+            graded = morning_master
+        else:
+            daylight.render_graded(master, graded, day_grade, w=r["width"], h=r["height"], fps=r["fps"], frames=frames, **enc,
+                                   progress=lambda f, m: ctx.progress(f * 0.08, m))
+            ctx.progress(0.08, f"daylight: the change itself ({day_plan['transition'] * master_s / 60:.0f} min of video to encode)")
+            daylight.render_transition(master, graded, trans, day_plan["transition"], frames, fps=r["fps"], h=r["height"], **enc)
+        playlist = daylight.concat_list(parts[-1], master, trans, graded, day_plan, master_s)
     try:
         rnd.render_final(master, audio_cfg, duration, out, profile=profile, ceiling_db=profile["true_peak_db"] - LIMITER_HEADROOM_DB,
                          audio_kbps=rs["audio_bitrate_kbps"], playlist=playlist,
@@ -625,8 +828,12 @@ def job_render_final(ctx, project_id: str, payload: dict):
                     raise StageError(f"The daylight change could not be joined to the loop at {t / 60:.0f} min "
                                      f"({str(e)[-200:]}). Rebuild the preview and render again, or switch the daylight change off.")
     render_s = time.time() - t0
+    dawn_final = dawn_picture.final_checks(out, day_plan, master_s, duration, w=r["width"], h=r["height"], fps=r["fps"],
+                                           morning=morning_master) if morning_master else None
     with session() as db:
         p = db.get(Project, project_id)
+        if dawn_final is not None:
+            _set(p, dawn_check={**(p.data.get("dawn_check") or {}), "final_items": dawn_final})
         for old in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "final_video")):
             old.role = "superseded"
         fa = wsp.register(db, out, kind="final_video", project_id=project_id, role="selected", provider="driftbound",

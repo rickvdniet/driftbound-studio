@@ -51,8 +51,8 @@ def validate(scene: dict | None, masks: dict | None = None):
     if not d:
         return
     c = spec(scene)
-    if c["to"] not in PRESETS:
-        raise ValueError(f"scene.daylight.to must be one of {sorted(PRESETS)}")
+    if c["to"] not in PRESETS and c["to"] != "second_picture":
+        raise ValueError(f"scene.daylight.to must be one of {sorted(PRESETS) + ['second_picture']}")
     if not 0 < c["strength"] <= 1:
         raise ValueError("scene.daylight.strength must be above 0 and at most 1")
     if not 0 <= c["from"] < c["until"] <= 1:

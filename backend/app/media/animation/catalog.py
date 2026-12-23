@@ -17,7 +17,7 @@ COMMON_PARAMS = {
                "description": "Draw this effect behind everything nearer than this depth (0 = far, 1 = near; needs a depth "
                               "map). Dust at 0.6 drifts behind the armchair, fog at 0.3 behind the near trees"},
 }
-EFFECT_KEYS = {"type", "id", "mask", "params", "seed", "enabled", "attach_to"}
+EFFECT_KEYS = {"type", "id", "mask", "params", "seed", "enabled", "attach_to", "morning"}
 COLOR_RE = re.compile(r"^#?[0-9A-Fa-f]{6}$")
 
 ANIMATION_KEYS = {
@@ -178,6 +178,10 @@ def validate_animation(anim: dict) -> list[dict]:
             continue
         for k in sorted(set(e) - EFFECT_KEYS):
             add(k, f"unknown effect key {k!r} (allowed: {sorted(EFFECT_KEYS)})")
+        if "morning" in e:  # dawn with a second picture: strength and colour of this effect in the morning loop
+            from app.media.rendering.dawn_picture import validate_overrides
+            for msg in validate_overrides({"effects": [e]}):
+                add("morning", msg)
         params = e.get("params") or {}
         if not isinstance(params, dict):
             add("params", "must be an object")

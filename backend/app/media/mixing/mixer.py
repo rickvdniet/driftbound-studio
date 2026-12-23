@@ -230,7 +230,7 @@ class Channel:
     NIGHT_EARLIEST_S = 900.0  # the night never starts changing before this: previews equal the start of the final
 
     def __init__(self, spec: dict, sr: int, base_seed: int, scene: dict | None = None, force_s: float | None = None,
-                 positions: dict | None = None, total_s: float | None = None):
+                 positions: dict | None = None, total_s: float | None = None, dawn: tuple | None = None):
         cls = {"file": FileLoopLayer, "sparse": SparseLayer}.get(spec["type"]) or GENERATORS[spec["type"]]
         seed = int(spec.get("seed", 0)) + base_seed * 1000
         params = dict(spec.get("params", {}))
@@ -270,6 +270,9 @@ class Channel:
         else:
             self.night_db = 0.0
         # Heard through a window: the highs are held back, the lows come through (0 = in the room, 1 = well outside)
+        # Dawn with a second picture: this layer changes by morning_db while the picture changes (dawn = start, end in s)
+        self.morning_db = float(np.clip(spec.get("morning_db", 0.0) or 0.0, -60, 24)) if dawn else 0.0
+        self.dawn = (dawn[0] * sr, max(dawn[1], dawn[0] + 1.0) * sr) if dawn else None
         # Follows scene.weather (same curve as the picture: lighter rain in the loops where you see less of it)
         self.weather = float(np.clip(spec.get("weather", 0.0) or 0.0, 0, 1)) if scene and scene.get("weather") else 0.0
         self.scene = scene
@@ -298,6 +301,9 @@ class Channel:
             from app.media.events import weather_at
             t = (self.pos + np.arange(n, dtype=np.float64)) / self.sr
             g = g * (1 - self.weather * (1 - weather_at(self.scene, t, float(self.scene.get("loop_seconds") or 60))))
+        if self.morning_db and self.pos + n > self.dawn[0]:  # before that moment: untouched, bit for bit
+            u = np.clip((self.pos + np.arange(n, dtype=np.float64) - self.dawn[0]) / (self.dawn[1] - self.dawn[0]), 0, 1)
+            g = g * 10 ** (self.morning_db * (u * u * (3 - 2 * u)) / 20)
         if self.night_db and self.pos + n > self.night[0]:  # before that moment: untouched, bit for bit
             g = g * self.night_gain(self.pos + np.arange(n, dtype=np.float64))
         self.pos += n
@@ -348,7 +354,7 @@ def stream(audio_cfg: dict, duration_s: float, sr: int = 48000, only_layer: str 
         layers = [l for l in audio_cfg.get("layers", []) if l["id"] == only_layer]
     base_seed = int(audio_cfg.get("seed", 1))
     chans = [Channel(l, sr, base_seed, audio_cfg.get("_scene"), force_s, audio_cfg.get("_positions"),
-                     float(audio_cfg.get("_total_s") or duration_s)) for l in layers]
+                     float(audio_cfg.get("_total_s") or duration_s), audio_cfg.get("_dawn")) for l in layers]
     if stats is not None:
         stats["forced"] = [{"layer": l["id"], **it} for l, c in zip(layers, chans) for it in getattr(c.layer, "forced", [])]
     master = 10 ** (audio_cfg.get("master_gain_db", 0.0) / 20)

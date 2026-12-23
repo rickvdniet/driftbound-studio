@@ -2742,3 +2742,132 @@ def test_make_it_real_proposes_from_the_scene_and_applies_only_what_is_picked(cl
     assert any("make it real" in s["name"] for s in client.get(f"/api/projects/{pid}/snapshots").json())
     left = {p["id"] for p in client.get(f"/api/projects/{pid}/realism").json()["proposals"]}
     assert not left & set(pick)
+
+
+def _approve_small_preview(client, pid):
+    from app.db import session
+    from app.models import Project
+    with session() as db:  # this tiny 4 s scene does not pass every picture check; they are not what is tested here
+        p = db.get(Project, pid)
+        qa = p.data["qa_auto"]
+        p.data = {**p.data, "qa_auto": {**qa, "blocking": False, "items": [i for i in qa["items"] if i["status"] != "fail"]}}
+    r = client.post(f"/api/projects/{pid}/preview/approve")
+    assert r.status_code == 200, r.text
+
+
+def test_dawn_with_a_second_picture(client, ws, monkeypatch):
+    import io
+    import cv2
+    from app.db import session
+    from app.media.rendering import daylight, dawn_picture as dp
+    from app.models import Asset, Project
+    from app.services import pipeline, state_machine as sm
+    from app.workers.queue import claim_next
+    from app.workers.worker import run_one
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    proj = client.get(f"/api/projects/{pid}").json()
+    night = next(a for a in proj["assets"] if a["kind"] == "image" and a["role"] == "approved")
+    with session() as db:
+        p = db.get(Project, pid)
+        h0, anim0 = sm.preview_hash(p), pipeline.anim_cfg(p)
+    img = cv2.imread(str(ws / night["path"]))
+    lighter = cv2.convertScaleAbs(img, alpha=1.5, beta=25)                       # the same scene, lighter
+    shifted = cv2.warpAffine(lighter, np.float32([[1, 0, 0.02 * img.shape[1]], [0, 1, 4]]), img.shape[1::-1], borderMode=cv2.BORDER_REFLECT)
+    other = np.zeros_like(img)
+    for i in range(12):                                                            # a different scene
+        cv2.rectangle(other, (i * 37 % img.shape[1], i * 53 % img.shape[0]), (i * 37 % img.shape[1] + 90, i * 53 % img.shape[0] + 60), (40 * i % 255, 200, 90), 3)
+    png = lambda a: io.BytesIO(cv2.imencode(".png", a)[1].tobytes())
+    up = lambda a, name: client.post(f"/api/projects/{pid}/morning-image/import", files={"file": (name, png(a), "image/png")},
+                                     data={"license": '{"name": "user-owned", "commercial_use": true}'})
+    bad = up(other, "other.png").json()
+    assert bad["meta"]["alignment"]["blocks_build"] and bad["meta"]["alignment"]["score"] < dp.ALIGN_MIN
+    r = client.post(f"/api/projects/{pid}/morning-image/{bad['id']}/approve")
+    assert r.status_code == 400 and "double edges" in r.text                      # edges do not match: refused
+    good = up(shifted, "morning.png").json()
+    al = good["meta"]["alignment"]
+    assert al["warped"] and al["score"] > max(al["before_alignment"], dp.ALIGN_WARN) and not al["blocks_build"] and al["kind"] == "heuristic"
+    assert good["width"] == night["width"] and good["license"]["name"] == "user-owned" and (ws / good["meta"]["source"]).exists()
+    # switching the option on: the approval must cover it, the night loop's settings stay the same
+    assert client.put(f"/api/projects/{pid}/config", json={"scene": {"daylight": {"to": "second_picture", "from": 0.4, "until": 0.7}}}).status_code == 200
+    d = client.get(f"/api/projects/{pid}").json()["data"]
+    fx = d["animation"]["effects"]
+    fx[0] = {**fx[0], "morning": {"intensity": 0.5}}
+    assert client.put(f"/api/projects/{pid}/config", json={"animation": {**d["animation"], "effects": [{**fx[0], "morning": {"speed": 2}}] + fx[1:]}}).status_code == 422
+    layers = [{**l, "morning_db": -12} if i == 0 else l for i, l in enumerate(d["audio"]["layers"])]
+    assert client.put(f"/api/projects/{pid}/config", json={"animation": {**d["animation"], "effects": fx}, "audio": {**d["audio"], "layers": layers}}).status_code == 200
+    with session() as db:
+        p = db.get(Project, pid)
+        assert sm.preview_hash(p) != h0 and pipeline.anim_cfg(p) == anim0
+        m = pipeline.morning_cfg(p)["effects"][0]
+        assert "morning" not in m and m["params"]["intensity"] == 0.5 * fx[0].get("params", {}).get("intensity", 1.0)
+        assert {k: v for k, v in m.items() if k != "params"} == {k: v for k, v in anim0["effects"][0].items() if k != "params"}  # same seed, mask, type
+        pipeline._set(p, render={**p.data["render"], "duration_hours": 40 / 3600})
+        db.commit()
+    monkeypatch.setattr(daylight, "EARLIEST_S", 8.0)
+    monkeypatch.setattr(pipeline, "preview_seconds", lambda r, payload: 8.0)
+    # no approved morning image: the build says so and builds nothing
+    client.post(f"/api/projects/{pid}/preview", json={})
+    assert run_one(claim_next()) != "done"
+    failed = client.get(f"/api/projects/{pid}").json()
+    assert "no approved morning image" in str(failed["data"].get("last_error")) and failed["state"] == "IMAGE_APPROVED"
+    assert not [a for a in failed["assets"] if a["kind"] == "visual_master"]
+    assert client.post(f"/api/projects/{pid}/morning-image/{good['id']}/approve").status_code == 200
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["morning_image_approved"] and proj["data"]["morning_image_asset_id"] == good["id"]
+    est = client.get(f"/api/projects/{pid}/dawn/estimate").json()
+    assert est["plan"]["transition"] == 3 and est["crossfade_fps_measured"] > 0 and est["crossfade_video_s"] == 12 and not est["morning_loop_current"]
+    client.post(f"/api/projects/{pid}/preview", json={})
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "PREVIEW_READY", proj["data"].get("last_error")
+    kinds = [a["kind"] for a in proj["assets"]]
+    assert kinds.count("visual_master") == 1 and kinds.count("visual_master_morning") == 1 and kinds.count("dawn_change") == 1 and kinds.count("daylight_sample") == 1
+    night_m, morn_m = (next(a for a in proj["assets"] if a["kind"] == k) for k in ("visual_master", "visual_master_morning"))
+    assert morn_m["meta"]["encoder"] == night_m["meta"]["encoder"] and morn_m["duration_s"] == night_m["duration_s"]
+    checks = {i["check"]: i for i in proj["data"]["dawn_check"]["items"]}
+    assert len(checks) == 2 and all(i["status"] in ("pass", "warn") for i in checks.values()), checks
+    A, B = (list(daylight.read_frames(ws / m["path"], 320, 180)) for m in (night_m, morn_m))
+    assert len(A) == len(B) == 48 and np.mean(B) > np.mean(A) + 10
+    # only the morning side changes: the night loop is not built again
+    d = client.get(f"/api/projects/{pid}").json()["data"]
+    fx = [{**e, "morning": {"intensity": 0.25}} if i == 0 else e for i, e in enumerate(d["animation"]["effects"])]
+    client.put(f"/api/projects/{pid}/config", json={"animation": {**d["animation"], "effects": fx}})
+    client.post(f"/api/projects/{pid}/preview", json={})
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    again_n, again_m = (next(a for a in proj["assets"] if a["kind"] == k) for k in ("visual_master", "visual_master_morning"))
+    assert again_n["id"] == night_m["id"] and again_m["id"] != morn_m["id"] and proj["state"] == "PREVIEW_READY"
+    # nothing changed: neither loop is built again
+    client.post(f"/api/projects/{pid}/preview", json={})
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert next(a for a in proj["assets"] if a["kind"] == "visual_master_morning")["id"] == again_m["id"]
+    _approve_small_preview(client, pid)
+    client.post(f"/api/projects/{pid}/render", json={})
+    assert run_one(claim_next()) == "done"
+    proj = client.get(f"/api/projects/{pid}").json()
+    assert proj["state"] == "FINAL_REVIEW", proj["data"].get("last_error")
+    final = next(a for a in proj["assets"] if a["kind"] == "final_video" and a["role"] == "selected")
+    fin = proj["data"]["dawn_check"]["final_items"]
+    assert len(fin) == 4 and all(i["status"] == "pass" for i in fin), fin
+    fr = list(daylight.read_frames(ws / final["path"], 320, 180))
+    B = list(daylight.read_frames(ws / again_m["path"], 320, 180))
+    assert len(fr) == 480
+    assert all(np.array_equal(fr[i], A[i % 48]) for i in (0, 47, 3 * 48 + 47))            # the night loop, copied
+    assert all(np.array_equal(fr[i], B[i % 48]) for i in (7 * 48, 7 * 48 + 20, 479))       # the morning loop, copied
+    mid = fr[4 * 48 + 72].astype(float)                                                     # halfway: between the two, in linear light
+    a, b = A[24].astype(float), B[24].astype(float)
+    assert a.mean() < mid.mean() < b.mean() and mid.mean() > (a.mean() + b.mean()) / 2 - 1.0
+    step = [float(np.abs(fr[i + 1].astype(int) - fr[i].astype(int)).mean()) for i in range(len(fr) - 1)]
+    assert max(step[4 * 48 - 1], step[7 * 48 - 1]) < max(step[47] * 3, 3.0)                 # no jump at the joins
+    assert [f.name for f in (ws / night_m["path"]).parent.iterdir() if "dawn_change" in f.name or f.suffix == ".ffconcat"] == []
+    # the sound of the first layer goes down by 12 dB over the same window, and only there
+    from app.media.mixing.mixer import Channel
+    spec = {"id": "n", "type": "noise", "gain_db": -12, "seed": 2, "variation_db": 0}
+    def level(extra, at):
+        c = Channel({**spec, **extra}, 4000, 1, dawn=(16.0, 28.0))
+        for _ in range(at):
+            c.render(4000)
+        return float(np.sqrt((c.render(4000) ** 2).mean()))
+    assert level({"morning_db": -12}, 5) == level({}, 5) and abs(level({"morning_db": -12}, 30) / level({}, 30) - 10 ** (-12 / 20)) < 0.01
+    assert Channel({**spec, "morning_db": -12}, 4000, 1).morning_db == 0  # no dawn window: nothing changes

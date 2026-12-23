@@ -328,6 +328,8 @@ def project(pid: str, db: Session = DB):
             "jobs": [ser(j) for j in db.scalars(select(Job).where(Job.project_id == pid).order_by(Job.id.desc()).limit(20))],
             "uploads": [ser(u) for u in db.scalars(select(Upload).where(Upload.project_id == pid))],
             "preview_approved": bool(sm.valid_approval(db, p, "preview", sm.preview_hash(p))),
+            "morning_image_approved": bool(p.data.get("morning_image_asset_id") and sm.valid_approval(
+                db, p, "morning_image", str(p.data["morning_image_asset_id"]))),
             "qa_check_current": (p.data.get("qa_check") or {}).get("preview_hash") == sm.preview_hash(p),
             "estimated_output_bytes": est, "disk_free_bytes": wsp.disk_free_bytes(),
             "publisher": settings_store.get(db, "providers").get("youtube_publisher", "mock"),
@@ -611,6 +613,58 @@ async def import_image(pid: str, file: UploadFile = File(...), license: str = Fo
     try:
         return ser(pipeline.import_image(db, p, file.filename or "image.png", data, lic,
                                          provider="import_ai" if lic.get("ai_generated") else "import", prompt=prompt or None))
+    except pipeline.StageError as e:
+        err(e)
+
+
+@api.post("/projects/{pid}/morning-image/import")
+async def import_morning_image(pid: str, file: UploadFile = File(...), license: str = Form("{}"), db: Session = DB):
+    """Dawn with a second picture: the same scene in the morning. It is lined up with the approved night image;
+    the result carries an alignment score. Nothing is used until a person approves it."""
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "images are not added to it")
+    data = await file.read(60_000_001)
+    if len(data) > 60_000_000:
+        raise HTTPException(413, "image too large")
+    lic = json.loads(license or "{}")
+    lic.setdefault("name", "user-owned")
+    try:
+        return ser(pipeline.import_morning_image(db, p, file.filename or "morning.png", data, lic))
+    except pipeline.StageError as e:
+        err(e)
+
+
+@api.post("/projects/{pid}/morning-image/from/{aid}")
+def morning_image_from_candidate(pid: str, aid: int, db: Session = DB):
+    """Use an image that is already in the project (a candidate) as the morning picture, with its licence record."""
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "images are not added to it")
+    src = db.get(Asset, aid)
+    if not src or src.project_id != pid or src.kind != "image":
+        raise HTTPException(404, "Image not found in this project")
+    try:
+        return ser(pipeline.import_morning_image(db, p, "", None, {}, source=src))
+    except pipeline.StageError as e:
+        err(e)
+
+
+@api.post("/projects/{pid}/morning-image/{aid}/approve")
+def approve_morning_image(pid: str, aid: int, db: Session = DB):
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "its images are not changed")
+    try:
+        pipeline.approve_morning_image(db, p, aid)
+    except (pipeline.StageError, sm.TransitionError) as e:
+        err(e)
+    return ser(p)
+
+
+@api.get("/projects/{pid}/dawn/estimate")
+def dawn_estimate(pid: str, db: Session = DB):
+    """Extra build time and disk space of the second-picture dawn (measures the cross-fade speed for 2 s)."""
+    p = project_or_404(db, pid)
+    try:
+        return pipeline.dawn_estimate(db, p)
     except pipeline.StageError as e:
         err(e)
 
