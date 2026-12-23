@@ -2691,3 +2691,54 @@ def test_daylight_change_is_approved_with_the_preview_and_laid_over_the_final(cl
     assert max(step[4 * 48 - 1], step[7 * 48 - 1]) < max(step[47] * 3, 3.0)                    # no jump where the parts are joined
     left = [f.name for f in (ws / master["path"]).parent.iterdir() if "daylight" in f.name]
     assert left == []                                                                          # the parts are cleaned up
+
+
+def test_make_it_real_proposes_from_the_scene_and_applies_only_what_is_picked(client, ws):
+    from app.services import realism
+    data = {"render": {"duration_hours": 8},
+            "scene": {"events": {"lightning": {"per_loop": 1}}},
+            "animation": {"masks": {"window": {"rect": [0.1, 0.1, 0.4, 0.5]}, "floor": {"rect": [0, 0.8, 1, 1]}, "curtain_left": {"rect": [0, 0, 0.1, 0.6]}},
+                          "depth": "d.png",
+                          "effects": [{"id": "rain", "type": "particles", "mask": "window", "params": {"kind": "rain"}},
+                                      {"id": "dust", "type": "particles", "mask": None, "params": {"kind": "dust", "lit_by": "glow"}},
+                                      {"id": "fire", "type": "glow", "mask": "window", "params": {"kind": "fire"}},
+                                      {"id": "storm", "type": "lightning", "mask": "window", "params": {"spill": 0.3}},
+                                      {"id": "rays", "type": "light_rays", "mask": "window", "params": {}}]},
+            "audio": {"room": {"amount": 0.2}, "layers": [{"id": "rain", "type": "rain", "gain_db": -14}, {"id": "thunder", "type": "thunder", "gain_db": -10},
+                                                          {"id": "fire", "type": "fire", "gain_db": -15}]}}
+    props = {p["id"]: p for p in realism.proposals(data)}
+    assert set(props) == {"outside_sound", "night_arc", "glass_taps", "rain_flash", "dust_light", "flash_room_shape", "rays_flash",
+                          "reflection", "living_detail", "weather", "daylight"}
+    # what only connects existing things is ticked; what adds something new is left to the user
+    assert {k for k, p in props.items() if p["default"]} == {"outside_sound", "night_arc", "rain_flash", "dust_light", "flash_room_shape", "rays_flash"}
+    before = __import__("copy").deepcopy(data)
+    anim, audio, scene, done = realism.apply(data, ["outside_sound", "rain_flash", "dust_light", "weather", "no_such_thing"])
+    assert data == before and [d["id"] for d in done] == ["outside_sound", "rain_flash", "dust_light", "weather"]
+    L = {l["id"]: l for l in audio["layers"]}
+    assert L["rain"]["outside"] == 0.7 and L["rain"]["dry"] and L["thunder"]["outside"] == 0.6 and "outside" not in L["fire"]
+    assert "night_db" not in L["thunder"] and L["rain"]["weather"] == 1.0                      # not picked: not applied
+    E = {e["id"]: e for e in anim["effects"]}
+    assert E["rain"]["params"] == {"kind": "rain", "flash": 1.0, "weather": 1.0}
+    assert E["dust"]["params"]["light_tint"] == 0.6 and E["dust"]["params"]["lit_by"] == "lights" and len(anim["effects"]) == 5
+    assert scene["variations"] == 2 and scene["weather"]["low"] == 0.45 and "daylight" not in scene
+    again = {p["id"] for p in realism.proposals({**data, "animation": anim, "audio": audio, "scene": scene})}
+    assert not again & {"outside_sound", "rain_flash", "dust_light", "weather"}               # applied ones are not proposed twice
+    no_depth = {p["id"]: p for p in realism.proposals({**data, "animation": {**data["animation"], "depth": None}})}
+    assert no_depth["flash_room_shape"]["needs"] and not no_depth["flash_room_shape"]["default"]
+    assert realism.apply({**data, "animation": {**data["animation"], "depth": None}}, ["flash_room_shape"])[3] == []
+    assert realism.proposals({"animation": {}, "audio": {}, "render": {}}) == []
+    # through the API, on a real project: one change, with a snapshot to go back to
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    got = client.get(f"/api/projects/{pid}/realism").json()
+    assert got["kind"] == "heuristic" and got["proposals"]
+    d0 = client.get(f"/api/projects/{pid}").json()["data"]
+    assert client.post(f"/api/projects/{pid}/realism/apply", json={"ids": []}).status_code == 400
+    pick = [p["id"] for p in got["proposals"] if p["default"]]
+    r = client.post(f"/api/projects/{pid}/realism/apply", json={"ids": pick})
+    assert r.status_code == 200, r.text
+    assert [a["id"] for a in r.json()["applied"]] == pick
+    d1 = client.get(f"/api/projects/{pid}").json()["data"]
+    assert d1["audio"] != d0["audio"] or d1["animation"] != d0["animation"]
+    assert any("make it real" in s["name"] for s in client.get(f"/api/projects/{pid}/snapshots").json())
+    left = {p["id"] for p in client.get(f"/api/projects/{pid}/realism").json()["proposals"]}
+    assert not left & set(pick)

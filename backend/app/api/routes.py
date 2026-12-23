@@ -372,6 +372,42 @@ def _editable_or_409(p, what: str):
         raise HTTPException(409, f"This project is rendering, finished or archived: {what}")
 
 
+@api.get("/projects/{pid}/realism")
+def realism_proposals(pid: str, db: Session = DB):
+    """"Make it real": proposals for this scene from its own settings (rules of thumb, nothing is changed)."""
+    from app.services import realism
+    p = project_or_404(db, pid)
+    return {"kind": "heuristic", "proposals": realism.proposals(p.data)}
+
+
+@api.post("/projects/{pid}/realism/apply")
+def realism_apply(pid: str, body: dict, db: Session = DB):
+    """Apply the picked proposals as one settings change (undo: the snapshot saved just before)."""
+    from app.media.animation.catalog import new_issues
+    from app.services import realism, snapshots
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "its settings are not changed")
+    anim, audio, scene, done = realism.apply(p.data, [str(x) for x in body.get("ids") or []])
+    if not done:
+        raise HTTPException(400, "None of the picked proposals can be applied")
+    introduced, _ = new_issues(anim, p.data.get("animation"))
+    if introduced:
+        raise HTTPException(422, f"Not applied, the result would not be a valid animation: {_issue_text(introduced)}")
+    snapshots.save(pid, p.data, "before 'make it real'")
+    same = lambda new, key: new == (p.data.get(key) or {})
+    try:
+        pipeline.update_config(db, p, None if same(anim, "animation") else anim, None if same(audio, "audio") else audio,
+                               None, None if same(scene, "scene") else scene)
+    except pipeline.StageError as e:
+        err(e)
+    return {"applied": done, "state": p.state, "preview_approved": bool(sm_valid_preview(db, p))}
+
+
+def sm_valid_preview(db, p):
+    from app.services import state_machine as sm
+    return sm.valid_approval(db, p, "preview", sm.preview_hash(p))
+
+
 @api.get("/projects/{pid}/snapshots")
 def snapshot_list(pid: str, db: Session = DB):
     from app.services import snapshots

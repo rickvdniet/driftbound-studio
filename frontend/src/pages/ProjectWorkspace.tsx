@@ -61,6 +61,7 @@ export function ProjectWorkspace({ id }: { id: string }) {
       <Images p={p} images={assets("image")} reload={reload} />
       {d.approved_image_asset_id && <>
         <Masks p={p} reload={reload} />
+        <MakeItReal p={p} reload={reload} />
         <History p={p} reload={reload} />
         <Recipes p={p} reload={reload} />
         <Animation p={p} reload={reload} />
@@ -384,6 +385,41 @@ const LOOK_PRESETS: Record<string, any> = {
 /** Finishing pass (animation.look) and camera move with optional depth (animation.camera). */
 /** Scene recipes: reuse a finished scene's effects, look, camera, linked events and generated sound. */
 /** Settings history: named snapshots and automatic ones (before changes), with restore. */
+/** "Make it real": proposals that fit this scene, from its own settings. The user picks; nothing is automatic. */
+function MakeItReal({ p, reload }: { p: any; reload: () => void }) {
+  const [list, setList] = useState<any[] | null>(null);
+  const [pick, setPick] = useState<Record<string, boolean>>({});
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const sig = JSON.stringify([p.data.animation, p.data.audio, p.data.scene]).length;
+  useEffect(() => {
+    api.get(`/projects/${p.id}/realism`).then((r: any) => { setList(r.proposals); setPick(Object.fromEntries(r.proposals.map((x: any) => [x.id, x.default]))); }).catch(() => setList([]));
+  }, [p.id, sig]);
+  if (!list) return null;
+  const ids = list.filter((x) => pick[x.id] && !x.needs).map((x) => x.id);
+  return (
+    <Card title="Make it real: suggestions for this scene">
+      {list.length === 0 ? <p className="text-sm text-white/50">Nothing to suggest: the realism settings that fit this scene are in use.</p> : <>
+        <p className="mb-2 text-xs text-white/50">Rules of thumb from this scene's effects, sounds and masks, not a measurement. Ticked ones only connect things the scene already has. The others add something new, so they are your choice. Applying changes the settings, so the preview has to be rebuilt and approved again. You can go back under "Undo".</p>
+        <div className="space-y-2">{list.map((x) => (
+          <label key={x.id} className={`block rounded border border-white/10 p-2 text-sm ${x.needs ? "opacity-60" : ""}`}>
+            <input type="checkbox" aria-label={`Suggestion ${x.id}`} className="mr-2" disabled={!!x.needs} checked={!!pick[x.id] && !x.needs} onChange={(e) => setPick({ ...pick, [x.id]: e.target.checked })} />
+            <b>{x.title}</b>
+            <div className="ml-6 text-xs text-white/60">{x.why}</div>
+            {x.needs ? <div className="ml-6 text-xs text-amber-200">First: {x.needs}</div>
+              : <div className="ml-6 text-xs text-white/40">{x.changes.join(" · ")}</div>}
+          </label>))}</div>
+        <div className="mt-2 flex items-center gap-2">
+          <Btn disabled={!ids.length || busy} onClick={async () => {
+            setBusy(true); setMsg("");
+            try { const r = await api.post(`/projects/${p.id}/realism/apply`, { ids }); setMsg(`Applied ${r.applied.length}. Rebuild the preview to see and hear it.`); reload(); }
+            catch (e: any) { setMsg(String(e.message ?? e)); }
+            setBusy(false); }}>Apply {ids.length} selected</Btn>
+          {msg && <span className="text-xs text-amber-200">{msg}</span>}</div></>}
+    </Card>
+  );
+}
+
 function History({ p, reload }: { p: any; reload: () => void }) {
   const [list, setList] = useState<any[]>([]);
   const [name, setName] = useState("");

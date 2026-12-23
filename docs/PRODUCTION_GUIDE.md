@@ -199,6 +199,14 @@ of the change are encoded again, so a 58-minute dawn adds roughly the time of en
 grade of the finished picture, not new lighting: shadows stay where they are and lamps and fire keep their
 brightness. Combine it with "Later in the night" for the sound.
 
+**Make it real (card above "Undo").** Looks at the scene's effects, sounds and masks and lists the realism
+settings that fit: rain and thunder heard through the window, a night that moves on, rain lit by the flash, dust in
+the colour of the light, a flash that follows the room, light rays that brighten with lightning, and, as extras you
+choose yourself, taps on the glass, reflections, a living detail, weather between loops and the dawn. Suggestions
+that only connect things the scene already has are ticked; those that add something new are not. They are rules
+of thumb from the settings, not a measurement of the picture, so judge the result in the preview. "Apply" makes
+one settings change with a snapshot before it ("Undo"); the preview has to be rebuilt and approved again.
+
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the
 most. "YouTube check" in section 5 renders 6 s at full resolution, re-encodes it as VP9 at about the bitrate
 YouTube uses for that resolution, and shows per effect how much of its movement is left, how much of the dark
