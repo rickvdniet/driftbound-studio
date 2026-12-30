@@ -795,6 +795,51 @@ async def import_pan_strip(pid: str, file: UploadFile = File(...), license: str 
     return {"asset": ser(a), "evaluation": ev, "effect_id": eid, "seam": seam, "warnings": warnings}
 
 
+@api.post("/projects/{pid}/pan-layer/{effect_id}/morning-strip")
+async def import_morning_strip(pid: str, effect_id: str, file: UploadFile = File(...), license: str = Form(...), db: Session = DB):
+    """Dawn with a second picture: another strip for this pan layer in the morning loop (e.g. the same landscape in
+    grey daylight). It must have the same shape as the night strip, so both move at the same speed."""
+    import cv2
+    import numpy as np
+    from app.licensing.licenses import evaluate
+    p = project_or_404(db, pid)
+    _editable_or_409(p, "strips are not added to it")
+    anim = dict(p.data["animation"])
+    e = next((x for x in anim.get("effects", []) if x.get("id") == effect_id and x.get("type") == "pan_layer"), None)
+    if not e:
+        raise HTTPException(404, "No pan layer with this id in the project")
+    lic = json.loads(license)
+    ev = evaluate(lic)
+    data = await file.read(200_000_001)
+    if len(data) > 200_000_000:
+        raise HTTPException(413, "strip too large (max 200 MB)")
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 3:
+        raise HTTPException(400, "Not a readable colour image")
+    h, w = img.shape[:2]
+    night = e.get("params", {}).get("strip_aspect")
+    if night and abs(w / h - night) > 0.02 * night:
+        raise HTTPException(400, f"The morning strip is {w}x{h} (width/height {w / h:.2f}); the night strip is {night:.2f}. "
+                                 "Use the same shape, otherwise the landscape moves at another speed in the morning. "
+                                 "Best: make the morning strip as an edit of the night strip.")
+    seam = strip_seam_check(img)
+    warnings = [] if seam["ok"] else ["The right edge does not continue into the left edge: the wrap will show as a vertical seam"]
+    d = wsp.project_dir(pid) / "animations" / "strips"
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / wsp.safe_filename(f"{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_morning_{file.filename or 'strip.png'}")
+    out.write_bytes(data)
+    a = wsp.register(db, out, kind="pan_strip", project_id=pid, role="selected", provider="licensed_import",
+                     width=w, height=h, license={**lic, "imported_at": datetime.now(timezone.utc).isoformat()},
+                     commercial_ok=ev["commercial"], meta={"evaluation": ev, "seam": seam, "morning_of": effect_id})
+    anim["effects"] = [{**x, "morning": {**(x.get("morning") or {}), "path": a.path, "asset_id": a.id}} if x is e else x
+                       for x in anim["effects"]]
+    try:
+        pipeline.update_config(db, p, animation=anim)
+    except pipeline.StageError as ex:
+        err(ex)
+    return {"asset": ser(a), "evaluation": ev, "effect_id": effect_id, "seam": seam, "warnings": warnings}
+
+
 @api.post("/projects/{pid}/audio/import")
 async def import_audio(pid: str, file: UploadFile = File(...), license: str = Form(...), layer_id: str = Form("recording"),
                        gain_db: float = Form(-12), db: Session = DB):

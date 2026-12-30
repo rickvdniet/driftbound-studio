@@ -223,7 +223,10 @@ encodes only the cross-fade (blended in linear light, so the middle is not grey)
 afterwards it checks every join for jumps and that picture, sound and the planned length are equal. Start and end
 are percentages of the video (default 86 to 98), rounded to whole loops and never in the first 15 minutes.
 "Estimate extra time and disk space" measures the cross-fade speed on your computer; do not press it during a
-build. Flames from footage are the same frames in both loops, so they cannot look double; a glow that is weaker
+build. A pan layer (the landscape passing behind a window) can get a "morning strip": the same landscape in
+daylight, with the same shape as the night strip so it moves at the same speed. Make it as an edit of the night
+strip, so hills and trees are in the same place while the two fade. Without one, the night strip is used in the
+morning too. Flames from footage are the same frames in both loops, so they cannot look double; a glow that is weaker
 in the morning simply fades down. The morning image and all morning settings are part of the preview approval.
 
 **YouTube check.** YouTube re-compresses every upload, and dark scenes with fine rain, dust or grain lose the

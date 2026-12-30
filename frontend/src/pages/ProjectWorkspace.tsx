@@ -313,6 +313,17 @@ function Animation({ p, reload }: { p: any; reload: () => void }) {
                   onBlur={(ev) => { const v = ev.target.value.trim(); if (v === (e.morning?.color ?? "")) return; if (v && !/^#[0-9a-fA-F]{6}$/.test(v)) { alert("Use a colour like #FFC890"); return; }
                     const { color: _, ...rest } = e.morning ?? {}; const m = v ? { ...rest, color: v } : rest; const { morning: __, ...bare } = e;
                     put(anim.effects.map((x: any, j: number) => j === i ? (Object.keys(m).length ? { ...bare, morning: m } : bare) : x)); }} /></>}</div>}
+              {p.data?.scene?.daylight?.to === "second_picture" && e.type === "pan_layer" && <div className="text-xs" title="Dawn with a second picture: another strip for the morning loop, for example the same landscape in grey daylight. Same shape as the night strip, so it moves at the same speed. Best made as an edit of the night strip, so the hills are in the same place while the two fade.">
+                morning strip: {e.morning?.path ? <>{String(e.morning.path).split("/").pop()} <button className="underline" onClick={() => { const { path: _, asset_id: __, ...rest } = e.morning; const { morning: ___, ...bare } = e;
+                  put(anim.effects.map((x: any, j: number) => j === i ? (Object.keys(rest).length ? { ...bare, morning: rest } : bare) : x)); }}>remove</button></> : "none (the night strip is used)"}
+                {" "}licence <select aria-label={`${e.id} morning strip licence`} className={inputCls} defaultValue="user-owned">
+                  {["user-owned", "CC0-1.0", "pexels-license", "pixabay-content-license", "custom"].map((x) => <option key={x}>{x}</option>)}</select>
+                {" "}<input aria-label={`${e.id} morning strip file`} type="file" accept="image/*" className="text-xs" onChange={async (ev) => {
+                  const f = ev.target.files?.[0]; if (!f) return;
+                  const name = (ev.target.parentElement?.querySelector("select") as HTMLSelectElement | null)?.value ?? "user-owned";
+                  const fd = new FormData(); fd.append("file", f); fd.append("license", JSON.stringify({ name, title: f.name }));
+                  try { const r = await api.post(`/projects/${p.id}/pan-layer/${e.id}/morning-strip`, fd); if (r.warnings?.length) alert(r.warnings.join("\n")); reload(); } catch (x: any) { alert(String(x.message ?? x)); } }} />
+                <span className="text-white/50"> choose the licence first, then the file.</span></div>}
               {e.type === "particles" && p.data?.scene?.weather && <label className="block text-xs" title="Fewer particles in the loops where the weather is lighter">
                 <input type="checkbox" aria-label={`${e.id} follows weather`} checked={(e.params?.weather ?? 0) > 0} onChange={(ev) => { const { weather: _, ...rest } = e.params ?? {}; setFx(i, { params: ev.target.checked ? { ...rest, weather: 1 } : rest }); }} /> follows the weather</label>}
               {e.type === "particles" && e.params?.wind ? <div className="text-xs text-white/50">

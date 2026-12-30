@@ -58,6 +58,10 @@ def morning_anim(anim: dict) -> dict:
                 prm["intensity"] = float(prm.get("intensity", 1.0)) * k
             if m.get("color"):
                 prm["color"] = m["color"]
+            if m.get("path"):  # pan layer: another strip in the morning (same shape, so it moves at the same speed)
+                prm["path"] = m["path"]
+                if m.get("asset_id") is not None:
+                    prm["asset_id"] = m["asset_id"]
             e2["params"] = prm
         out.append(e2)
     return {**anim, "effects": out}
@@ -71,9 +75,12 @@ def validate_overrides(anim: dict) -> list[str]:
         if m is None:
             continue
         name = e.get("id") or e.get("type")
-        if not isinstance(m, dict) or set(m) - {"intensity", "color"}:
-            bad.append(f"{name}: 'morning' takes only intensity (0-2) and color")
+        strip = {"path", "asset_id"} if e.get("type") == "pan_layer" else set()
+        if not isinstance(m, dict) or set(m) - {"intensity", "color"} - strip:
+            bad.append(f"{name}: 'morning' takes only intensity (0-2) and color" + (", and for a pan layer a morning strip" if strip else ""))
             continue
+        if "path" in m and (not isinstance(m["path"], str) or not m["path"] or ".." in m["path"].replace("\\", "/").split("/")):
+            bad.append(f"{name}: the morning strip must be a file inside the workspace")
         if not 0 <= float(m.get("intensity", 1.0)) <= 2:
             bad.append(f"{name}: morning intensity must be between 0 and 2")
         if m.get("color") and "color" not in getattr(EFFECTS.get(e.get("type")), "PARAMS", {}):

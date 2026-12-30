@@ -2871,3 +2871,31 @@ def test_dawn_with_a_second_picture(client, ws, monkeypatch):
         return float(np.sqrt((c.render(4000) ** 2).mean()))
     assert level({"morning_db": -12}, 5) == level({}, 5) and abs(level({"morning_db": -12}, 30) / level({}, 30) - 10 ** (-12 / 20)) < 0.01
     assert Channel({**spec, "morning_db": -12}, 4000, 1).morning_db == 0  # no dawn window: nothing changes
+
+
+def test_pan_layer_takes_another_strip_in_the_morning_loop(client, ws):
+    import io
+    import cv2
+    from app.media.rendering import dawn_picture as dp
+    night = {"type": "pan_layer", "id": "valley", "mask": "window", "seed": 3,
+             "params": {"path": "projects/x/night.png", "asset_id": 1, "strip_aspect": 6.0, "tiles_per_loop": 2}}
+    anim = {"effects": [{**night, "morning": {"path": "projects/x/morning.png", "asset_id": 2}}, {"type": "glow", "id": "g", "morning": {"intensity": 0.5}}]}
+    assert dp.validate_overrides(anim) == []
+    assert dp.night_anim(anim)["effects"][0] == night                                   # the night loop does not know about it
+    m = dp.morning_anim(anim)["effects"][0]
+    assert m["params"] == {**night["params"], "path": "projects/x/morning.png", "asset_id": 2} and m["seed"] == 3
+    assert dp.validate_overrides({"effects": [{"type": "glow", "id": "g", "morning": {"path": "a.png"}}]})          # pan layers only
+    assert dp.validate_overrides({"effects": [{**night, "morning": {"path": "../../secrets/x.png"}}]})
+    # the import: same shape as the night strip, stored with its licence, set on the layer
+    pid = _small_project(client, "Rainy Mountain Cabin")
+    png = lambda w, h: io.BytesIO(cv2.imencode(".png", np.full((h, w, 3), 90, np.uint8))[1].tobytes())
+    up = lambda url, w, h, **data: client.post(url, files={"file": ("s.png", png(w, h), "image/png")}, data={"license": '{"name": "user-owned"}', **data})
+    r = up(f"/api/projects/{pid}/pan-layer/import", 600, 100, mask="window", layer_id="valley")
+    assert r.status_code == 200, r.text
+    assert up(f"/api/projects/{pid}/pan-layer/valley/morning-strip", 400, 100).status_code == 400   # another shape: another speed
+    assert up(f"/api/projects/{pid}/pan-layer/nope/morning-strip", 600, 100).status_code == 404
+    r = up(f"/api/projects/{pid}/pan-layer/valley/morning-strip", 1200, 200)
+    assert r.status_code == 200, r.text
+    e = next(x for x in client.get(f"/api/projects/{pid}").json()["data"]["animation"]["effects"] if x.get("id") == "valley")
+    assert e["morning"] == {"path": r.json()["asset"]["path"], "asset_id": r.json()["asset"]["id"]} and e["params"]["path"] != e["morning"]["path"]
+    assert r.json()["asset"]["kind"] == "pan_strip" and r.json()["asset"]["license"]["name"] == "user-owned"
